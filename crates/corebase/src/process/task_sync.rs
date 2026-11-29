@@ -669,7 +669,9 @@ mod tests {
     fn abandoning_a_single_wait_detaches_only_its_own_spill() {
         let slot_words = [const { AtomicU32::new(0) }; EVENT_SIZE / 4];
         let slot = ResultSlot::of(&slot_words);
-        let path = c"/tmp/abandoned-result";
+        let file = std::env::temp_dir().join(format!("swr-abandoned-{}", std::process::id()));
+        std::fs::write(&file, b"spilled").unwrap();
+        let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
         let mut payload = vec![0; size_of::<usize>() + TASK_TMP_PATH_SIZE];
         payload[size_of::<usize>()..][..path.to_bytes_with_nul().len()]
             .copy_from_slice(path.to_bytes_with_nul());
@@ -683,7 +685,11 @@ mod tests {
         let stored = [head.to_bytes().as_slice(), &payload].concat();
         slot.store(&stored);
         assert!(slot.abandon(8).is_none());
-        assert_eq!(slot.abandon(7), Some(stored));
+        let abandoned = slot.abandon(7);
+        assert_eq!(abandoned.as_ref(), Some(&stored));
+        assert!(file.exists(), "kept while the slot lock is held");
+        Packed::from_bytes(&abandoned.unwrap()).unwrap().discard();
+        assert!(!file.exists(), "unlinked once discarded");
         assert!(slot.abandon(7).is_none());
         head.ext_flags |= TASK_WAITALL;
         slot.store(&head.to_bytes());
