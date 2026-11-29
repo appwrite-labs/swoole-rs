@@ -531,6 +531,7 @@ fn read_worker_message(pool: PoolRef<'_>, msg: &[u8; EVENT_DATA_SIZE]) {
 pub fn restart_worker_process(serv: view::Server<'_>, status: &ExitStatus) {
     const ORIGIN: &core::ffi::CStr = c"Server::restart_worker_process";
     let pid = status.pid();
+    crate::event_worker::native::cleanup_task_result_socket(serv, pid);
     serv.counters()
         .worker_exits
         .fetch_add(1, core::sync::atomic::Ordering::Release);

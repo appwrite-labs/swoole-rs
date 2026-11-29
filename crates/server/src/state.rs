@@ -34,6 +34,10 @@ pub struct ServerState {
     /// `upload_tmp_dir`, the HTTP server's directory for uploaded files
     /// (`None`: `/tmp`), as `set()` gave it.
     upload_tmp_dir: std::sync::Mutex<Option<Box<[u8]>>>,
+    /// `task_result_directory_`: where each event worker binds the socket that takes
+    /// the task results a replacement received for it. Made in process mode with the
+    /// task pool, and removed with it.
+    task_result_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// `chroot_`, `user_`, `group_`, `pid_file` and `document_root`, in
     /// [`ServerText`] order. Readers share the value; a write replaces it.
     texts: [std::sync::Mutex<std::sync::Arc<[u8]>>; 5],
@@ -261,6 +265,7 @@ impl ServerState {
             ports: Ports::default(),
             callbacks: crate::callbacks::ServerCallbacks::new(),
             upload_tmp_dir: std::sync::Mutex::new(None),
+            task_result_dir: std::sync::Mutex::new(None),
             texts: Default::default(),
             locked: FdLock::default(),
             local_bounds: crate::shared::FdBounds::default(),
@@ -506,6 +511,41 @@ impl ServerState {
         c_path(dir.as_deref().unwrap_or(b"/tmp"))
     }
 
+    /// `Server::create_task_result_directory(uid, gid)`: a directory of this server's
+    /// own under `/tmp`, given to `owner` when the workers run as another user.
+    pub(crate) fn create_task_result_dir(&self, owner: Option<(u32, u32)>) -> bool {
+        let Some(dir) = make_task_result_dir() else {
+            return false;
+        };
+        let owned = owner
+            .is_none_or(|(uid, gid)| std::os::unix::fs::chown(&dir, Some(uid), Some(gid)).is_ok());
+        *lock(&self.task_result_dir) = Some(dir);
+        if !owned {
+            self.destroy_task_result_dir();
+        }
+        owned
+    }
+
+    /// `Server::destroy_task_result_directory()`: the sockets left in the directory,
+    /// then the directory.
+    pub(crate) fn destroy_task_result_dir(&self) {
+        let Some(dir) = lock(&self.task_result_dir).take() else {
+            return;
+        };
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+                _ = std::fs::remove_file(entry.path());
+            }
+        }
+        _ = std::fs::remove_dir(dir);
+    }
+
+    /// `Server::get_task_result_socket_path(pid)`; none without the directory.
+    pub(crate) fn task_result_socket(&self, pid: c_int) -> Option<std::path::PathBuf> {
+        let dir = lock(&self.task_result_dir);
+        dir.as_deref().map(|dir| task_result_socket(dir, pid))
+    }
+
     /// The master's pid in the pid file, when there is one.
     pub(crate) fn write_pid(&self) {
         let file = self.text(ServerText::PidFile);
@@ -558,6 +598,30 @@ pub(crate) fn boxed(
 
 #[cfg(test)]
 pub(crate) use tests::TestServer;
+
+/// `<directory>/<pid>.sock`.
+fn task_result_socket(dir: &std::path::Path, pid: c_int) -> std::path::PathBuf {
+    dir.join(format!("{pid}.sock"))
+}
+
+/// `mkdtemp("/tmp/swoole.task-result.XXXXXX")`: a new directory only its owner can
+/// use, or none when it can't be made.
+fn make_task_result_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    // A taken name is drawn again, as mkdtemp does.
+    for _ in 0..64 {
+        let mut suffix = [0; 7];
+        swoole_rs_corebase::swoole_random_string(&mut suffix);
+        let name = suffix.split_last().map_or(&[][..], |(_, name)| name);
+        let dir = format!("/tmp/swoole.task-result.{}", name.escape_ascii());
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Some(dir.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
 
 /// A lock of one of the state's lists, which a panic can't leave inconsistent.
 fn lock<T>(list: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -702,6 +766,35 @@ pub(crate) mod tests {
             "failures keep the root"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn task_result_sockets_are_named_by_pid_in_the_servers_own_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::Path::new("/tmp/swoole.task-result.AbC123");
+        let socket = task_result_socket(dir, 4321);
+        assert_eq!(
+            socket.to_str(),
+            Some("/tmp/swoole.task-result.AbC123/4321.sock")
+        );
+
+        let state = ServerState::new();
+        assert_eq!(state.task_result_socket(1), None, "no directory yet");
+        state.destroy_task_result_dir();
+        assert!(state.create_task_result_dir(None));
+        let socket = state.task_result_socket(1).unwrap();
+        let dir = socket.parent().unwrap().to_owned();
+        let name = dir.to_str().unwrap();
+        let suffix = name.strip_prefix("/tmp/swoole.task-result.").unwrap();
+        assert!(suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        assert_eq!(socket, dir.join("1.sock"));
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "its owner's alone");
+        // Sockets left behind go with the directory; a dot file would keep it.
+        std::fs::write(&socket, b"").unwrap();
+        state.destroy_task_result_dir();
+        assert!(!dir.exists());
+        assert_eq!(state.task_result_socket(1), None);
     }
 
     #[test]

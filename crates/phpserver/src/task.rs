@@ -205,8 +205,11 @@ pub(crate) struct Pending {
 }
 
 /// A reloading worker owns each per-task callback and suspended task waiter until completion.
-pub(crate) fn tasks_complete(_: &mut usize) -> bool {
-    crate::lifecycle::with_tasks(|tasks| tasks.callbacks.is_empty() && tasks.coroutines.is_empty())
+pub(crate) fn tasks_complete(event_num: &mut usize) -> bool {
+    swoole_rs_server::task_result::drained(event_num)
+        && crate::lifecycle::with_tasks(|tasks| {
+            tasks.callbacks.is_empty() && tasks.coroutines.is_empty()
+        })
 }
 
 fn facts(server: view::Server<'_>) -> Facts {
