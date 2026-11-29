@@ -162,9 +162,9 @@ pub struct PortConfig {
     /// Base mode's per-worker connection counts (`gs->connection_nums`): an
     /// `AtomicU32` per worker, which [`Self::delete`] unmaps.
     pub(crate) connection_nums: crate::table::Table<core::sync::atomic::AtomicU32>,
-    /// The non-threaded PHP Port object's property, installed once at bind/listen.
-    /// Shared callback storage only: it must not own the server. The PHP object
-    /// clears its callbacks on release, including when the object is freed first.
+    /// The non-threaded PHP Port object's property, installed once at bind/listen:
+    /// readers of the callbacks the PHP object owns, and clears on release,
+    /// including when the object is freed first. It must not own the server.
     pub property: std::cell::OnceCell<std::rc::Rc<dyn core::any::Any>>,
     /// `open_websocket_{close,ping,pong}_frame` as bits 0, 1 and 2.
     pub websocket_frames: Setting<u8>,
@@ -205,8 +205,8 @@ pub struct TlsState {
     >,
 }
 
-/// A `package_length_func`'s owner, whose callable a measure hands the port's length
-/// callback.
+/// What a measure hands the port's length callback to find its `package_length_func`
+/// by: a reader of the slot the PHP Port object owns the callable in.
 pub type LengthOwner = std::rc::Rc<dyn core::any::Any>;
 
 /// The next port's [`PortConfig::length_key`]: never reused, so an owner a freed port

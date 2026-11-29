@@ -6,6 +6,13 @@ use swoole_rs_zend::{bailout, host::callable::Callable};
 
 /// How a crate runs a protocol's length callable.
 pub trait PackageLength {
+    /// The callable `owner` names: `owner` itself, as a client and a coroutine
+    /// socket keep theirs.
+    #[must_use]
+    fn callable(owner: Rc<dyn Any>) -> Option<Rc<Callable>> {
+        owner.downcast().ok()
+    }
+
     /// The packet length `callable` returns for `bytes` so far (0: not yet
     /// known), or `None` when it failed or returned a negative length, with any
     /// bailout deferred.
@@ -21,7 +28,7 @@ pub fn length<L: PackageLength>(
     owner: Option<Rc<dyn Any>>,
     packet: &mut PacketLength,
 ) -> Option<usize> {
-    let callable = owner?.downcast::<Callable>().ok()?;
+    let callable = L::callable(owner?)?;
     let length = L::length(&callable, packet.bytes());
     // A callback may replace its own last stored reference.
     drop(callable);

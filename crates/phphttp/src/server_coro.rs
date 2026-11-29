@@ -59,16 +59,13 @@ impl Custom for Data {
 
 impl Data {
     fn trace(&self, roots: &mut swoole_rs_zend::GcRoots) {
+        use swoole_rs_zend::Refs as _;
         if let Some(server) = self.0.get() {
             server.clients.with_taken(|clients| roots.owned(clients));
-            server.default_handler.with_taken(|handler| {
-                if let Some(handler) = handler {
-                    Callable::trace(handler, roots);
-                }
-            });
+            server.default_handler.trace(roots);
             server.handlers.with_taken(|handlers| {
                 for (_, handler) in handlers {
-                    Callable::trace(handler, roots);
+                    handler.trace(roots);
                 }
             });
         }

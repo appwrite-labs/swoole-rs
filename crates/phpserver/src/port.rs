@@ -3,7 +3,7 @@
 use crate::{
     callable::Callable,
     port_settings::{self, Source as _},
-    settings::{Settings, Stop},
+    settings::{Settings, Step, Stop},
 };
 use std::{
     cell::{Cell, OnceCell},
@@ -15,9 +15,11 @@ use std::{
 use swoole_rs_corebase::CellExt;
 use swoole_rs_phpstubs::server_port;
 use swoole_rs_ports::{PropertyDefault, class_properties};
-use swoole_rs_server::{SharedServer, view};
+use swoole_rs_server::{SharedServer, port_config::LengthOwner, view};
 use swoole_rs_zend::{
-    Call, Custom, CustomClass, E_WARNING, Minit, Owned, Value, ZString, bailout, message,
+    Call, Custom, CustomClass, E_WARNING, Held, Minit, Owned, Value, ZString, bailout,
+    host::callable::{Slots, SlotsRef},
+    message,
     sys::{ZEND_ACC_PRIVATE, ZEND_ACC_PUBLIC},
 };
 use swoole_rs_zend::{method_table, sys as z};
@@ -25,28 +27,18 @@ use swoole_rs_zend::{method_table, sys as z};
 /// `PHP_SWOOLE_SERVER_PORT_CALLBACK_NUM`.
 const CALLBACKS: usize = swoole_rs_ports::PortCallback::ALL.len();
 
-/// The port's callables, shared with dispatch through the port's slot (or
-/// [`PROPERTIES`] in thread mode). Server ownership stays in [`PortData`] so
-/// the dispatch reference cannot form a cycle. A callback slot is taken out
-/// and put back with nothing in between that runs PHP code.
-pub struct PortProperty {
-    callbacks: [Cell<Option<Callable>>; CALLBACKS],
-}
+/// The slot of the port's `package_length_func`, after its callbacks'.
+const LENGTH: usize = CALLBACKS;
 
-impl PortProperty {
-    /// Select a callable while its slot is temporarily taken, without running PHP.
-    #[inline]
-    fn select<R>(
-        &self,
-        kind: swoole_rs_ports::PortCallback,
-        select: impl FnOnce(&Option<Callable>) -> R,
-    ) -> R {
-        let Some(slot) = self.callbacks.get(kind.index()) else {
-            return select(&None);
-        };
-        slot.with_taken(|callable| select(callable))
-    }
-}
+/// What the Port object owns and the cycle collector is told of: its callbacks and
+/// this thread's `package_length_func`.
+type Callables = Slots<{ CALLBACKS + 1 }>;
+
+/// The port's callables as dispatch reads them, through the port's slot (or
+/// [`PROPERTIES`] in thread mode) and this thread's length registry. The Port
+/// object owns them ([`PortData`]), so a reader neither keeps them alive nor forms
+/// a cycle.
+pub type PortProperty = SlotsRef<{ CALLBACKS + 1 }>;
 
 thread_local! {
     /// `php_swoole_server_{get,set}_port_property`: this thread's
@@ -71,13 +63,13 @@ pub(crate) fn callback(
     port: view::Port<'_>,
     kind: swoole_rs_ports::PortCallback,
 ) -> Option<Callable> {
-    property(port, |property| property.select(kind, Clone::clone)).flatten()
+    property(port, |property| property.get(kind.index()))?
 }
 
 /// Whether the port has a callable, without taking a reference to the callable.
 #[inline]
 pub(crate) fn has_callback(port: view::Port<'_>, kind: swoole_rs_ports::PortCallback) -> bool {
-    property(port, |property| property.select(kind, Option::is_some)).unwrap_or(false)
+    property(port, |property| property.is_some(kind.index())).unwrap_or(false)
 }
 
 /// Borrow the callback storage just long enough to select a slot; no PHP runs here.
@@ -109,36 +101,17 @@ pub struct PortData {
     /// Which of the server's ports, by address; null before `new_object` and
     /// after `release`.
     port: Cell<*mut c_void>,
-    property: Rc<PortProperty>,
+    held: Callables,
     /// The port's share in its server, once `new_object` bound it.
     serv: OnceCell<SharedServer>,
     /// Whether the port names its server: from `new_object` until `release`.
     bound: Cell<bool>,
 }
 
-/// The public ports array holds the PHP reference. The property identity guards
-/// against Zend reusing the handle for another Port after the array is edited.
-pub(crate) struct PortRef {
-    object: swoole_rs_zend::Weak<PortData>,
-    property: Weak<PortProperty>,
-}
-
-impl PortRef {
-    pub(crate) fn of(value: &Value) -> Option<Self> {
-        Some(Self {
-            object: swoole_rs_zend::Weak::of(value)?,
-            property: Rc::downgrade(&value.custom::<PortData>()?.property),
-        })
-    }
-
-    pub(crate) fn get(&self) -> Option<Owned> {
-        let value = self.object.get()?;
-        let data = value.custom::<PortData>()?;
-        std::ptr::eq(Rc::as_ptr(&data.property), self.property.as_ptr()).then_some(value)
-    }
-}
-
 impl Custom for PortData {
+    /// `php_swoole_server_port_get_gc`.
+    const HELD: Option<fn(&Self) -> &dyn Held> = Some(|data| &data.held);
+
     fn class() -> &'static CustomClass<Self> {
         &PORT
     }
@@ -147,23 +120,21 @@ impl Custom for PortData {
     fn new() -> Self {
         Self {
             port: Cell::new(ptr::null_mut()),
-            property: Rc::new(PortProperty {
-                callbacks: Default::default(),
-            }),
+            held: Callables::default(),
             serv: OnceCell::new(),
             bound: Cell::new(false),
         }
     }
 
+    /// `php_swoole_server_port_free_object`'s deref, for a Port the Server no
+    /// longer keeps.
+    fn free(&self, _: swoole_rs_zend::FreeProperties<'_>) {
+        self.release();
+    }
+
     /// In thread mode only, as upstream (`#ifndef SW_THREAD`).
     fn serializable() -> bool {
         crate::server::THREAD.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for PortData {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -180,21 +151,39 @@ impl PortData {
         crate::server::port_of(self.serv.get()?.view(), self.port.get())
     }
 
+    /// Own `callable` as the `package_length_func`: what this thread's registry finds
+    /// it by, and the one it replaced, for the caller to drop once that is registered.
+    fn own_length(&self, callable: Callable) -> (LengthOwner, Option<Callable>) {
+        let replaced = self.held.replace(LENGTH, Some(callable));
+        (self.held.share(), replaced)
+    }
+
+    /// `set()`'s `package_length_func` in a worker thread ([`port_settings::worker_length`]);
+    /// nothing for a port `release` unbound.
+    fn worker_length(&self, settings: &Value) -> Step {
+        let own = |callable| self.own_length(callable);
+        match self.port() {
+            Some(port) => port_settings::worker_length(port, &own, settings),
+            None => Ok(()),
+        }
+    }
+
     /// `php_swoole_server_port_deref`: drop the callables and the port's link,
     /// all of them even when a destructor leaves a bailout pending.
     fn release(&self) {
         if self.bound.get() {
-            for slot in &self.property.callbacks {
+            for index in 0..CALLBACKS {
                 // Out of its slot first: a destructor this runs may reach the slot again.
-                drop(slot.take());
+                drop(self.held.replace(index, None));
             }
             self.bound.set(false);
         }
         if let Some(port) = self.port() {
-            // This thread's owner, out of its registry first: a destructor this runs
-            // may reach the port again.
+            // This thread's reader, out of its registry before the callable goes: its
+            // destructor may reach the port again.
             drop(port.config().replace_length_owner(None));
         }
+        drop(self.held.replace(LENGTH, None));
         self.port.set(ptr::null_mut());
     }
 }
@@ -233,7 +222,7 @@ pub(crate) fn new_object(serv: SharedServer, port: view::Port<'_>) -> Owned {
     // `php_swoole_server_set_port_property`.
     let config = port.config();
     if crate::server::THREAD.load(Ordering::Relaxed) {
-        let property = Rc::downgrade(&data.property);
+        let property = Rc::downgrade(&data.held.share());
         let index = usize::from(config.object_id);
         with_properties(|properties| {
             if properties.len() <= index {
@@ -245,7 +234,7 @@ pub(crate) fn new_object(serv: SharedServer, port: view::Port<'_>) -> Owned {
         });
     } else {
         // Each non-threaded ListenPort gets its object once: during bind, or listen.
-        config.property.get_or_init(|| data.property.clone());
+        config.property.get_or_init(|| data.held.share());
     }
     zport
 }
@@ -259,6 +248,12 @@ pub(crate) fn bound_port(object: &Value) -> Option<view::Port<'_>> {
         crate::server::invalid(c"Swoole\\Server\\Port");
         None
     })
+}
+
+/// [`PortData::worker_length`] of the Port object `object` holds.
+pub(crate) fn worker_length(object: &Value, settings: &Value) -> Step {
+    let data = object.custom::<PortData>();
+    data.map_or(Ok(()), |data| data.worker_length(settings))
 }
 
 /// [`PortData::release`] of a Port object the Server keeps.
@@ -336,7 +331,6 @@ fn destruct(_: &Call) {}
 
 fn on(call: &Call) {
     let Some(data) = data(call) else { return };
-    let slots = &data.property.callbacks;
     let Some(serv) = bound_server(call) else {
         return;
     };
@@ -366,17 +360,15 @@ fn on(call: &Call) {
     }
     // The property write, the release and the create can each run PHP that
     // calls on() again, so no borrow of the slot lives across them.
-    let Some(slot) = slots.get(index.index()) else {
-        return call.set_bool(false);
-    };
-    drop(slot.take());
+    let replace = |callable| data.held.replace(index.index(), callable);
+    drop(replace(None));
     if swoole_rs_zend::bailout::pending() {
         return;
     }
     let Some(callable) = crate::callable::create(cb) else {
         return call.set_bool(false);
     };
-    crate::callable::install(slot, callable);
+    crate::callable::install(replace, callable);
     crate::dispatch::port_hook(serv, index);
     call.set_bool(true);
 }
@@ -441,26 +433,29 @@ fn set(call: &Call) {
         return;
     };
     if serv.is_worker_thread() {
-        if port_settings::worker_length(port, settings).is_ok() {
+        if data.worker_length(settings).is_ok() {
             call.set_bool(false);
         }
         return;
     }
-    if apply_settings(port, serv, settings).is_err() {
+    if apply_settings(port, serv, &|callable| data.own_length(callable), settings).is_err() {
         return call.set_bool(false);
     }
     bailout::defer(finish(call, settings));
 }
 
 /// The `ListenPort` and TLS options of `set()`.
-fn apply_settings(port: view::Port<'_>, serv: view::Server<'_>, vht: &Value) -> Result<(), Stop> {
-    let source = port_settings::Zend {
-        settings: Settings {
-            serv,
-            vht: vht.array(),
-        },
-        port,
+fn apply_settings(
+    port: view::Port<'_>,
+    serv: view::Server<'_>,
+    length: port_settings::OwnLength<'_>,
+    vht: &Value,
+) -> Result<(), Stop> {
+    let settings = Settings {
+        serv,
+        vht: vht.array(),
     };
+    let source = port_settings::Zend::new(settings, port, length);
     port_settings::apply(&source)?;
     // A reference of this call's own, which keeps the context live throughout.
     let (ssl, kind, context) = source.config(|c| (c.ssl, c.r#type, c.ssl_context.get()));
@@ -477,4 +472,10 @@ swoole_rs_zend::handlers! {
     zim_swoole_server_port_set => set;
     zim_swoole_server_port_getCallback => get_callback;
     zim_swoole_server_port_getSocket => get_socket;
+}
+
+/// The `package_length_func` this thread's registry finds by `owner`, a Port
+/// object's [`PortProperty`].
+pub(crate) fn length_callable(owner: &dyn std::any::Any) -> Option<Callable> {
+    owner.downcast_ref::<PortProperty>()?.get(LENGTH)
 }

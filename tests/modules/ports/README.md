@@ -71,7 +71,8 @@ python3 tests/modules/ports/php.py --engine ... --output REPORT
 ```
 
 - `configuration.py` compares setting conversion, reentry, ignored SSL, port
-  collection and the six fatal rejections across engines. It checks that a
+  collection and the six fatal rejections across engines, and checks on the
+  candidate alone that the server keeps a Port its `ports` array no longer holds. It checks that a
   throwing conversion propagates the original exception before type validation. Before running it checks that the
   one engine with the ports feature bit is the extension the build manifest
   names (pin and SHA-256).

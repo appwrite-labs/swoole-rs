@@ -1090,11 +1090,16 @@ impl Value {
     /// (`IS_OBJ_FREE_CALLED`): a new reference to it would dangle.
     #[inline]
     pub(crate) fn copy_unfreed(&self) -> Option<Owned> {
-        let freeing = self.object().is_some()
+        (!self.freeing()).then(|| self.copy())
+    }
+
+    /// Whether the zval holds an object whose free has begun (`IS_OBJ_FREE_CALLED`).
+    #[inline]
+    pub(crate) fn freeing(&self) -> bool {
+        self.object().is_some()
             && self.counted().is_some_and(|counted| {
                 counted[TYPE_INFO].get() & crate::sys::IS_OBJ_FREE_CALLED != 0
-            });
-        (!freeing).then(|| self.copy())
+            })
     }
 
     /// `ZVAL_COPY`: the same value with a reference of its own.

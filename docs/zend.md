@@ -108,6 +108,21 @@ properties. It can release uploaded files from a declared property, preserving
 PHP's replacement of that array, but cannot expose the object as a `Value` or run
 methods through it. General PHP callbacks belong in the earlier destruct step.
 
+Data that holds PHP references a cycle can go by (callables, other objects) names
+them with `Custom::HELD` (`Some(|data| &data.held)`), which gives the class a
+`get_gc` handler with no `unsafe` in the family crate. Only this crate implements
+`Held`: cells (`Cell<T>`, `host::callable::Slots`, arrays and tuples of them) of
+owning containers (`Owned`, `Rc<Callable>`, `Option`, `Vec`). The collector frees a
+value once every reference to it was reported by garbage, so each rule exists to
+make a reported reference one that goes with its object: the field must lie in the
+object's data (checked by address at each visit), a callable another `Rc` also
+holds is not reported, and the object's free empties the cells before the data's
+`Drop` could move them elsewhere. `Slots` are callables the object owns while
+native code that must not keep the object alive reads them through a `SlotsRef`
+(a port's callbacks, which dispatch reads through the `ListenPort`). The
+collector frees a cycle's objects one after another, so `custom()` gives none
+for an object whose free has begun: one that still holds it finds no data.
+
 Mirror upstream's ZPP block exactly: the same min/max, defaults and failure
 return value. Errors are Zend's own (`zend_wrong_parameters_count_error`,
 `zend_wrong_parameter_error`), so messages match.

@@ -18,7 +18,7 @@ def attest(manifest,metadata):
 
 CASES={
     'convert_eof':None, 'convert_length_type':None, 'settings_release_reentry':None,
-    'port_property_cycle':None, 'callback_release_reentry':None, 'ignored_ssl':None,
+    'port_property_cycle':None, 'listened_port_cycle':None, 'port_outlives_ports_array':None, 'callback_release_reentry':None, 'ignored_ssl':None,
     'fatal_empty_eof':'package_eof cannot be an empty string',
     'fatal_long_eof':'package_eof max length is 8',
     'fatal_length_type':'unknown package_length_type',
@@ -27,6 +27,8 @@ CASES={
     'fatal_body_alias':"'package_body_offset' value is too large",
     'conversion_throw':'Uncaught RuntimeException: port conversion sentinel',
 }
+# The Rust object model's own ownership rules: run on the candidate alone.
+CANDIDATE={'port_outlives_ports_array'}
 
 
 def main():
@@ -35,9 +37,10 @@ def main():
     report={'scope':__doc__,'engines':[e.metadata() for e in engines],'results':[],'passed':False,'unmeasured_cases':[c for c in CASES if a.case and c not in a.case]}
     try:report['candidate_attestation']=attest(a.build_manifest,report['engines'])
     except Exception as error:report['candidate_attestation']={'passed':False,'error':str(error)};write_report(a.output,report);return 1
-    for engine in engines:
+    for engine,metadata in zip(engines,report['engines']):
         for case,message in CASES.items():
             if a.case and case not in a.case:continue
+            if case in CANDIDATE and not metadata['rust_feature_bits']&8388608:continue
             command=engine.command('-d','display_errors=stderr',script,case);r=run_isolated(command,timeout=20)
             observations=[]
             for line in r.stdout.splitlines():
