@@ -146,21 +146,20 @@ impl<'a> ResultSlot<'a> {
         DataHead::from_bytes(&bytes)
     }
 
-    /// Clear this single wait's slot under its lock and return any file to unlink after unlocking.
-    fn abandon(self, task_id: std::ffi::c_long) -> Option<std::ffi::CString> {
+    /// Clear this single wait's slot under its lock and return any finished result, whose
+    /// file is unlinked after unlocking.
+    fn abandon(self, task_id: std::ffi::c_long) -> Option<Vec<u8>> {
         let head = self.head();
         if head.fd != task_id || head.ext_flags & TASK_WAITALL != 0 {
             return None;
         }
-        let path = match head.event()? {
-            ServerEvent::Finish => {
-                self.read(|bytes| Packed::from_bytes(bytes)?.spill_path().map(CStr::to_owned))
-            }
+        let result = match head.event()? {
+            ServerEvent::Finish => Some(self.read(<[u8]>::to_vec)),
             ServerEvent::Task => None,
             _ => return None,
         };
         self.clear();
-        path
+        result
     }
 
     /// Whether this slot still belongs to the task completing under the worker lock.
@@ -372,8 +371,8 @@ impl<'a, H: TaskHost> Waiting<'a, H> {
             tasks.host.lock(true);
             let abandoned = result.abandon(task_id);
             tasks.host.lock(false);
-            if let Some(path) = abandoned {
-                _ = crate::sys::unlink(&path);
+            if let Some(result) = abandoned.as_deref().and_then(Packed::from_bytes) {
+                result.discard();
             }
         }
         waited
@@ -681,9 +680,10 @@ mod tests {
             ext_flags: crate::constants::TaskFlag::SW_TASK_TMPFILE.bits(),
             ..DataHead::default()
         };
-        slot.store(&[head.to_bytes().as_slice(), &payload].concat());
+        let stored = [head.to_bytes().as_slice(), &payload].concat();
+        slot.store(&stored);
         assert!(slot.abandon(8).is_none());
-        assert_eq!(slot.abandon(7).as_deref(), Some(path));
+        assert_eq!(slot.abandon(7), Some(stored));
         assert!(slot.abandon(7).is_none());
         head.ext_flags |= TASK_WAITALL;
         slot.store(&head.to_bytes());

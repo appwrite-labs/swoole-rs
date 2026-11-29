@@ -344,7 +344,7 @@ pub fn finish(
         }
         _ = lock.map(SharedMutex::unlock);
         if !waiting {
-            buf.discard();
+            buf.packed().discard();
             return false;
         }
         let flag = 1u64.to_ne_bytes();

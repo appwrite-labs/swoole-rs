@@ -1168,7 +1168,6 @@ mod tests {
         let pending = php::reserve(1, true).unwrap();
         let id = pending.id().get();
         assert!(pending.commit(Counter(Cell::new(0), Rc::clone(&released))));
-        p.timer().select();
         for _ in 0..2 {
             p.timer().update(id, 0);
             p.timer().select();
