@@ -307,6 +307,15 @@ pub(crate) fn worker_start_callback(serv: view::Server<'_>, worker: Worker<'_>) 
     if config.mode_ == Mode::Process {
         // Upstream ignores whether the session list became read-only.
         _ = serv.state().tables_ref().protect_sessions(libc::PROT_READ);
+        if worker_type() == Some(WorkerType::Event) && config.task_worker_num.get() > 0 {
+            // The channel's own exit condition, which a host with tasks of its own
+            // to wait for replaces in its start callback: without one the socket a
+            // draining worker listens on keeps its reactor from ending.
+            swoole_rs_corebase::reactor::swr_v1_event_set_exit_condition(
+                swoole_rs_corebase::reactor::ExitCondition::ServerTask,
+                crate::task_result::drained,
+            );
+        }
     }
     call_worker_start_callback(serv, worker);
 }
