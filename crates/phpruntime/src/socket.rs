@@ -237,11 +237,13 @@ impl Socket {
         let socket = self.co();
         // The body holds a `Copy` handle; a cancellation may resume a coroutine
         // that runs PHP.
-        swoole_rs_zend::contain_with(|| {
+        let cancelled = swoole_rs_zend::contain_with(|| {
             socket.cancel(Events::WRITE);
             socket.cancel(Events::READ);
-            socket.move_fd();
-        })
+        });
+        // Outside the trap: a bailout must not leave the descriptor to the drop.
+        socket.move_fd();
+        cancelled
     }
 
     /// `setsockopt(level, name, value)`; `logged` through the coroutine
