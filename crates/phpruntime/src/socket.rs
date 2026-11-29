@@ -8,7 +8,7 @@ use std::{
 };
 use swoole_rs_corebase::lent::lend_spare;
 use swoole_rs_corebase::log::set_last_error;
-use swoole_rs_corebase::reactor::{SocketAddress, SocketFields, TimeoutKind};
+use swoole_rs_corebase::reactor::{Events, SocketAddress, SocketFields, TimeoutKind};
 use swoole_rs_corebase::tls::upstream::{recv_sync, send_sync, socket_ssl_close};
 use swoole_rs_hooks::co_socket::{Co, OwnedCo};
 use swoole_rs_zend::{E_ERROR, Owned, Value, ZString, bailout::Bailout};
@@ -213,6 +213,35 @@ impl Socket {
 
     pub(crate) fn close(&self) -> Result<bool, Bailout> {
         co::close_trapped(self.co())
+    }
+
+    /// `new SocketImpl(fd, SW_SOCK_RAW)` with `set_nonblock()`; `None`, leaving
+    /// `fd` open, when it can't be made non-blocking.
+    pub(crate) fn wrap(fd: i32) -> Option<Self> {
+        const RAW: i32 = swoole_rs_corebase::constants::SocketType::SW_SOCK_RAW as i32;
+        let socket = co::make(fd, 0, RAW, 0, false)
+            .map_err(Bailout::defer)
+            .ok()?;
+        if socket.with_record(false, |record| record.set_nonblock().ok) {
+            return Some(socket);
+        }
+        socket.co().move_fd();
+        None
+    }
+
+    /// Cancel both directions and `move_fd()`, inside `zend_try`: the descriptor
+    /// stays open for its other owner.
+    /// # Errors
+    /// A coroutine the cancellation resumed bailed out.
+    pub(crate) fn release_fd(&self) -> Result<(), Bailout> {
+        let socket = self.co();
+        // The body holds a `Copy` handle; a cancellation may resume a coroutine
+        // that runs PHP.
+        swoole_rs_zend::contain_with(|| {
+            socket.cancel(Events::WRITE);
+            socket.cancel(Events::READ);
+            socket.move_fd();
+        })
     }
 
     /// `setsockopt(level, name, value)`; `logged` through the coroutine

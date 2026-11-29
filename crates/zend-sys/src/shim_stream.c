@@ -1,9 +1,11 @@
 #include "shim.h"
 /* Swoole's coroutine socket streams (crates/phpruntime). Stays C (docs/zend.md,
  * What stays C): bailout (notifiers, frees and factories run PHP), globals
- * (FG(default_socket_timeout), EG(active)), version (has_buffered_data from 8.3,
- * the STREAMS_DC debug ABI, timeval's field widths) and allocator
- * (php_stream_alloc: on a debug PHP its _rel form needs the caller's STREAMS_DC). */
+ * (FG(default_socket_timeout), EG(active), EG(regular_list)), version
+ * (has_buffered_data from 8.3, the STREAMS_DC debug ABI, timeval's field widths),
+ * allocator (php_stream_alloc: on a debug PHP its _rel form needs the caller's
+ * STREAMS_DC; pefree of PHP's socket record) and budget (operations tables, whose
+ * entries take PHP's untyped pointers). */
 #include "shim_stream.h"
 
 /* version: has_buffered_data first appeared in PHP 8.3. */
@@ -187,6 +189,111 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
                            swr_v1_phpruntime_socket_stat, socket_set_option}
 const php_stream_ops swoole_runtime_socket_ops = SOCKET_OPS("socket/coroutine");
 static const php_stream_ops unix_socket_ops = SOCKET_OPS("unix_socket");
+
+/* Standard streams over a socket (HOOK_STDIO): php://stdin, stdout, stderr and
+ * fd/N, which PHP opens with its own socket operations. A stream is marked when it
+ * opens or the hook turns on, and becomes Rust's on its first coroutine read or write. */
+static php_stream_ops stdio_marked_ops, stdio_coroutine_ops;
+static const php_stream_wrapper *php_wrapper;
+static php_stream_wrapper_ops stdio_wrapper_ops;
+static php_stream_wrapper stdio_wrapper;
+
+/* Rust's operations (crates/phpruntime/src/stream.rs). `marked` is PHP's record of a
+ * stream not yet Rust's, else NULL. False for PHP's own operation to run. */
+bool swr_v1_phpruntime_stdio_read(
+    php_stream *stream, const php_netstream_data_t *marked, struct iovec out, ssize_t *done);
+bool swr_v1_phpruntime_stdio_write(
+    php_stream *stream, const php_netstream_data_t *marked, struct iovec data, ssize_t *done);
+bool swr_v1_phpruntime_stdio_option(
+    php_stream *stream, int option, int value, const struct timeval *timeout);
+bool swr_v1_phpruntime_stdio_hooked(void);
+
+/* budget: the operations table tells which record the untyped abstract holds. */
+static const php_netstream_data_t *stdio_marked(const php_stream *stream) {
+    return stream->ops == &stdio_marked_ops ? stream->abstract : NULL;
+}
+
+/* budget: PHP's operation takes the raw span Rust declined. */
+static ssize_t stdio_read(php_stream *stream, char *buf, size_t count) {
+    ssize_t done;
+    return swr_v1_phpruntime_stdio_read(stream, stdio_marked(stream), lend(buf, count), &done)
+               ? done : php_stream_socket_ops.read(stream, buf, count);
+}
+
+static ssize_t stdio_write(php_stream *stream, const char *buf, size_t count) {
+    ssize_t done;
+    return swr_v1_phpruntime_stdio_write(stream, stdio_marked(stream), lend(buf, count), &done)
+               ? done : php_stream_socket_ops.write(stream, buf, count);
+}
+
+/* budget: the option tag types the untyped parameter; PHP's operation takes the rest. */
+static int stdio_set_option(php_stream *stream, int option, int value, void *ptrparam) {
+    if (!stream->abstract) {
+        return PHP_STREAM_OPTION_RETURN_ERR;
+    }
+    if (swr_v1_phpruntime_stdio_option(stream, option, value,
+            option == PHP_STREAM_OPTION_READ_TIMEOUT ? ptrparam : NULL)) {
+        return PHP_STREAM_OPTION_RETURN_OK;
+    }
+    return php_stream_socket_ops.set_option(stream, option, value, ptrparam);
+}
+
+/* allocator: PHP's record is freed as the stream's persistence allocated it. */
+void swr_zend_stdio_adopt(php_stream *stream) {
+    pefree(stream->abstract, stream->is_persistent);
+    stream->abstract = NULL;
+    stream->ops = &stdio_coroutine_ops;
+}
+
+static void stdio_mark(php_stream *stream) {
+    if (stream->ops == &php_stream_socket_ops) {
+        stream->ops = &stdio_marked_ops;
+    }
+}
+
+/* globals: EG(regular_list) holds the streams already open. */
+void swr_zend_stdio_mark_all(void) {
+    zval *value;
+    ZEND_HASH_FOREACH_VAL(&EG(regular_list), value) {
+        zend_resource *resource = Z_RES_P(value);
+        if (resource->type == php_file_le_stream() &&
+            ((php_stream *) resource->ptr)->wrapper == &stdio_wrapper) {
+            stdio_mark(resource->ptr);
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+/* version: the opener forwards the build's debug caller arguments. */
+static php_stream *stdio_opener(php_stream_wrapper *wrapper, const char *path, const char *mode,
+    int options, zend_string **opened_path, php_stream_context *context STREAMS_DC) {
+    php_stream *stream = php_wrapper->wops->stream_opener(
+        wrapper, path, mode, options, opened_path, context STREAMS_CC);
+    if (stream && !(options & STREAM_OPEN_FOR_INCLUDE) && swr_v1_phpruntime_stdio_hooked()) {
+        stdio_mark(stream);
+    }
+    return stream;
+}
+
+/* budget: the tables copy PHP's and Rust's operations, and "php" opens through the
+ * opener above, from MINIT until MSHUTDOWN restores PHP's wrapper. */
+void swr_zend_stdio_wrap(bool wrap) {
+    if (wrap) {
+        stdio_marked_ops = php_stream_socket_ops;
+        stdio_marked_ops.read = stdio_read;
+        stdio_marked_ops.write = stdio_write;
+        stdio_coroutine_ops = swoole_runtime_socket_ops;
+        stdio_coroutine_ops.read = stdio_read;
+        stdio_coroutine_ops.write = stdio_write;
+        stdio_coroutine_ops.set_option = stdio_set_option;
+        php_wrapper = zend_hash_str_find_ptr(php_stream_get_url_stream_wrappers_hash_global(), ZEND_STRL("php"));
+        stdio_wrapper_ops = *php_wrapper->wops;
+        stdio_wrapper_ops.stream_opener = stdio_opener;
+        stdio_wrapper = *php_wrapper;
+        stdio_wrapper.wops = &stdio_wrapper_ops;
+    }
+    php_unregister_url_stream_wrapper("php");
+    php_register_url_stream_wrapper("php", wrap ? &stdio_wrapper : php_wrapper);
+}
 
 /* allocator: php_stream_alloc expands to the build's debug allocation ABI. */
 int swr_zend_try_socket_stream_alloc(const char *persistent, bool unix_stream, php_stream **stream) {

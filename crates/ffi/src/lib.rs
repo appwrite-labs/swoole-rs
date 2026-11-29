@@ -231,6 +231,7 @@ static FAMILIES: swoole_rs_phpswoole::Families = {
                     swoole_rs_curl::minit,
                 );
             },
+            mshutdown: swoole_rs_phpruntime::mshutdown,
             rshutdown: swoole_rs_phpruntime::rshutdown,
         },
         events: swoole_rs_phpswoole::EventSteps {
