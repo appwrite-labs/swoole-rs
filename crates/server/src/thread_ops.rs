@@ -293,6 +293,10 @@ pub(crate) fn main_loop(serv: view::Server<'_>, id: u16) {
     )]
     let _ = swoole_rs_corebase::reactor::event_api::swoole_event_wait();
     if swoole_rs_corebase::process::pool::bailout_pending() {
+        // The replacement thread reads the rest of a packet this one began: what it
+        // reassembled so far goes back to this thread's allocator while it lives.
+        record.message_bus().clear();
+        record.message_bus().free_buffer();
         return;
     }
     if mode == Mode::Thread
