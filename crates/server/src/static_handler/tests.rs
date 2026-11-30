@@ -973,6 +973,7 @@ fn former_conditional_gate() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri can't call the C++ oracle")]
 fn preconditions_and_if_range_share_validators() {
     let file = HttpStaticObservation {
         mtime: 1_730_000_000,
