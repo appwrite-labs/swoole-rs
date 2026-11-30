@@ -1007,14 +1007,15 @@ impl CoSocket {
             socket.sock_protocol.get(),
             OPEN_FLAGS.bits(),
         );
-        // Upstream records the old type on the new socket before taking the new one.
-        if !socket.attach(made, owner) {
+        if made.is_none() {
             return false;
         }
         socket.sock_domain.set(domain);
         socket.sock_type.set(kind);
+        // Taken before `attach`, which records it on the new socket (v6.3.0 sets
+        // `socket->info.type = type` after `type = _type`).
         socket.kind.set(socket_type);
-        true
+        socket.attach(made, owner)
     }
 }
 
@@ -1541,7 +1542,11 @@ mod tests {
             (socket.kind.get(), socket.sock_domain.get()),
             (3, libc::AF_INET6)
         );
-        assert_eq!(unsafe { (*socket.socket_ptr()).fields.info.kind }, 5);
+        assert_eq!(
+            unsafe { (*socket.socket_ptr()).fields.info.kind },
+            3,
+            "the new type"
+        );
         release(socket);
     }
 
