@@ -141,6 +141,12 @@ jobs:
           --engine upstream=target/phpt/upstream.so --engine cargo=target/phpt/cargo.so
           --output target/phpt/zts/shutdown-exit.json
       - if: inputs.variant == 'zts'
+        name: Thread atomics and locks under ZTS
+        run: >
+          python3 tests/modules/locks/state.py --php "$PHP" --require-zts
+          --engine upstream=target/phpt/upstream.so --engine cargo=target/phpt/cargo.so
+          --output target/phpt/zts/locks-state.json
+      - if: inputs.variant == 'zts'
         name: Collection facades under ZTS
         run: |
           for profile in complete column-bytes; do

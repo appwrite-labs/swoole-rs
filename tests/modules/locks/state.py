@@ -22,6 +22,13 @@ def main():
             if result.returncode or result.stderr:continue
             row['values']=json.loads(result.stdout)
             row['zts_exercised']='thread_counts' in row['values']
+            if row['zts_exercised']:
+                # A method before the constructor (v6.3.0's atomic_get_ptr): fatal, so the
+                # handler that called it never goes on.
+                for kind in ('Swoole\\Thread\\Atomic','Swoole\\Thread\\Atomic\\Long'):
+                    early=run_isolated(engine.command(witness,'unconstructed',kind),timeout=30)
+                    text=early.stdout+early.stderr
+                    row['values'].setdefault('unconstructed',{})[kind]=[early.returncode!=0,'must call constructor first' in text,'survived' in text]
             if a.require_zts and not row['zts_exercised']:row['detail']='Required actual ZTS workers unavailable';continue
             row['status']='passed'
         rows=report['results'];values=[r.get('values') for r in rows]
