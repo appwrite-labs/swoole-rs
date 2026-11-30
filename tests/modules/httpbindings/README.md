@@ -23,3 +23,9 @@ keeps the context's zero initialization valid. Tests retain the native numeric
 substring-preference oracle and cover all capability masks, skip-before-error
 ordering, negative codec defaults and inverted bound ordering. Codec levels remain
 numeric values; unavailable codecs are typed errors, not negative method codes.
+
+`httpbindings-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo
+build) runs `lifetimes/coroutine_servers.php`: `Coroutine\Server` and
+`Coroutine\Http\Server` serve sequential and concurrent connections with a
+`package_length_func` set, close them in different orders and shut down with some
+still open; each connection keeps measuring with its own reference.
