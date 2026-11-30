@@ -209,14 +209,22 @@ mod tests {
                 },
                 admits,
             );
+            // What the read holds out of the socket is its buffer as last grown.
+            let held = socket.read(SocketFields::held_bytes) - queued;
             buffer.dispose();
             socket.edit(|s| drop(s.take_output_queue()));
-            (open, packages)
+            (open, packages, held)
         };
-        assert_eq!(attempt(0), (true, 1), "the buffer grows within the budget");
-        log::capture::install();
         assert_eq!(
-            attempt(101),
+            attempt(0),
+            (true, 1, 512),
+            "the buffer grows within the budget, which counts it"
+        );
+        log::capture::install();
+        // How far it grew before the refusal depends on the page size.
+        let (open, packages, _) = attempt(101);
+        assert_eq!(
+            (open, packages),
             (false, 0),
             "each under its own limit, over the budget together: closed"
         );

@@ -70,7 +70,14 @@ pub(crate) fn on_read(
     let (recv, framing_flags) = socket.edit(|s| {
         let flags = matches!(kind, Readable::Length | Readable::Eof)
             .then(|| s.framing_entry_flags(|| crate::framing_recv::paused(conn)));
-        (s.take_recv_buffer(), flags)
+        let recv = s.take_recv_buffer();
+        // Out of the socket, the buffer still counts against the connection's budget,
+        // for a send this read's callbacks make too.
+        s.lend_recv(
+            recv.as_deref()
+                .map_or(SW_BUFFER_SIZE_BIG as usize, |r| r.size()),
+        );
+        (recv, flags)
     });
     let recv = recv.unwrap_or_else(|| {
         let mut recv = Box::<OwnedString>::default();
@@ -110,6 +117,8 @@ pub(crate) fn on_read(
     }
     if read.recv.size() > 0 {
         read.socket.edit(|s| s.keep_recv_buffer(read.recv));
+    } else {
+        read.socket.edit(SocketFields::return_recv);
     }
     *event = read.event.get();
     ok

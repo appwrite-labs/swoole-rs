@@ -874,6 +874,33 @@ mod tests {
         assert_eq!(a.queued(), 4);
         assert!(a.conn().close_force(), "closing");
 
+        // A read's buffer is out of the socket while its callbacks run, and counts all
+        // the same: an inline send during the read sees it, once.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        a.live.port().connection_max_memory.set(20);
+        let held = || a.sock().read(SocketFields::held_bytes);
+        let mut recv = a
+            .sock()
+            .edit(SocketFields::take_recv_buffer)
+            .unwrap_or_default();
+        recv.alloc(16, None);
+        a.sock().edit(|s| s.lend_recv(recv.size()));
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK);
+        assert_eq!(held(), 4 + 16, "queued output and the read's buffer");
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "the read's buffer and the output together are over"
+        );
+        assert!(a.conn().close_force(), "closing");
+        a.sock().edit(|s| s.keep_recv_buffer(recv));
+        assert_eq!(held(), 4 + 16, "kept, it counts once");
+        let recv = a.sock().edit(SocketFields::take_recv_buffer);
+        a.sock().edit(SocketFields::return_recv);
+        assert_eq!(held(), 4, "and nothing once the read is done with it");
+        drop(recv);
+
         // Queued files hold no queued bytes, but their requests draw from it too, each
         // admitted at exactly what it holds once queued.
         let mut task = 0i64.to_ne_bytes().to_vec();

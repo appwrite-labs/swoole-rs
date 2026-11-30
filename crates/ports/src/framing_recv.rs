@@ -42,8 +42,9 @@ impl Source for PortSource<'_> {
 }
 
 /// Whether a receive buffer of `session`'s connection may grow to `size` bytes beside
-/// what its `socket` holds and `beside` more the read holds out of it: within the
-/// port's `connection_max_memory` (#5704). A refusal is logged from `origin`.
+/// the output its `socket` holds and `beside` more the read holds out of it: within
+/// the port's `connection_max_memory` (#5704). An admitted growth is what the read
+/// holds out of the socket from now on; a refusal is logged from `origin`.
 /// Only a growth asks, never a read.
 #[inline(never)]
 pub(crate) fn admits_growth(
@@ -55,8 +56,9 @@ pub(crate) fn admits_growth(
     origin: &CStr,
 ) -> bool {
     let budget = port.budget();
-    let held = socket.read(SocketFields::held_bytes) + beside;
+    let held = socket.read(SocketFields::held_output) + beside;
     if budget.admits(held, size) {
+        socket.edit(|s| s.lend_recv(beside + size));
         return true;
     }
     let (fd, limit) = (socket.fd(), budget.limit());

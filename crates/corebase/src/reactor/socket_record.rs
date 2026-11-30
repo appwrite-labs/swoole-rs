@@ -108,6 +108,9 @@ pub struct SocketFields {
     pub dont_restart: bool,
     pub close_notified: bool,
     pub chunk_size: u32,
+    /// The bytes a readable event holds out of the socket: its receive buffer, which it
+    /// took from [`Self::recv_buffer`] and puts back at its end (#5704).
+    pub(super) lent_recv: usize,
     pub output: SocketOutput,
     /// The native owner (`network::Socket::object`) the readiness handlers reach:
     /// a client, port, connection, query or wait, null without one.
@@ -251,6 +254,7 @@ impl SocketRecord {
                 dont_restart: false,
                 close_notified: false,
                 chunk_size: 0,
+                lent_recv: 0,
                 output: SocketOutput {
                     out_buffer: None,
                     send_timer: None,
@@ -850,6 +854,7 @@ impl SocketFields {
                 output,
                 ssl: None,
                 recv_buffer: None,
+                lent_recv: 0,
                 owner: None,
                 shared_owner: None,
                 ..*self
