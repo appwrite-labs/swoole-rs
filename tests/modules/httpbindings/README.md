@@ -12,6 +12,11 @@ walks the coroutine accept loop's branches. The pinned `swoole_http_server`,
 `swoole_http2_server` and `swoole_websocket_server` PHPTs in the PHPT gate cover
 the PHP behaviour.
 
+`test_coro_length_func.py` (`httpbindings-coro-length-func`, Cargo build only) runs
+`coro_length_func.php`: a `Coroutine\Http\Server` whose settings carry
+`package_length_func` answers three connections in turn and shuts down. Each
+connection owns its length function, so closing one leaves the listener's intact.
+
 Compression negotiation, the PHP context's stored method, codec eligibility and
 level selection share `httpbindings::Compression`. Its byte-sized zero variant
 keeps the context's zero initialization valid. Tests retain the native numeric
