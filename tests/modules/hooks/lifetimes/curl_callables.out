@@ -1,0 +1,47 @@
+CurlHandle
+multi push function
+  destruct a
+  destruct c
+  destruct b
+  destruct d
+  destruct g
+  destruct e
+  destruct h
+  destruct f
+easy options
+  destruct write a
+  destruct write d
+  destruct write b
+  destruct write e
+  destruct header a
+  destruct header d
+  destruct header b
+  destruct header e
+  destruct read a
+  destruct read d
+  destruct read b
+  destruct read e
+  destruct progress a
+  destruct progress d
+  destruct progress b
+  destruct progress e
+  destruct xferinfo a
+  destruct xferinfo d
+  destruct xferinfo b
+  destruct xferinfo e
+  destruct header c
+  destruct header f
+  destruct write c
+  write g wrote ok
+  destruct write i
+  destruct write g
+  write j wrote ok
+  write k wrote ok
+free
+  destruct write j
+  destruct write k
+  destruct read c
+  destruct header h
+  destruct progress c
+  destruct xferinfo c
+done

@@ -13,12 +13,3 @@ pub(crate) type Callable = Rc<callable::Callable>;
 pub(crate) fn create(value: &Value) -> Option<Callable> {
     callable::Callable::new(value).ok().flatten()
 }
-
-/// Install `callable` through `replace`, its slot's. A nested `on()` may already
-/// have installed its callable and property: restore that pair before dropping the
-/// unused callable, whose destructor may re-enter.
-pub(crate) fn install(replace: impl Fn(Option<Callable>) -> Option<Callable>, callable: Callable) {
-    if let Some(nested) = replace(Some(callable)) {
-        drop(replace(Some(nested)));
-    }
-}

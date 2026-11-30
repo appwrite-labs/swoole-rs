@@ -102,8 +102,13 @@ fn on(call: &Call) {
     };
     let object = crate::lifecycle::ServerObject::this(call);
     let set = call.value(2).is_some_and(|cb| {
+        let Some((set, replaced)) = object.replace_callback(kind, cb) else {
+            return false;
+        };
         Props::server(object).set(property, cb);
-        object.set_callback(kind, cb)
+        // Last: its destructor may call on() again, and finds this one complete.
+        drop(replaced);
+        set && !bailout::pending()
     });
     call.set_bool(set);
 }

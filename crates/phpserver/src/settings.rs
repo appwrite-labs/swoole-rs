@@ -342,6 +342,12 @@ fn set(call: &Call) {
     // Every early exit after an `E_ERROR` or a deferred bailout leaves the
     // handler, whose last step raises it.
     let this = ServerObject::this(call);
+    // Kept to the end: the destructor of a callable this replaces may call set()
+    // again, and finds this one complete.
+    let _replaced = (
+        serv.config().private_data_3.get(),
+        crate::port::length_of(&this.port(0)),
+    );
     if let Ok(bootstrap) = options(&s) {
         match finish(this, vht, bootstrap) {
             Ok(result) => call.set_bool(result),

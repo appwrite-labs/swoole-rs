@@ -217,16 +217,30 @@ extern "C" void swoole_curl_multi_release_engine(php_curlm *mh) {
     }
 }
 
+#if PHP_VERSION_ID >= 80400
+/* The slot holds `fresh` before the callable it held goes: its last reference can run PHP
+ * code that sets or releases the slot again. */
+static void replace_callable(zend_fcall_info_cache *slot, zend_fcall_info_cache fresh) {
+    auto previous = *slot;
+    *slot = fresh;
+    if (ZEND_FCC_INITIALIZED(previous)) {
+        zend_fcc_dtor(&previous);
+    }
+}
+#endif
+
+/* Until the slot stays empty: a destructor may set the push function again. */
 extern "C" void swoole_curl_multi_release_push(php_curlm *mh) {
     auto &push = mh->handlers.server_push;
 #if PHP_VERSION_ID >= 80400
-    if (ZEND_FCC_INITIALIZED(push)) {
-        zend_fcc_dtor(&push);
+    while (ZEND_FCC_INITIALIZED(push)) {
+        replace_callable(&push, empty_fcall_info_cache);
     }
 #else
-    if (push) {
-        zval_ptr_dtor(&push->func_name);
-        efree(push);
+    while (auto *previous = push) {
+        push = nullptr;
+        zval_ptr_dtor(&previous->func_name);
+        efree(previous);
     }
 #endif
 }
@@ -244,26 +258,29 @@ extern "C" int swoole_curl_multi_on_push(CURL *, CURL *, size_t, struct curl_pus
 extern "C" bool swoole_curl_multi_set_push(php_curlm *mh, CURLM *multi, zval *value) {
     auto &push = mh->handlers.server_push;
 #if PHP_VERSION_ID >= 80400
-    if (ZEND_FCC_INITIALIZED(push)) {
-        zend_fcc_dtor(&push);
-    }
+    zend_fcall_info_cache fresh = empty_fcall_info_cache;
     char *reason = nullptr;
-    if (!zend_is_callable_ex(value, nullptr, 0, nullptr, &push, &reason)) {
+    if (!zend_is_callable_ex(value, nullptr, 0, nullptr, &fresh, &reason)) {
+        replace_callable(&push, empty_fcall_info_cache);
         if (!EG(exception)) {
             zend_argument_type_error(2, "must be a valid callback for option CURLMOPT_PUSHFUNCTION, %s", reason);
         }
         efree(reason);
         return false;
     }
-    zend_fcc_addref(&push);
+    zend_fcc_addref(&fresh);
+    replace_callable(&push, fresh);
 #else
     if (!push) {
         push = static_cast<php_curl_callback *>(ecalloc(1, sizeof(*push)));
-    } else if (!Z_ISUNDEF(push->func_name)) {
-        zval_ptr_dtor(&push->func_name);
-        push->fci_cache = empty_fcall_info_cache;
     }
+    /* The new one is in before the old one goes: its last reference can run PHP code that
+     * sets the push function again. */
+    zval previous;
+    ZVAL_COPY_VALUE(&previous, &push->func_name);
     ZVAL_COPY(&push->func_name, value);
+    push->fci_cache = empty_fcall_info_cache;
+    zval_ptr_dtor(&previous);
 #endif
     if (curl_multi_setopt(multi, CURLMOPT_PUSHFUNCTION, swoole_curl_multi_on_push) != CURLM_OK) {
         return false;
@@ -1028,11 +1045,8 @@ extern "C" bool swoole_curl_has_callable(php_curl *ch, int option) {
 /* Detach the callable before its last reference can run PHP code. */
 extern "C" void swoole_curl_reset_callback(php_curl *ch, int option) {
 #if PHP_VERSION_ID >= 80400
-    auto *slot = callable_slot(ch, option);
-    if (slot && ZEND_FCC_INITIALIZED(*slot)) {
-        auto previous = *slot;
-        *slot = empty_fcall_info_cache;
-        zend_fcc_dtor(&previous);
+    if (auto *slot = callable_slot(ch, option)) {
+        replace_callable(slot, empty_fcall_info_cache);
     }
 #else
     zval *name;
@@ -1058,23 +1072,23 @@ extern "C" bool swoole_curl_set_callable(php_curl *ch, int option, zval *value, 
     if (!fcc) {
         return false;
     }
-    if (ZEND_FCC_INITIALIZED(*fcc)) {
-        zend_fcc_dtor(fcc);
-    }
-    if (Z_TYPE_P(value) == IS_NULL) {
-        return true;
-    }
-    char *reason = NULL;
-    if (!zend_is_callable_ex(value, NULL, 0, NULL, fcc, &reason)) {
-        if (reason) {
-            ZVAL_STRING(error, reason);
-            efree(reason);
+    zend_fcall_info_cache fresh = empty_fcall_info_cache;
+    bool kept = true;
+    if (Z_TYPE_P(value) != IS_NULL) {
+        char *reason = NULL;
+        kept = zend_is_callable_ex(value, NULL, 0, NULL, &fresh, &reason);
+        if (kept) {
+            zend_fcc_addref(&fresh);
+        } else {
+            if (reason) {
+                ZVAL_STRING(error, reason);
+                efree(reason);
+            }
+            fresh = empty_fcall_info_cache;
         }
-        *fcc = empty_fcall_info_cache;
-        return false;
     }
-    zend_fcc_addref(fcc);
-    return true;
+    replace_callable(fcc, fresh);
+    return kept;
 #else
     zval *name, previous;
     zend_fcall_info_cache *cache;

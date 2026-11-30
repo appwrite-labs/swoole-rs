@@ -39,8 +39,11 @@ swoole-rs-ports --all-features server_protocols`). The rest of server.cpp is
 ### Lifetimes
 
 `ports-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build)
-runs `lifetimes/ports_array.php`: a `Swoole\Server\Port` lives as long as its
-Server, whatever PHP writes to `$server->ports`, in base and process mode.
+runs `lifetimes/`: `ports_array.php` (a `Swoole\Server\Port` lives as long as its
+Server, whatever PHP writes to `$server->ports`, in base and process mode) and
+`callable_reentry.php` (`on()` and `set()` install the new callable and its property
+before the old callable goes, so a destructor that calls `on()` or `set()` again finds
+the first call complete; the served replies name the callables that ran).
 
 ### Event catalog and `getCallback` against the pin
 

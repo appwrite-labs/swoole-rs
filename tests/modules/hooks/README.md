@@ -324,6 +324,12 @@ platform) runs `select_handler_arrays.php`: a warning's handler replaces `$read`
 during the hooked `stream_select`, with `[]` or with an array another variable
 holds. The call returns, and the other variable keeps its elements.
 
+`hooks-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build)
+runs `lifetimes/curl_callables.php` on a build with the native cURL hook
+(`--configure=--enable-swoole-curl`, as the PR tier's `ext` job builds; skipped
+otherwise): a callable option of an easy handle, or a multi handle's push function, is
+in its slot before the one it replaces goes.
+
 ## Known failures
 
 - `hooks-system-rust`: 19 of system.cpp's 20 cases run. The resolver timeout case is excluded. socket.cpp: 49 of 54 pass (Linux aarch64, docker).
