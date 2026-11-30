@@ -151,6 +151,7 @@ pub mod exports {
 
         /// A message started with `payload`, as far as the budget admits it; else
         /// none, answered with close 1009.
+        #[inline]
         pub(super) fn start(self, payload: &[u8]) -> Option<Box<StringBuffer>> {
             let mut buffer = boxed_string(payload);
             if !self.admits(buffer.size()) {
@@ -161,22 +162,30 @@ pub mod exports {
         }
 
         /// `message` with `payload` appended, as far as the budget admits it; else it
-        /// is freed, nothing past the budget held, and answered with close 1009.
+        /// is freed, nothing past the budget held, and answered with close 1009. The
+        /// buffer grows by doubling up to `limit`, the most a message holds, so a
+        /// message of many fragments asks the budget a few times, not once a fragment.
+        #[inline]
         pub(super) fn append(
             self,
             mut message: Box<StringBuffer>,
             payload: &[u8],
+            limit: usize,
         ) -> Option<Box<StringBuffer>> {
-            if !self.admits(message.size_after_append(payload.len())) {
+            let limit = limit.max(message.len().saturating_add(payload.len()));
+            if message
+                .append_admitted(&[payload], limit, |size| self.admits(size))
+                .is_err()
+            {
                 message.dispose();
                 self.socket.edit(SocketFields::drop_fragment);
                 return None;
             }
-            message.append(payload);
             Some(message)
         }
 
         /// The message was dispatched and freed.
+        #[inline]
         pub(super) fn done(self, message: &mut StringBuffer) {
             message.dispose();
             self.socket.edit(SocketFields::drop_fragment);
@@ -184,6 +193,7 @@ pub mod exports {
 
         /// Whether the budget admits the message at an allocation of `size` bytes,
         /// beside everything else the socket holds; a refusal is logged and answered.
+        #[inline]
         fn admits(self, size: usize) -> bool {
             let budget = self.port.map_or(
                 Budget::DEFAULT,
@@ -318,7 +328,9 @@ pub mod exports {
             };
             let message = Message::of(&s);
             // Past the budget, the connection closes without it.
-            let Some(mut buffer) = message.append(fragment, payload.unwrap_or_default()) else {
+            let payload = payload.unwrap_or_default();
+            let limit = context.package_max_length;
+            let Some(mut buffer) = message.append(fragment, payload, limit) else {
                 return false;
             };
             if decision.action == Action::Finish {
@@ -703,12 +715,12 @@ mod tests {
         let mut buffer = message.start(&[b'a'; 100]).expect("within the budget");
         assert_eq!(held(), buffer.size(), "a held message counts");
         buffer = message
-            .append(buffer, &[b'b'; 100])
+            .append(buffer, &[b'b'; 100], 1 << 20)
             .expect("still within it");
         assert_eq!(held(), buffer.size());
         log::capture::install();
         assert!(
-            message.append(buffer, &[b'c'; 100]).is_none(),
+            message.append(buffer, &[b'c'; 100], 1 << 20).is_none(),
             "each fragment under its limit, together over the budget"
         );
         assert_eq!(held(), 0, "nothing past the budget is held");
@@ -721,7 +733,7 @@ mod tests {
         );
         let fd = ours.as_raw_fd();
         let expected = format!(
-            "connection#{fd} (session#7) message of 304 bytes exceeds connection_max_memory(300)"
+            "connection#{fd} (session#7) message of 416 bytes exceeds connection_max_memory(300)"
         );
         let logged = log::capture::logged();
         assert!(
