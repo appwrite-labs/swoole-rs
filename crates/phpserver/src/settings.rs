@@ -2,7 +2,7 @@
 //! order upstream reads them in, written straight into the Server's Rust
 //! records, including the build switches config.h would define.
 use crate::lifecycle::ServerObject;
-use crate::server::{display_errors, server, set_last_error};
+use crate::server::{server, set_last_error};
 use std::{
     ffi::{CStr, CString, c_int},
     sync::atomic::Ordering,
@@ -11,9 +11,6 @@ use swoole_rs_corebase::CCast;
 use swoole_rs_server::{ServerText, server_methods, view};
 use swoole_rs_zend::{Array, Call, E_WARNING, Owned, Value, ZString, bailout, message, report};
 
-/// `SW_ERROR_PHP_RUNTIME_NOTICE`, `SW_ERROR_SERVER_UNRELATED_THREAD`.
-const SW_ERROR_PHP_RUNTIME_NOTICE: c_int =
-    swoole_rs_error::ErrorCode::SW_ERROR_PHP_RUNTIME_NOTICE as c_int;
 const SW_ERROR_SERVER_UNRELATED_THREAD: c_int =
     swoole_rs_error::ErrorCode::SW_ERROR_SERVER_UNRELATED_THREAD as c_int;
 /// `SW_WORKER_MIN_REQUEST`.
@@ -300,15 +297,6 @@ impl<'a> Settings<'a> {
     }
 }
 
-/// `php_swoole_error(E_WARNING, message)`.
-fn notice(message: &CStr) -> Step {
-    set_last_error(SW_ERROR_PHP_RUNTIME_NOTICE);
-    if display_errors() {
-        bailout::defer(report(E_WARNING, message));
-    }
-    checked()
-}
-
 fn set(call: &Call) {
     let Some(serv) = server(call) else { return };
     let s = Settings { serv, vht: None };
@@ -453,8 +441,9 @@ fn options(s: &Settings) -> Result<Option<ZString>, Stop> {
             s.set(f::SEND_YIELD, on);
             let mode = s.fact(f::DISPATCH_MODE);
             if on != 0 && !(mode == 2 || mode == 4) {
-                notice(c"'send_yield' option can only be set when using dispatch_mode=2/4")?;
-                s.set(f::SEND_YIELD, 0);
+                return Err(invalid_setting(
+                    c"'send_yield' option can only be set when using dispatch_mode=2/4",
+                ));
             }
         }
         None => s.set(f::SEND_YIELD, s.fact(f::ENABLE_COROUTINE)),
