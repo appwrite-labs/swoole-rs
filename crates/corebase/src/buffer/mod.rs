@@ -145,6 +145,9 @@ pub struct Buffer {
     recycled_bytes: usize,
     chunk_size: u32,
     length: u32,
+    /// The queued sendfile requests' footprints, which `length` doesn't count: what a
+    /// connection's [`Budget`] is charged for them until each is popped.
+    token_bytes: usize,
     cursor: typed::Cursor,
 }
 
@@ -203,6 +206,7 @@ impl Buffer {
                 chunk_size
             },
             length: 0,
+            token_bytes: 0,
             cursor: typed::Cursor::default(),
         }
     }
@@ -247,6 +251,14 @@ impl Buffer {
     #[must_use]
     pub fn stats(&self) -> (u32, usize) {
         (self.length, self.entries.len())
+    }
+
+    /// The memory the queue holds for its peer: queued bytes and the footprints of
+    /// queued sendfile requests.
+    #[inline]
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.length as usize + self.token_bytes
     }
 
     /// Whether it still holds a native token, which it may not be dropped with.
@@ -354,7 +366,7 @@ mod tests {
         /// Queues `request` as a sendfile request: its address, and the status.
         pub(super) fn push(&self, request: Box<u32>) -> (*mut c_void, Result<(), Error>) {
             let token = ptr::from_ref(&*request).cast_mut().cast();
-            (token, self.queue().push_file(request))
+            (token, self.queue().push_file(request, 0))
         }
         pub(super) fn appendv(&self, parts: &[&[u8]], offset: i64) -> Result<(), Error> {
             self.queue().appendv(parts.iter().copied(), offset)

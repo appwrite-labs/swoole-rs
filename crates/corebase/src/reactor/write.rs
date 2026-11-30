@@ -6,8 +6,8 @@
 use crate::CCast;
 use crate::buffer::EntryKind;
 use crate::buffer::cpp::{
-    OutputQueue, dispose_queue, new_buffer, swr_cpp_buffer_count, swr_cpp_buffer_length,
-    swr_cpp_buffer_typed_close, swr_cpp_buffer_typed_front,
+    OutputQueue, dispose_queue, new_buffer, swr_cpp_buffer_count, swr_cpp_buffer_held,
+    swr_cpp_buffer_length, swr_cpp_buffer_typed_close, swr_cpp_buffer_typed_front,
 };
 use crate::reactor::{Drain, Socket, SocketFields};
 use std::io::IoSlice;
@@ -129,6 +129,14 @@ impl SocketFields {
     #[must_use]
     pub fn queued_bytes(&self) -> u32 {
         self.output.buffer().map_or(0, swr_cpp_buffer_length)
+    }
+
+    /// The memory the output queue holds: its bytes and its sendfile requests, 0
+    /// without a queue.
+    #[inline]
+    #[must_use]
+    pub fn held_output(&self) -> usize {
+        self.output.buffer().map_or(0, swr_cpp_buffer_held)
     }
 
     /// The kind of the next queued entry (`typed_front().kind`), None when nothing is

@@ -1017,7 +1017,8 @@ fn queue_file(socket: Socket<'_>, request: Box<SocketFileRequest>) -> bool {
     // A refused request is dropped with its file.
     let status = socket.with_output_queue(|queue| {
         queue.map_or(Err(crate::buffer::Error::Invalid), |queue| {
-            queue.push_file(request)
+            let footprint = request.footprint();
+            queue.push_file(request, footprint)
         })
     });
     buffer_check(status);
@@ -1374,7 +1375,10 @@ mod tests {
         let (path, name) = temp_file("swoole-sendfile-async", b"abcdef");
         let handle = unsafe { Socket::from_ptr(&raw mut left) }.unwrap();
         let request = file_request(&name, 1, 0, false).unwrap();
-        let queued = handle.with_output_queue(|queue| queue.unwrap().push_file(request));
+        let queued = handle.with_output_queue(|queue| {
+            let footprint = request.footprint();
+            queue.unwrap().push_file(request, footprint)
+        });
         assert_eq!(queued, Ok(()));
         assert!(
             file_request(c"/nonexistent/x", 0, 0, false).is_none(),

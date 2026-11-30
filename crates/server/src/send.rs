@@ -15,7 +15,9 @@ use swoole_rs_corebase::constants::SW_SEND_BUFFER_SIZE;
 use swoole_rs_corebase::log::LogLevel::{
     SW_LOG_NOTICE as LOG_NOTICE, SW_LOG_TRACE as LOG_TRACE, SW_LOG_WARNING as LOG_WARNING,
 };
-use swoole_rs_corebase::reactor::{Drain, Interest, Socket, count_write, steady_ms};
+use swoole_rs_corebase::reactor::{
+    Drain, Interest, Socket, SocketFileRequest, count_write, steady_ms,
+};
 use swoole_rs_corebase::reactor::{Events, SocketFields, SocketIo};
 use swoole_rs_corebase::{CCast, DataHead, log, microtime};
 use swoole_rs_error::ErrorCode as E;
@@ -347,6 +349,19 @@ fn to_connection(
         }
     }
     let port = serv.port_by_server_fd(conn.server_fd());
+    if !close {
+        // A file is charged its request's footprint, not its bytes; `data` is its task,
+        // a little longer than the path.
+        let more = if file {
+            SocketFileRequest::footprint_of(data.len())
+        } else {
+            data.len()
+        };
+        let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
+        if !sock.read(|s| budget.admits(s.held_bytes(), more)) {
+            return over_budget(serv, reactor, conn, budget);
+        }
+    }
     if close {
         if !queue_close(reactor, conn, sock) {
             return false;
@@ -356,10 +371,6 @@ fn to_connection(
             return false;
         }
     } else {
-        let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
-        if !sock.read(|s| budget.admits(s.held_bytes(), data.len())) {
-            return over_budget(serv, reactor, conn, budget);
-        }
         let callback = |index| state.callbacks.slot(index).is_set();
         let (on_full, on_empty) = (callback(BufferFull), callback(BufferEmpty));
         if sock.read(SocketFields::output_full) {
@@ -828,6 +839,29 @@ mod tests {
             "each buffer under its own limit, but not both together"
         );
         assert_eq!(a.queued(), 4);
+        assert!(a.conn().close_force(), "closing");
+
+        // Queued files hold no queued bytes, but their requests draw from it too.
+        let mut task = 0i64.to_ne_bytes().to_vec();
+        task.extend(3usize.to_ne_bytes());
+        task.extend(b"Cargo.toml\0");
+        let a = Accepted::new();
+        assert_eq!(a.send(ServerEvent::SendFile, 1, &task), SW_OK);
+        let one = a.sock().read(SocketFields::held_bytes);
+        assert!(
+            one > 0 && a.queued() == 0,
+            "held, though no bytes are queued"
+        );
+        let limit = one + SocketFileRequest::footprint_of(task.len());
+        a.live.port().connection_max_memory.set(limit.c_cast());
+        assert_eq!(a.send(ServerEvent::SendFile, 1, &task), SW_OK, "fits");
+        assert_eq!(a.sock().read(SocketFields::held_bytes), 2 * one);
+        assert_eq!(
+            a.send(ServerEvent::SendFile, 1, &task),
+            SW_ERR,
+            "a third request is over"
+        );
+        assert_eq!(a.sock().read(SocketFields::held_bytes), 2 * one);
         assert!(a.conn().close_force(), "closing");
     }
 
