@@ -378,6 +378,18 @@ impl Session<'_> {
     field!(reactor_bits, set_reactor_bits: u32);
 }
 
+/// A read on `own` frees its HTTP request (dispatched, or its connection closed):
+/// the charge comes off `own`, the read's own socket, which a callback closing the
+/// connection can't hand to a successor the way it hands the slot.
+#[inline]
+pub fn free_http_request(
+    own: swoole_rs_corebase::reactor::Socket<'_>,
+    request: Option<Box<swoole_rs_http::HttpRequest>>,
+) {
+    swoole_rs_http::request_free(request);
+    own.edit(swoole_rs_corebase::reactor::SocketFields::release_request);
+}
+
 impl<'a> Connection<'a> {
     /// Resets the slot for a new connection: every field but `active`, `closed` and
     /// `server_fd` back to zero, as `Server::add_connection`'s `memset`.
@@ -578,17 +590,54 @@ impl<'a> Connection<'a> {
     }
 
     /// The session's socket holds `request` until [`Self::take_http_request`]; without
-    /// a socket, it is freed.
+    /// a socket, it is freed. Its footprint counts against the connection's budget
+    /// until it is [released](Self::release_http_request), a read having it out too.
     #[inline]
     pub fn hold_http_request(self, request: Box<swoole_rs_http::HttpRequest>) {
         let Some(socket) = self.socket() else {
             return swoole_rs_http::request_free(Some(request));
         };
         // A session socket holds nothing else.
-        let replaced = socket.edit(|socket| socket.hold_owner(request));
+        let replaced = socket.edit(|socket| socket.hold_request(request));
         if let Some(Ok(old)) = replaced.map(Box::<dyn core::any::Any>::downcast) {
             swoole_rs_http::request_free(Some(old));
         }
+    }
+
+    /// The connection's HTTP request is gone, freed with the connection's own close:
+    /// its budget no longer counts it. A read frees its request through
+    /// [`free_http_request`] on its own socket, never through the slot.
+    #[inline]
+    pub fn release_http_request(self) {
+        if let Some(socket) = self.socket() {
+            socket.edit(swoole_rs_corebase::reactor::SocketFields::release_request);
+        }
+    }
+
+    /// The end of a read on `own`: the connection keeps `request` for its next read,
+    /// unless `own` left the reactor. A callback may have closed the connection and an
+    /// accept given the slot to a successor; then the request is freed and its charge
+    /// comes off `own`, not off whatever socket the slot holds now.
+    #[inline]
+    pub fn settle_http_request(
+        self,
+        own: swoole_rs_corebase::reactor::Socket<'_>,
+        request: Box<swoole_rs_http::HttpRequest>,
+    ) {
+        if own.read(swoole_rs_corebase::reactor::SocketFields::has_left_reactor) {
+            free_http_request(own, Some(request));
+        } else {
+            self.hold_http_request(request);
+        }
+    }
+
+    /// The bytes dispatched to workers and not yet consumed (`recv_queued_bytes`),
+    /// which the connection holds outside its socket: what each admission against its
+    /// budget counts beside the socket's own (#5704).
+    #[inline]
+    #[must_use]
+    pub fn pending_bytes(self) -> usize {
+        self.record.recv_queued_bytes.load(Relaxed) as usize
     }
 
     /// `Server::store_pipe_fd`: a pipe end's slot names its pipe, which nothing reads

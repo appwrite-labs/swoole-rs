@@ -196,8 +196,18 @@ mod tests {
             let mut buffer = StringBuffer::EMPTY;
             buffer.alloc(16, None);
             let mut packages = 0;
+            let record = swoole_rs_server::ConnectionRecord::default();
+            let conn = swoole_rs_server::Connection::from(&record);
+            conn.set_session_id(1);
             let admits = |size| {
-                crate::framing_recv::admits_growth(&port, 1, socket, 0, size, c"redis::recv_packet")
+                let growth = crate::framing_recv::Growth::Recv(size);
+                crate::framing_recv::admits_growth(
+                    &port,
+                    conn,
+                    socket,
+                    growth,
+                    c"redis::recv_packet",
+                )
             };
             let open = recv_packet(
                 512,

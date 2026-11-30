@@ -16,7 +16,7 @@ use swoole_rs_corebase::reactor::{Caught, Event, Running, Socket, SocketFields};
 use swoole_rs_corebase::tls::upstream::{recv_append, send};
 use swoole_rs_corebase::{DataHead, log};
 use swoole_rs_framing::recv::{Mode, Status};
-use swoole_rs_http::{HttpRequest, request_free};
+use swoole_rs_http::HttpRequest;
 use swoole_rs_server::port_config::{PortConfig, ReadEvent};
 use swoole_rs_server::static_select::static_select;
 use swoole_rs_server::{Connection as Slot, Open, ServerConfig, WebSocket, view};
@@ -102,11 +102,7 @@ pub(crate) fn on_read(
     let ok = readable(kind, &mut read);
     // The connection keeps its request for the next read, unless it closed.
     if let Some(request) = read.request.take() {
-        if read.removed() {
-            request_free(Some(request));
-        } else {
-            read.conn.hold_http_request(request);
-        }
+        read.conn.settle_http_request(read.socket, request);
     }
     if read.recv.size() > 0 {
         read.socket.edit(|s| s.keep_recv_buffer(read.recv));
@@ -250,8 +246,8 @@ impl Connection for Read<'_> {
                 let (port, conn, socket) = (self.port, self.conn, self.socket);
                 let origin = swoole_rs_clients::resp_recv::ORIGIN;
                 let admits = move |size| {
-                    let id = conn.session_id();
-                    crate::framing_recv::admits_growth(port, id, socket, 0, size, origin)
+                    let growth = crate::framing_recv::Growth::Recv(size);
+                    crate::framing_recv::admits_growth(port, conn, socket, growth, origin)
                 };
                 let buffer = self.buffer();
                 // A redis port's `onPackage` is `dispatch_task`.
@@ -311,7 +307,7 @@ impl Connection for Read<'_> {
         // The read keeps the request while the callback runs, and frees it if the
         // callback closed the connection ([`Connection::active`]).
         if self.removed() {
-            request_free(self.request.take());
+            swoole_rs_server::free_http_request(self.socket, self.request.take());
         }
         dispatched
     }
@@ -392,17 +388,20 @@ impl Connection for Read<'_> {
     }
 
     fn extend(&mut self, size: u64) -> bool {
+        use crate::framing_recv::{Growth, admits_growth};
         let size = usize::try_from(size).unwrap_or(usize::MAX);
-        // An upload's body grows beside the receive buffer, which then counts too.
+        // An upload's body grows with the request that holds it.
         let upload = self
             .request
             .as_deref_mut()
             .and_then(HttpRequest::body)
             .is_some();
-        let beside = if upload { self.recv.size() } else { 0 };
-        let (port, session) = (self.port, self.conn.session_id());
+        let growth = match self.request.as_deref() {
+            Some(request) if upload => Growth::Request(request.footprint_with_body(size)),
+            _ => Growth::Recv(size),
+        };
         let origin = c"ListenPort::readable_callback_http";
-        if !crate::framing_recv::admits_growth(port, session, self.socket, beside, size, origin) {
+        if !admits_growth(self.port, self.conn, self.socket, growth, origin) {
             return false;
         }
         self.buffer().extend(size);
@@ -420,7 +419,7 @@ impl Connection for Read<'_> {
     #[inline]
     fn destroy_request(&mut self) {
         match self.request.take() {
-            Some(request) => request_free(Some(request)),
+            Some(request) => swoole_rs_server::free_http_request(self.socket, Some(request)),
             // A WebSocket upgrade's, which no read made current.
             None => crate::methods::destroy_http_request(self.conn),
         }
@@ -439,20 +438,28 @@ impl Connection for Read<'_> {
     }
 
     fn parse_multipart(&mut self) -> bool {
+        use crate::framing_recv::{Growth, admits_growth};
         let (port, conn, socket) = (self.port, self.conn, self.socket);
         let origin = c"ListenPort::readable_callback_http";
-        let admits = |beside, size| {
-            let session = conn.session_id();
-            crate::framing_recv::admits_growth(port, session, socket, beside, size, origin)
-        };
+        let admits = |size| admits_growth(port, conn, socket, Growth::Recv(size), origin);
+        let admits_request =
+            |footprint| admits_growth(port, conn, socket, Growth::Request(footprint), origin);
         let request = self.request.get_or_insert_with(swoole_rs_http::request_new);
-        request.parse_multipart_data(&mut self.recv, admits)
+        request.parse_multipart_data(&mut self.recv, admits, admits_request)
     }
 
     fn init_multipart(&mut self) -> bool {
         let dir = self.server.upload_tmp_dir();
         let max = self.config().upload_max_filesize.get();
-        self.parse(|r, b| r.init_multipart_parser(b, dir.as_bytes(), max))
+        // The form, its parser and body buffer, grow the request, admitted before they
+        // are allocated: past the budget, it is too large.
+        let (port, conn, socket) = (self.port, self.conn, self.socket);
+        let origin = c"ListenPort::readable_callback_http";
+        let admits = |footprint| {
+            let growth = crate::framing_recv::Growth::Request(footprint);
+            crate::framing_recv::admits_growth(port, conn, socket, growth, origin)
+        };
+        self.parse(|r, b| r.init_multipart_parser(b, dir.as_bytes(), max, admits))
     }
 
     fn client(&mut self) -> (i64, String, i64) {

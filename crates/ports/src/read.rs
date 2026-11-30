@@ -391,7 +391,13 @@ fn head(n: &mut impl Connection) -> Option<Step> {
             } {
                 let send_continue = continues(n);
                 if !n.init_multipart() {
-                    return Some(Step::Reply(Reply::BadRequest));
+                    // Past the connection's budget, the form is too large.
+                    let reply = if n.request().too_large {
+                        Reply::TooLarge
+                    } else {
+                        Reply::BadRequest
+                    };
+                    return Some(Step::Reply(reply));
                 }
                 if send_continue {
                     n.send(Reply::Continue);
@@ -592,6 +598,13 @@ pub(crate) mod tests {
         max: u64,
         /// The most the connection's memory budget lets the buffer grow to.
         budget: u64,
+        /// The most it lets the request's footprint grow to.
+        request_budget: usize,
+        /// The request footprints admitted, in order: the last is what it holds.
+        request_admitted: Vec<usize>,
+        /// The admission, counted from the form's, the budget refuses whatever its
+        /// size: other holdings having grown meanwhile.
+        refuse_request_at: Option<usize>,
         /// `upload_max_filesize`.
         uploads: u64,
         http2: bool,
@@ -617,6 +630,9 @@ pub(crate) mod tests {
             request: false,
             max: 1024,
             budget: u64::MAX,
+            request_budget: usize::MAX,
+            request_admitted: Vec::new(),
+            refuse_request_at: None,
             uploads: 0,
             http2: false,
             dispatched: Vec::new(),
@@ -745,15 +761,30 @@ pub(crate) mod tests {
         fn parse_multipart(&mut self) -> bool {
             assert!(self.request, "a current request");
             let budget = self.budget;
-            self.req
-                .parse_multipart_data(&mut self.buf, |beside, size| {
-                    (beside + size) as u64 <= budget
-                })
+            self.req.parse_multipart_data(
+                &mut self.buf,
+                |size| size as u64 <= budget,
+                |footprint| {
+                    let admitted = footprint <= self.request_budget
+                        && self.refuse_request_at != Some(self.request_admitted.len());
+                    if admitted {
+                        self.request_admitted.push(footprint);
+                    }
+                    admitted
+                },
+            )
         }
         fn init_multipart(&mut self) -> bool {
             let upload_max = usize::try_from(self.uploads).unwrap();
+            let (budget, admitted) = (self.request_budget, &mut self.request_admitted);
             self.req
-                .init_multipart_parser(&mut self.buf, b"/tmp", upload_max)
+                .init_multipart_parser(&mut self.buf, b"/tmp", upload_max, |footprint| {
+                    let fits = footprint <= budget;
+                    if fits {
+                        admitted.push(footprint);
+                    }
+                    fits
+                })
         }
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)
@@ -899,11 +930,83 @@ pub(crate) mod tests {
         let f = upload(u64::MAX);
         assert_eq!(f.dispatched.len(), 1, "within the budget: dispatched");
         assert_eq!(f.buf.size(), 200, "the rewrite grew the receive buffer");
-        // The body buffer (`SW_BUFFER_SIZE_BIG`) is held beside the growth to 200.
-        let f = upload(65536 + 199);
+        // One byte short of the growth to 200.
+        let f = upload(199);
         assert_eq!(f.sent, [Reply::TooLarge], "past the budget: 413");
         assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
         assert_eq!(f.buf.size(), 128, "and the receive buffer didn't grow");
+    }
+
+    /// A form whose state and body buffer would grow the held request past the
+    /// connection's budget is too large: 413, not a bad request.
+    #[test]
+    fn a_form_past_the_connection_budget_is_413() {
+        let head = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 300\r\n\r\n";
+        let mut f = fake(&[head]);
+        f.buf.extend(128);
+        (f.max, f.uploads, f.request_budget) = (200, 1024, 1024);
+        run(Readable::Http, &mut f);
+        assert_eq!(f.sent, [Reply::TooLarge], "413");
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
+    }
+
+    /// Uploads that fit the buffers they arrive in, but whose write buffers and
+    /// completed-uploads list grow the request past the budget, are 413.
+    #[test]
+    fn upload_writers_past_the_connection_budget_are_413() {
+        let head = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 300\r\n\r\n";
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\nabc\r\n--b--\r\n";
+        let upload = |budget| {
+            let mut f = fake(&[&[&head[..], body].concat()]);
+            f.buf.extend(512);
+            (f.max, f.uploads, f.request_budget) = (300, 1024, budget);
+            run(Readable::Http, &mut f);
+            f
+        };
+        let f = upload(usize::MAX);
+        assert_eq!(f.dispatched.len(), 1, "within the budget: dispatched");
+        let [projected, form, writer, list] = f.request_admitted[..] else {
+            panic!(
+                "the form projected and built, its writer and the list: {:?}",
+                f.request_admitted
+            );
+        };
+        assert!(projected >= form, "the projection bounds the form built");
+        assert!(
+            form < writer && writer > list,
+            "the writer is freed before the list grows"
+        );
+        let f = upload(form);
+        assert_eq!(
+            f.sent,
+            [Reply::TooLarge],
+            "the writer is past the budget: 413"
+        );
+        assert_eq!(
+            f.request_admitted,
+            [projected, form],
+            "and only the form is held"
+        );
+        let f = upload(writer - 1);
+        assert_eq!(
+            f.sent,
+            [Reply::TooLarge],
+            "one byte short of the writer: 413"
+        );
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
+
+        // The writer is admitted, but the list's growth is not.
+        let mut f = fake(&[&[&head[..], body].concat()]);
+        f.buf.extend(512);
+        (f.max, f.uploads, f.refuse_request_at) = (300, 1024, Some(3));
+        run(Readable::Http, &mut f);
+        assert_eq!(
+            f.request_admitted,
+            [projected, form, writer],
+            "the writer was admitted"
+        );
+        assert_eq!(f.sent, [Reply::TooLarge], "the list's growth refused: 413");
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
     }
 
     #[test]
