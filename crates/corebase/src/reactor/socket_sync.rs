@@ -53,7 +53,8 @@ pub(crate) use crate::sys::set_errno;
 
 /// `Socket::wait_for`'s loop around `mode`'s progress rule on the bytes `hooks`
 /// holds, waiting for `event` up to `timeout_ms` (no limit unless positive): an
-/// absolute deadline that bounds every wait and the ENOBUFS backoff (v6.3.0).
+/// absolute deadline that bounds every wait, its EINTR retries and the ENOBUFS
+/// backoff (v6.3.0, whose `wait_event` re-polls for the same timeout on EINTR).
 /// Returns the bytes moved, or None with the last error and errno set.
 pub fn swr_v1_socket_sync(
     hooks: &mut impl SyncEffects,
@@ -129,12 +130,25 @@ pub fn swr_v1_socket_sync(
             None => timeout_ms,
         };
         let events = hooks.events(event);
-        if let Err(error) =
-            crate::reactor::fd_wait(hooks.fd(), events, wait_ms, hooks.dont_restart())
-        {
-            hooks.set_last_error(error.last_error());
-            set_errno(error.errno());
-            return None;
+        // Under a deadline, an EINTR comes back here rather than re-polling for the same
+        // `wait_ms`: its signals are dispatched as `fd_wait` would, then the next wait
+        // gets only what is left, so a retry can't run past the deadline.
+        let restart_here = deadline.is_some() && !hooks.dont_restart();
+        match crate::reactor::fd_wait(
+            hooks.fd(),
+            events,
+            wait_ms,
+            hooks.dont_restart() || restart_here,
+        ) {
+            Ok(()) => {}
+            Err(crate::reactor::socket_io::IoError::Failed(libc::EINTR)) if restart_here => {
+                crate::reactor::signals::dispatch();
+            }
+            Err(error) => {
+                hooks.set_last_error(error.last_error());
+                set_errno(error.errno());
+                return None;
+            }
         }
     }
 }
