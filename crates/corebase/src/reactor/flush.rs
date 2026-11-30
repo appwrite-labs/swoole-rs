@@ -17,8 +17,6 @@ pub trait FlushEffects {
     /// `swoole_timer_del(socket->send_timer)` of the socket's `timer`.
     fn delete_timer(&self, timer: crate::timer_key::Held);
     fn remove_write_event(&self);
-    /// drain only: `socket->wait_event(write timeout, SW_EVENT_WRITE)`, whether it came.
-    fn wait_writable(&self) -> bool;
 }
 
 /// `Reactor::_writable_callback`: send queued entries until the queue empties or a send
@@ -62,9 +60,13 @@ pub fn swr_v1_reactor_flush(socket: Socket<'_>, ops: &impl FlushEffects) -> bool
 
 /// `Reactor::drain_write_buffer`: wait for writability and flush until the queue empties,
 /// the wait fails, or the socket starts closing or leaves the reactor.
-pub fn swr_v1_reactor_drain(socket: Socket<'_>, ops: &impl FlushEffects) {
+pub fn swr_v1_reactor_drain(
+    socket: Socket<'_>,
+    ops: &impl FlushEffects,
+    mut wait_writable: impl FnMut() -> bool,
+) {
     while !socket.read(SocketFields::output_drained) {
-        if !ops.wait_writable() {
+        if !wait_writable() {
             break;
         }
         swr_v1_reactor_flush(socket, ops);
@@ -152,9 +154,6 @@ mod tests {
         }
         fn remove_write_event(&self) {
             record("remove_write_event");
-        }
-        fn wait_writable(&self) -> bool {
-            unreachable!("a flush never waits")
         }
     }
 
@@ -303,10 +302,6 @@ mod tests {
             fn remove_write_event(&self) {
                 effect("remove-write");
             }
-            fn wait_writable(&self) -> bool {
-                effect("wait");
-                true
-            }
         }
 
         fn run(kinds: &[EntryKind], timer: bool, drain: bool) -> Vec<String> {
@@ -331,7 +326,10 @@ mod tests {
                 }
             });
             if drain {
-                swr_v1_reactor_drain(socket, &Ops);
+                swr_v1_reactor_drain(socket, &Ops, || {
+                    effect("wait");
+                    true
+                });
             } else {
                 assert!(swr_v1_reactor_flush(socket, &Ops));
             }
