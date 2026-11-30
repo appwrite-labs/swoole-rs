@@ -290,6 +290,7 @@ def plan(args, reports):
                '--manifest', 'tests/modules/ports/sni-originals.json', *php_for('curl', 'sockets'), *sni_engines,
                '--require-all', '--isolate-cases', *report('ports-sni-originals'))
         pytest('ports-callback-reentry', 'tests/modules/ports/test_callback_reentry.py', *php, '--engine', f'cargo={cargo}')
+        pytest('ports-dispatch-after-close', 'tests/modules/ports/test_dispatch_after_close.py', *php, '--engine', f'cargo={cargo}')
         if integrate:
             script('ports-configuration', 'tests/modules/ports/configuration.py', *php_for('curl', 'sockets'), *engines,
                    '--build-manifest', built, *report('ports-configuration'))

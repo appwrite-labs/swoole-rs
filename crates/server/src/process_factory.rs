@@ -62,7 +62,9 @@ fn current_worker() -> i64 {
 }
 
 /// `ProcessFactory::dispatch`: a reactor thread hands `send` to its worker. A stream
-/// event's fd becomes its session.
+/// event's fd becomes its session. A session its worker has already closed still gets
+/// the event: the worker drops it, and the sends and the close that worker queued
+/// reach the reactor in order.
 pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
     // The task's fd is the connection's, not its session's: native's `int` of it.
     let fd = u32::try_from(send.info().fd & 0xffff_ffff)
@@ -87,12 +89,6 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
             log::warning(c"ProcessFactory::dispatch", m);
             return false;
         };
-        // The server closed it: drop the data, unless this is its forced close.
-        if conn.closed().load(Relaxed) != 0
-            && !(event == Some(ServerEvent::Close) && conn.close_force())
-        {
-            return false;
-        }
         send.set_session(conn.session_id(), low16(conn.server_fd()));
     }
     let target = worker_id(target.into());
@@ -272,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_drops_closed_connections_but_not_their_forced_close() {
+    fn dispatch_reaches_the_worker_of_a_session_it_closed() {
         let (live, _clients) = accepted();
         let conn = session(&live, 1);
         let fd = c_long::from(conn.fd());
@@ -284,16 +280,14 @@ mod tests {
             panic!("one send to a worker");
         };
         assert_eq!(kind, ServerEvent::RecvData.code());
+        // The worker closed the session while the reactor still had packages of the
+        // same read to dispatch: they and the peer's close go to the worker, which
+        // drops them, and the read goes on.
         conn.closed().store(1, Relaxed);
-        for (kind, force, sent) in [
-            (ServerEvent::RecvData, true, false),
-            (ServerEvent::Close, true, true),
-            (ServerEvent::Close, false, false),
-        ] {
-            conn.set_close_force(force);
-            assert_eq!(dispatch(live.server(), &mut send(fd, kind, 0)), sent);
+        for kind in [ServerEvent::RecvData, ServerEvent::Close] {
+            assert!(dispatch(live.server(), &mut send(fd, kind, 0)));
+            assert_eq!(calls(), [Call::Process(Pipe::Worker(0), 1, kind.code())]);
         }
-        drop(calls());
         // A connection that isn't there.
         assert!(!dispatch(
             live.server(),
