@@ -1,43 +1,43 @@
 # Speed vs upstream Swoole
 
-Callgrind instructions per request (lower is better), measured by the merge tier on `fd92f8e` (`benchmarks/callgrind.py`, 1000 requests). Ratio is the Cargo build ÷ upstream: below 1.00× is faster than upstream. The limit is `benchmarks/callgrind_limits/`; ✅ beats upstream, ➖ within the limit, ❌ over it.
+Callgrind instructions per request (lower is better), measured by the merge tier on `c561a74` (`benchmarks/callgrind.py`, 1000 requests). Ratio is the Cargo build ÷ upstream: below 1.00× is faster than upstream. The limit is `benchmarks/callgrind_limits/`; ✅ beats upstream, ➖ within the limit, ❌ over it.
 
 | workload | cargo | upstream | ratio | limit | |
 | --- | ---: | ---: | ---: | ---: | --- |
-| plaintext | 13,935 | 15,741 | 0.8852× | 0.89× | ✅ |
-| echo-1k | 17,006 | 18,711 | 0.9088× | 0.91× | ✅ |
-| json | 22,265 | 23,652 | 0.9414× | 0.95× | ✅ |
-| service-health | 16,558 | 18,353 | 0.9022× | 0.91× | ✅ |
-| websocket | 6,879 | 8,479 | 0.8113× | 0.81× | ✅ |
-| timer | 206,002 | 328,200 | 0.6277× | 0.63× | ✅ |
-| app | 130,332 | 141,648 | 0.9201× | 0.92× | ✅ |
-| http2 | 19,855 | 21,365 | 0.9293× | 0.92× | ✅ |
-| table | 223,598 | 247,602 | 0.9031× | 0.91× | ✅ |
-| channel | 92,088 | 101,626 | 0.9061× | 0.9× | ✅ |
-| task | 32,991 | 33,570 | 0.9827× | 0.98× | ✅ |
-| mysql | 50,805 | 52,381 | 0.9699× | 0.97× | ✅ |
-| http-client | 35,462 | 37,708 | 0.9404× | 0.93× | ✅ |
-| gzip | 194,541 | 197,665 | 0.9842× | 0.99× | ✅ |
-| websocket-deflate | 180,069 | 181,777 | 0.9906× | 0.99× | ✅ |
-| tcp-length | 4,815 | 4,945 | 0.9738× | 0.96× | ✅ |
-| tcp-eof | 5,264 | 10,388 | 0.5067× | 0.5× | ✅ |
-| udp | 7,739 | 8,136 | 0.9512× | 0.95× | ✅ |
-| connect | 18,308 | 20,601 | 0.8887× | 0.89× | ✅ |
-| https | 106,646 | 109,367 | 0.9751× | 0.98× | ✅ |
-| wss | 101,850 | 105,243 | 0.9678× | 0.97× | ✅ |
-| atomic | 51,079 | 51,709 | 0.9878× | 0.98× | ✅ |
-| process-mode | 15,900 | 17,842 | 0.8912× | 0.89× | ✅ |
-| http2-concurrent | 358,230 | 422,453 | 0.8480× | 0.85× | ✅ |
-| websocket-64k | 90,241 | 160,004 | 0.5640× | 0.57× | ✅ |
-| websocket-fragmented | 12,168 | 17,413 | 0.6988× | 0.7× | ✅ |
-| upload | 417,166 | 1,260,750 | 0.3309× | 0.34× | ✅ |
+| plaintext | 13,971 | 15,834 | 0.8823× | 0.89× | ✅ |
+| echo-1k | 17,025 | 18,801 | 0.9055× | 0.91× | ✅ |
+| json | 22,277 | 23,742 | 0.9383× | 0.95× | ✅ |
+| service-health | 16,562 | 18,392 | 0.9005× | 0.91× | ✅ |
+| websocket | 6,906 | 8,534 | 0.8092× | 0.81× | ✅ |
+| timer | 205,914 | 328,274 | 0.6273× | 0.63× | ✅ |
+| app | 130,368 | 141,919 | 0.9186× | 0.92× | ✅ |
+| http2 | 19,852 | 21,404 | 0.9275× | 0.92× | ✅ |
+| table | 224,053 | 247,193 | 0.9064× | 0.91× | ✅ |
+| channel | 92,095 | 101,704 | 0.9055× | 0.9× | ✅ |
+| task | 32,990 | 33,567 | 0.9828× | 0.98× | ✅ |
+| mysql | 50,825 | 52,420 | 0.9696× | 0.97× | ✅ |
+| http-client | 35,470 | 37,752 | 0.9396× | 0.93× | ✅ |
+| gzip | 194,537 | 197,700 | 0.9840× | 0.99× | ✅ |
+| websocket-deflate | 180,069 | 181,816 | 0.9904× | 0.99× | ✅ |
+| tcp-length | 4,815 | 4,984 | 0.9661× | 0.96× | ✅ |
+| tcp-eof | 5,264 | 10,427 | 0.5048× | 0.5× | ✅ |
+| udp | 7,739 | 8,176 | 0.9466× | 0.95× | ✅ |
+| connect | 18,307 | 20,636 | 0.8871× | 0.89× | ✅ |
+| https | 106,646 | 109,409 | 0.9747× | 0.98× | ✅ |
+| wss | 101,844 | 105,278 | 0.9674× | 0.97× | ✅ |
+| atomic | 51,076 | 51,748 | 0.9870× | 0.98× | ✅ |
+| process-mode | 15,900 | 17,881 | 0.8892× | 0.89× | ✅ |
+| http2-concurrent | 358,347 | 423,084 | 0.8470× | 0.85× | ✅ |
+| websocket-64k | 90,241 | 160,038 | 0.5639× | 0.57× | ✅ |
+| websocket-fragmented | 12,164 | 17,447 | 0.6972× | 0.7× | ✅ |
+| upload | 417,163 | 1,260,789 | 0.3309× | 0.34× | ✅ |
 | static | 33,119 | 64,768 | 0.5113× | 0.52× | ✅ |
-| client | 18,939 | 20,469 | 0.9252× | 0.93× | ✅ |
-| socket | 20,152 | 21,776 | 0.9254× | 0.93× | ✅ |
-| pgsql | 23,251 | 25,382 | 0.9161× | 0.92× | ✅ |
-| sqlite | 23,815 | 25,929 | 0.9185× | 0.92× | ✅ |
-| curl | 84,401 | 88,011 | 0.9590× | 0.97× | ✅ |
-| dns | 231,757 | 234,615 | 0.9878× | 0.99× | ✅ |
-| file | 109,675 | 139,967 | 0.7836× | 0.79× | ✅ |
+| client | 18,942 | 20,508 | 0.9236× | 0.93× | ✅ |
+| socket | 20,152 | 21,815 | 0.9238× | 0.93× | ✅ |
+| pgsql | 23,250 | 25,377 | 0.9162× | 0.92× | ✅ |
+| sqlite | 23,815 | 25,925 | 0.9186× | 0.92× | ✅ |
+| curl | 84,375 | 87,840 | 0.9606× | 0.97× | ✅ |
+| dns | 231,039 | 235,023 | 0.9830× | 0.99× | ✅ |
+| file | 109,661 | 139,966 | 0.7835× | 0.79× | ✅ |
 
-Geometric mean 0.8399×. Goal: ≤ 1.00× on every workload ([#1894](https://github.com/appwrite-labs/swoole-rs/issues/1894)).
+Geometric mean 0.8387×. Goal: ≤ 1.00× on every workload ([#1894](https://github.com/appwrite-labs/swoole-rs/issues/1894)).
