@@ -350,6 +350,70 @@ fn expired_origin() {
     assert!(get_by_cid(child_cid.get()).is_null());
 }
 
+/// `std::next_permutation`: the next lexicographic order of `order`, false after the last.
+fn next_permutation(order: &mut [usize]) -> bool {
+    let Some(i) = order.windows(2).rposition(|pair| pair[0] < pair[1]) else {
+        return false;
+    };
+    let j = order.iter().rposition(|&value| value > order[i]).unwrap();
+    order.swap(i, j);
+    order[i + 1..].reverse();
+    true
+}
+
+fn tree_exit_any_order() {
+    // A -> B -> C and A -> D -> E, then close the coroutines in every possible order.
+    // After each close, the origin of every surviving coroutine must be null or point
+    // to a coroutine that is still alive.
+    let cid: [Cell<c_long>; 5] = Default::default();
+
+    let build_tree = || {
+        cid[0].set(create(|| {
+            cid[1].set(create(|| {
+                cid[2].set(create(|| View::current().yield_()));
+                View::current().yield_();
+            }));
+            cid[3].set(create(|| {
+                cid[4].set(create(|| View::current().yield_()));
+                View::current().yield_();
+            }));
+            View::current().yield_();
+        }));
+    };
+
+    let assert_no_dangling_origin = || {
+        for i in &cid {
+            let co = get_by_cid(i.get());
+            if co.is_null() {
+                continue;
+            }
+            let origin = View(co).get_origin();
+            let alive = origin.is_null() || cid.iter().any(|j| get_by_cid(j.get()) == origin);
+            assert!(alive, "cid={} holds a dangling origin={origin:?}", i.get());
+        }
+    };
+
+    let mut order = [0, 1, 2, 3, 4];
+    let mut tested = 0;
+    loop {
+        build_tree();
+        assert_eq!(5, count());
+        for &i in &order {
+            let co = get_by_cid(cid[i].get());
+            assert!(!co.is_null());
+            View(co).resume();
+            assert!(get_by_cid(cid[i].get()).is_null());
+            assert_no_dangling_origin();
+        }
+        assert_eq!(0, count());
+        tested += 1;
+        if !next_permutation(&mut order) {
+            break;
+        }
+    }
+    assert_eq!(120, tested);
+}
+
 fn is_end() {
     create(|| {
         assert!(!View::current().is_end());
@@ -707,6 +771,7 @@ pub(super) const CASES: super::Cases = &[
     ("get_origin", get_origin),
     ("get_origin_cid", get_origin_cid),
     ("expired_origin", expired_origin),
+    ("tree_exit_any_order", tree_exit_any_order),
     ("is_end", is_end),
     ("set_task", set_task),
     ("get_current_task", get_current_task_),
