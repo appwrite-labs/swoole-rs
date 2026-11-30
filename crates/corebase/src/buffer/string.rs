@@ -392,17 +392,6 @@ impl StringBuffer {
         Ok(())
     }
 
-    /// The allocation [`Self::append`] of `more` bytes leaves.
-    #[must_use]
-    pub const fn size_after_append(&self, more: usize) -> usize {
-        let new_size = self.length.wrapping_add(more);
-        if new_size > self.size {
-            aligned(new_size)
-        } else {
-            self.size
-        }
-    }
-
     /// `String::append(const char *, size_t)`.
     pub fn append(&mut self, data: &[u8]) {
         let new_size = self.length.wrapping_add(data.len());
