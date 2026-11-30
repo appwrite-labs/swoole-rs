@@ -7,6 +7,7 @@ No engine is the control: a bound comes from the limit that protects the case, a
 rule that well-formed traffic never reaches one.
 """
 import functools
+import os
 from pathlib import Path
 import socket
 import struct
@@ -201,13 +202,26 @@ CASES = {
 BLOCKED = {
     'http-slowloris': '#5702: nothing ends a request head that never completes; no ticket yet',
 }
+# Under tools/asan.py, ASan's quarantine (256 MiB by default) keeps freed blocks resident:
+# peak growth was +42.5 MiB (http-header-count) and +184.9 MiB (h2-rapid-reset), and +1.2 and
+# +0.1 MiB without it. An 8 MiB quarantine (+3.0 and +8.4 MiB) still catches recent
+# use-after-free, so RSS_BOUND holds unchanged there.
+SANITIZED = 'ASAN_OPTIONS' in os.environ
+SERVER_ENV = {'ASAN_OPTIONS': os.environ['ASAN_OPTIONS'] + ':quarantine_size_mb=8'} if SANITIZED else None
+UNSANITIZED = {
+    # 0.16 s uninstrumented; ASan's realloc copies on every growth, so the 8-byte steps of
+    # 2M one-byte fragments grow quadratically past 128K of them (1.4 s at 256K, 6.8 s at 512K).
+    'ws-tiny-fragments': "ASan's realloc copies the growing fragment buffer: minutes, not 0.16 s",
+}
 
 
 @pytest.mark.parametrize('name', [pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=BLOCKED[name]))
                                   if name in BLOCKED else name for name in CASES])
 def test_abuse(engine, name):
+    if SANITIZED and name in UNSANITIZED:
+        pytest.skip(UNSANITIZED[name])
     attack, passing, seconds = CASES[name]
-    with server(engine, Path(__file__).with_name('abuse.php')) as (port, proc):
+    with server(engine, Path(__file__).with_name('abuse.php'), SERVER_ENV) as (port, proc):
         assert request(port)[0] == 200
         pid = engine.pid(proc)
         Path(f'/proc/{pid}/clear_refs').write_text('5')  # restart VmHWM from the current RSS
