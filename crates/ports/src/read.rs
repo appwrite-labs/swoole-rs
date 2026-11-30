@@ -776,20 +776,15 @@ pub(crate) mod tests {
         }
         fn init_multipart(&mut self) -> bool {
             let upload_max = usize::try_from(self.uploads).unwrap();
-            if !self
-                .req
-                .init_multipart_parser(&mut self.buf, b"/tmp", upload_max)
-            {
-                return false;
-            }
             let (budget, admitted) = (self.request_budget, &mut self.request_admitted);
-            self.req.admit_form(|footprint| {
-                let fits = footprint <= budget;
-                if fits {
-                    admitted.push(footprint);
-                }
-                fits
-            })
+            self.req
+                .init_multipart_parser(&mut self.buf, b"/tmp", upload_max, |footprint| {
+                    let fits = footprint <= budget;
+                    if fits {
+                        admitted.push(footprint);
+                    }
+                    fits
+                })
         }
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)
@@ -970,12 +965,13 @@ pub(crate) mod tests {
         };
         let f = upload(usize::MAX);
         assert_eq!(f.dispatched.len(), 1, "within the budget: dispatched");
-        let [form, writer, list] = f.request_admitted[..] else {
+        let [projected, form, writer, list] = f.request_admitted[..] else {
             panic!(
-                "the form, its writer and the list: {:?}",
+                "the form projected and built, its writer and the list: {:?}",
                 f.request_admitted
             );
         };
+        assert!(projected >= form, "the projection bounds the form built");
         assert!(
             form < writer && writer > list,
             "the writer is freed before the list grows"
@@ -986,7 +982,11 @@ pub(crate) mod tests {
             [Reply::TooLarge],
             "the writer is past the budget: 413"
         );
-        assert_eq!(f.request_admitted, [form], "and only the form is held");
+        assert_eq!(
+            f.request_admitted,
+            [projected, form],
+            "and only the form is held"
+        );
         let f = upload(writer - 1);
         assert_eq!(
             f.sent,
@@ -998,11 +998,11 @@ pub(crate) mod tests {
         // The writer is admitted, but the list's growth is not.
         let mut f = fake(&[&[&head[..], body].concat()]);
         f.buf.extend(512);
-        (f.max, f.uploads, f.refuse_request_at) = (300, 1024, Some(2));
+        (f.max, f.uploads, f.refuse_request_at) = (300, 1024, Some(3));
         run(Readable::Http, &mut f);
         assert_eq!(
             f.request_admitted,
-            [form, writer],
+            [projected, form, writer],
             "the writer was admitted"
         );
         assert_eq!(f.sent, [Reply::TooLarge], "the list's growth refused: 413");

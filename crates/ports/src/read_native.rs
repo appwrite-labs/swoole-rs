@@ -451,18 +451,15 @@ impl Connection for Read<'_> {
     fn init_multipart(&mut self) -> bool {
         let dir = self.server.upload_tmp_dir();
         let max = self.config().upload_max_filesize.get();
-        if !self.parse(|r, b| r.init_multipart_parser(b, dir.as_bytes(), max)) {
-            return false;
-        }
-        // The form, its parser and body buffer, grow the request: past the budget, it
-        // is too large.
+        // The form, its parser and body buffer, grow the request, admitted before they
+        // are allocated: past the budget, it is too large.
         let (port, conn, socket) = (self.port, self.conn, self.socket);
         let origin = c"ListenPort::readable_callback_http";
-        let request = self.request.get_or_insert_with(swoole_rs_http::request_new);
-        request.admit_form(|footprint| {
+        let admits = |footprint| {
             let growth = crate::framing_recv::Growth::Request(footprint);
             crate::framing_recv::admits_growth(port, conn, socket, growth, origin)
-        })
+        };
+        self.parse(|r, b| r.init_multipart_parser(b, dir.as_bytes(), max, admits))
     }
 
     fn client(&mut self) -> (i64, String, i64) {
