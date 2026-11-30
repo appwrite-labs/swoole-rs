@@ -455,7 +455,7 @@ jobs:
           python3 corpus/upstream/inventory.py --output target/php85/manifest.json
           set -- --manifest target/php85/manifest.json --timeout 30 $PHP_EXTENSIONS
           php84=$(for t in swoole_coroutine/exit_84 swoole_coroutine/exit_exception_backtrace_84 swoole_curl/native_handle_destructor \
-            swoole_curl/reset_private swoole_curl/reset_private_destructor swoole_runtime/unsafe/http_get_last_response_headers; do
+            swoole_runtime/unsafe/http_get_last_response_headers; do
             echo --case tests/$t.phpt; done)
           for engine in upstream cargo; do
             python3 corpus/upstream/run.py "$@" --module swoole_ftp --engine $engine=target/php85/engines/$engine.so \
