@@ -851,6 +851,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri can't call sendfile")]
     fn owned_file_event_cleans_up_on_drain_close_and_refusal() {
         let path =
             std::env::temp_dir().join(format!("swoole-event-sendfile-{}", std::process::id()));
