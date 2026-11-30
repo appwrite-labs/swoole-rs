@@ -210,6 +210,24 @@ Swoole\Coroutine\run(function (): void {
     check_collection($weak->get(), null, 'ordinary channel destruction drains payload');
     check_collection(CollectionPayload::$destroyed, 3, 'one pending destructor');
 });
+// A producer waiting for room holds no copy of its value yet: v6.3.0 copies it
+// after `wait_push` (#5904). The object's references: $object, the closure's
+// binding, the waiting push's argument and debug_zval_dump's own.
+Swoole\Coroutine\run(function (): void {
+    $values = new Swoole\Coroutine\Channel(1);
+    check_collection($values->push(1, 1), true, 'fill before a blocked object producer');
+    $object = new stdClass;
+    Swoole\Coroutine::create(function () use ($values, $object): void {
+        $values->push($object, 1);
+    });
+    check_collection($values->stats()['producer_num'], 1, 'object producer waits for room');
+    ob_start();
+    debug_zval_dump($object);
+    preg_match('/refcount\((\d+)\)/', ob_get_clean(), $refcount);
+    check_collection((int) $refcount[1], 5, 'blocked producer holds no extra reference');
+    check_collection($values->pop(1), 1, 'buffered scalar first');
+    check_collection($values->pop(1) === $object, true, 'then the blocked object, by identity');
+});
 // Successful ordinary suspension/resume paths use channel acknowledgments,
 // without timing assumptions, hooks, network or shared files.
 Swoole\Coroutine\run(function (): void {

@@ -66,7 +66,9 @@ pub fn length_size(
 /// callback, from the protocol and socket it is called with.
 #[derive(Clone, Copy)]
 pub(crate) struct Session<'a> {
-    pub(crate) port: Option<&'a swoole_rs_server::port_config::PortConfig>,
+    /// The connection's own port: its settings, the memory budget among them. Every
+    /// session has one, so nothing falls back to a default.
+    pub(crate) port: &'a swoole_rs_server::port_config::PortConfig,
     pub(crate) server: swoole_rs_server::view::Server<'a>,
     pub(crate) conn: Connection<'a>,
     pub(crate) socket: swoole_rs_corebase::reactor::Socket<'a>,
@@ -78,8 +80,12 @@ impl Session<'_> {
     /// under TLS) is dropped, not a read error: that would abort the close and lose the
     /// output. A refused dispatch ran no callback, so the connection is still the one read.
     pub(crate) fn task(self, data: swoole_rs_server::SendData<'_>) -> bool {
-        swoole_rs_server::reactor_entry::dispatch_data(self.server, self.conn, data, self.port)
-            || self.conn.close_queued()
+        swoole_rs_server::reactor_entry::dispatch_data(
+            self.server,
+            self.conn,
+            data,
+            Some(self.port),
+        ) || self.conn.close_queued()
     }
 }
 
@@ -90,11 +96,12 @@ pub mod exports {
     use crate::frame_api::decode_frame;
     use swoole_rs_clients::protocol::Protocol;
     use swoole_rs_corebase::DataHead;
-    use swoole_rs_corebase::buffer::string::boxed_string;
+    use swoole_rs_corebase::buffer::Budget;
+    use swoole_rs_corebase::buffer::string::{StringBuffer, boxed_string};
     use swoole_rs_corebase::lent::lend_spare;
     use swoole_rs_corebase::log;
     use swoole_rs_corebase::net_types::PacketLength;
-    use swoole_rs_corebase::reactor::Socket;
+    use swoole_rs_corebase::reactor::{Socket, SocketFields};
     use swoole_rs_server::{Connection, Open, WebSocket, view};
     use swoole_rs_websocket::{
         Action, Context, FrameFlags, Opcode, PolicyError, decide_frame, encode_frame,
@@ -121,6 +128,112 @@ pub mod exports {
     const CLOSE_REPLY_MAX: usize = swoole_rs_websocket::HEADER_LEN as usize
         + swoole_rs_websocket::CLOSE_CODE_LEN
         + swoole_rs_websocket::CLOSE_REASON_MAX_LEN;
+
+    /// What a reassembled message is charged to: the port's memory budget, and the
+    /// connection's socket, which counts the message while it is held (#5704).
+    #[derive(Clone, Copy)]
+    pub(super) struct Message<'a> {
+        port: &'a swoole_rs_server::port_config::PortConfig,
+        session: libc::c_long,
+        socket: Socket<'a>,
+    }
+
+    impl<'a> Message<'a> {
+        fn of(s: &Session<'a>) -> Self {
+            Self::new(s.port, s.conn.session_id(), s.socket)
+        }
+
+        pub(super) const fn new(
+            port: &'a swoole_rs_server::port_config::PortConfig,
+            session: libc::c_long,
+            socket: Socket<'a>,
+        ) -> Self {
+            Self {
+                port,
+                session,
+                socket,
+            }
+        }
+
+        /// A message started with `payload`, as far as the budget admits it; else
+        /// none, answered with close 1009.
+        #[inline]
+        pub(super) fn start(self, payload: &[u8]) -> Option<Box<StringBuffer>> {
+            let mut buffer = boxed_string(payload);
+            if !self.admits(buffer.size()) {
+                buffer.dispose();
+                return None;
+            }
+            Some(buffer)
+        }
+
+        /// `message` with `payload` appended, as far as the budget admits it; else it
+        /// is freed, nothing past the budget held, and answered with close 1009. The
+        /// buffer grows by doubling up to `limit`, the most a message holds, so a
+        /// message of many fragments asks the budget a few times, not once a fragment.
+        #[inline]
+        pub(super) fn append(
+            self,
+            mut message: Box<StringBuffer>,
+            payload: &[u8],
+            limit: usize,
+        ) -> Option<Box<StringBuffer>> {
+            let limit = limit.max(message.len().saturating_add(payload.len()));
+            if message
+                .append_admitted(&[payload], limit, |size| self.admits(size))
+                .is_err()
+            {
+                message.dispose();
+                self.socket.edit(SocketFields::drop_fragment);
+                return None;
+            }
+            Some(message)
+        }
+
+        /// The message was dispatched and freed.
+        #[inline]
+        pub(super) fn done(self, message: &mut StringBuffer) {
+            message.dispose();
+            self.socket.edit(SocketFields::drop_fragment);
+        }
+
+        /// Whether the budget admits the message at an allocation of `size` bytes,
+        /// beside everything else the socket holds; a refusal is logged and answered.
+        #[inline]
+        fn admits(self, size: usize) -> bool {
+            let budget = self.port.budget();
+            if self.socket.edit(|f| f.admit_fragment(budget, size)) {
+                return true;
+            }
+            self.too_big(budget, size);
+            false
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn too_big(self, budget: Budget, size: usize) {
+            let (fd, session, limit) = (self.socket.fd(), self.session, budget.limit());
+            log::error_log(
+                swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
+                swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as std::ffi::c_int,
+                c"websocket::dispatch_frame",
+                format_args!(
+                    "connection#{fd} (session#{session}) message of {size} bytes exceeds \
+                     connection_max_memory({limit})"
+                ),
+            );
+            let mut reply = [MaybeUninit::<u8>::uninit(); CLOSE_REPLY_MAX];
+            lend_spare(&mut reply, |out| {
+                let flags = FrameFlags::default();
+                if swoole_rs_websocket::encode_close(MESSAGE_TOO_BIG, b"", flags, out).is_ok() {
+                    _ = swoole_rs_corebase::tls::upstream::send(self.socket, out.written(), 0);
+                }
+            });
+        }
+    }
+
+    /// RFC 6455's close code 1009: a message too big to process.
+    const MESSAGE_TOO_BIG: i32 = 1009;
 
     /// `websocket::dispatch_frame`'s policy warnings, with the peer's address.
     fn policy_warning(conn: Connection<'_>, error: PolicyError, opcode: u8) {
@@ -213,13 +326,19 @@ pub mod exports {
             .and_then(|rest| rest.get(..decision.length));
         if let Action::Append | Action::Finish = decision.action {
             // The decision appends only to a live fragment.
-            let Some(mut buffer) = fragment else {
+            let Some(fragment) = fragment else {
                 return false;
             };
-            buffer.append(payload.unwrap_or_default());
+            let message = Message::of(&s);
+            // Past the budget, the connection closes without it.
+            let payload = payload.unwrap_or_default();
+            let limit = context.package_max_length;
+            let Some(mut buffer) = message.append(fragment, payload, limit) else {
+                return false;
+            };
             if decision.action == Action::Finish {
                 s.task(swoole_rs_server::SendData::new(head, buffer.view()));
-                buffer.dispose();
+                message.done(&mut buffer);
             } else {
                 open.keep_fragment(buffer);
             }
@@ -237,7 +356,9 @@ pub mod exports {
         match decision.action {
             Action::Reject => return false,
             Action::Start => {
-                let mut buffer = boxed_string(payload.unwrap_or_default());
+                let Some(mut buffer) = Message::of(&s).start(payload.unwrap_or_default()) else {
+                    return false;
+                };
                 buffer.set_offset(ext_flags.into());
                 open.keep_fragment(buffer);
             }
@@ -337,12 +458,16 @@ pub mod exports {
             let Some(conn) = server.at(socket.fd()) else {
                 return false;
             };
+            // The port the connection arrived on, as `send.rs` finds it.
+            let Some(port) = server.port_of_server_fd(conn.server_fd()) else {
+                return false;
+            };
             let info = DataHead {
                 len: u32::try_from(package.len()).unwrap_or(u32::MAX),
                 ..DataHead::default()
             };
             let s = Session {
-                port: None,
+                port,
                 server,
                 conn,
                 socket,
@@ -574,5 +699,65 @@ mod tests {
             conn.websocket(),
             swoole_rs_server::WebSocket::Http
         ));
+    }
+
+    /// Fragments each under the package limit, together over the connection's budget:
+    /// the message is refused with close 1009 and nothing past the budget is held,
+    /// while a held message counts for everything else the socket holds.
+    #[test]
+    fn a_reassembled_message_past_the_budget_closes_with_1009() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use swoole_rs_corebase::reactor::{Socket, SocketFields, SocketRecord};
+        let (mut peer, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut record = SocketRecord::new();
+        record.fd = ours.as_raw_fd();
+        record.socket_type = 5;
+        let socket = Socket::new(&mut record);
+        let held = || socket.read(SocketFields::held_bytes);
+        let port = swoole_rs_server::port_config::PortConfig::boxed(2 << 20);
+        port.connection_max_memory.set(300);
+        let message = exports::Message::new(&port, 7, socket);
+
+        let mut buffer = message.start(&[b'a'; 100]).expect("within the budget");
+        assert_eq!(held(), buffer.size(), "a held message counts");
+        buffer = message
+            .append(buffer, &[b'b'; 100], 1 << 20)
+            .expect("still within it");
+        assert_eq!(held(), buffer.size());
+        log::capture::install();
+        assert!(
+            message.append(buffer, &[b'c'; 100], 1 << 20).is_none(),
+            "each fragment under its limit, together over the budget"
+        );
+        assert_eq!(held(), 0, "nothing past the budget is held");
+        let mut close = [0u8; 4];
+        peer.read_exact(&mut close).unwrap();
+        assert_eq!(
+            close,
+            [0x88, 0x02, 0x03, 0xf1],
+            "close 1009, message too big"
+        );
+        let fd = ours.as_raw_fd();
+        let expected = format!(
+            "connection#{fd} (session#7) message of 416 bytes exceeds connection_max_memory(300)"
+        );
+        let logged = log::capture::logged();
+        assert!(
+            logged.iter().any(|(.., text)| text.contains(&expected)),
+            "logged with the connection: {logged:?}"
+        );
+
+        // Output queued beside it leaves the message less room.
+        socket.edit(|s| s.open_output_queue(0));
+        socket.read(|s| s.queue_output(&[b'o'; 200]));
+        assert!(
+            message.start(&[b'a'; 100]).is_none(),
+            "200 queued + 104 is over"
+        );
+        socket.edit(|s| drop(s.take_output_queue()));
+        let mut buffer = message.start(&[b'a'; 100]).expect("room once drained");
+        message.done(&mut buffer);
+        assert_eq!(held(), 0, "a dispatched message is no longer held");
     }
 }

@@ -101,6 +101,15 @@ fn buffer(v: i64) -> c_int {
     }
 }
 
+/// `connection_max_memory` (ours, #5704): clamped, and as unlimited as a `u32` goes
+/// when not positive.
+fn memory(v: i64) -> u32 {
+    match u32_of(v) {
+        0 => u32::MAX,
+        n => n,
+    }
+}
+
 /// `SSLContext::protocols` as `set_ssl_protocols` stores it: a datagram port
 /// drops DTLS (`SW_SUPPORT_DTLS`, which the OpenSSL this links has).
 fn protocols(v: i64, dgram: bool) -> i64 {
@@ -159,6 +168,9 @@ fn sockets(s: &impl Source) -> Step {
     }
     if let Some(v) = s.size(c"socket_buffer_size")? {
         s.config(|c| c.socket_buffer_size.set(buffer(v)));
+    }
+    if let Some(v) = s.size(c"connection_max_memory")? {
+        s.config(|c| c.connection_max_memory.set(memory(v)));
     }
     if let Some(v) = s.size(c"kernel_socket_recv_buffer_size")? {
         s.config(|c| c.kernel_socket_recv_buffer_size.set(buffer(v)));
@@ -712,6 +724,7 @@ mod tests {
         let expected = [
             "long:backlog",
             "size:socket_buffer_size",
+            "size:connection_max_memory",
             "size:kernel_socket_recv_buffer_size",
             "size:kernel_socket_send_buffer_size",
             "long:heartbeat_idle_time",
@@ -818,6 +831,7 @@ mod tests {
             let table = [
                 "backlog",
                 "socket_buffer_size",
+                "connection_max_memory",
                 "kernel_socket_recv_buffer_size",
                 "kernel_socket_send_buffer_size",
                 "heartbeat_idle_time",
@@ -842,6 +856,8 @@ mod tests {
             ] {
                 assert_eq!(size, buffer(v));
             }
+            let memory = if v > 0 { u32_of(v) } else { u32::MAX };
+            assert_eq!(c.connection_max_memory.get(), memory);
             assert_eq!(c.buffer_high_watermark.get(), u32_of(v));
             assert_eq!(c.buffer_low_watermark.get(), u32_of(v));
             assert_eq!(c.protocol.get_mut().package_max_length, u32_of(v));

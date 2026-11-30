@@ -19,8 +19,8 @@ pub struct PoolHooks {
     pub thread_clean: extern "C" fn(),
     /// Runs a popped event's handler and sends it to its completion pipe.
     pub execute: extern "C" fn(event: usize),
-    /// Sends the main thread a notice to join idle worker `key`.
-    pub retire: extern "C" fn(key: usize),
+    /// Whether the main thread was sent a notice to join idle worker `key`.
+    pub retire: extern "C" fn(key: usize) -> bool,
     /// Thread creation failed (upstream's `std::system_error` notice).
     pub spawn_failed: extern "C" fn(),
 }
@@ -154,6 +154,7 @@ impl Pool {
         for (_, thread) in threads {
             drop(thread.join());
         }
+        self.closing.store(0, Ordering::Release);
     }
 
     /// A new worker counts as idle from here, not from its first wait: it takes the
@@ -242,10 +243,15 @@ impl Pool {
             drop(state);
             if let Some((event, _)) = event {
                 (self.hooks.execute)(event);
-            } else if timeout && self.closing.load(Ordering::SeqCst) == 0 {
-                self.closing.fetch_add(1, Ordering::SeqCst);
-                (self.hooks.retire)(key);
-                self.closing.fetch_sub(1, Ordering::SeqCst);
+            } else if timeout
+                && self
+                    .closing
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if !(self.hooks.retire)(key) {
+                    self.closing.store(0, Ordering::Release);
+                }
                 break;
             }
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -259,7 +265,10 @@ impl Pool {
         let thread = threads.handles.remove(&key);
         threads.activity.released += usize::from(thread.is_some());
         drop(threads);
-        thread.is_some_and(|thread| thread.join().is_ok())
+        let Some(thread) = thread else { return false };
+        let joined = thread.join().is_ok();
+        self.closing.store(0, Ordering::Release);
+        joined
     }
 }
 
@@ -317,6 +326,11 @@ impl Pool {
     #[must_use]
     pub(crate) fn idle_worker_num(&self) -> usize {
         self.waiting.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn pending_release_worker_num(&self) -> usize {
+        self.closing.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -427,8 +441,9 @@ mod tests {
         }
         EXECUTED.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn retire(key: usize) {
+    extern "C" fn retire(key: usize) -> bool {
         lock(&RETIRED).push(key);
+        true
     }
     const HOOKS: PoolHooks = PoolHooks {
         thread_init: nothing,
@@ -473,10 +488,12 @@ mod tests {
         until(|| {
             let retired = std::mem::take(&mut *lock(&RETIRED));
             for key in retired {
+                assert_eq!(pool.pending_release_worker_num(), 1);
                 assert!(pool.join(key), "a retired worker is registered");
             }
             pool.worker_num() == 1
         });
+        assert_eq!(pool.pending_release_worker_num(), 0);
         assert!(!pool.join(usize::MAX), "unknown workers are reported");
         let activity = pool.activity();
         assert_eq!(activity.created, 4);
@@ -565,7 +582,9 @@ mod tests {
     extern "C" fn ran(_event: usize) {
         RAN.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn kept(_key: usize) {}
+    extern "C" fn kept(_key: usize) -> bool {
+        false
+    }
 
     /// core-tests/src/os/async.cpp `TEST(async, thread_starts_with_signals_blocked)`, each
     /// case in a new thread rather than a forked child (the mask and the flag are per

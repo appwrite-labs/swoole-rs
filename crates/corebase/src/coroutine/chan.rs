@@ -219,25 +219,57 @@ pub fn pop<T, F: Effects>(
 /// error set, when it fails. After the final resume the channel is not touched.
 /// # Errors
 /// `data`, not queued: the channel is closed, or the wait timed out or was canceled.
+#[inline]
 pub fn push<T, F: Effects>(
     ch: &UnsafeCell<Channel<T, F::Waiter>>,
     fx: &mut F,
     data: T,
     deadline: Deadline,
 ) -> Result<(), T> {
+    if !wait_push(ch, fx, deadline) {
+        return Err(data);
+    }
+    push_data(ch, fx, data)
+}
+
+/// `Channel::wait_push`, the first half of [`push`]: whether a producer may push
+/// now, waiting until `deadline` for room. False with the error set when the
+/// channel is closed or the wait timed out or was canceled. The caller then makes
+/// its item and hands it to [`push_data`].
+#[inline]
+pub fn wait_push<T, F: Effects>(
+    ch: &UnsafeCell<Channel<T, F::Waiter>>,
+    fx: &mut F,
+    deadline: Deadline,
+) -> bool {
     let (closed, wait_first) = with(ch, |c| (c.closed, c.is_full() || !c.producers.is_empty()));
     if closed {
         with(ch, |c| c.error = Some(Error::Closed));
-        return Err(data);
+        return false;
     }
-    if wait_first && wait(ch, fx, Role::Producer, deadline).is_err() {
-        return Err(data);
-    }
-    let consumer = with(ch, |c| {
+    !(wait_first && wait(ch, fx, Role::Producer, deadline).is_err())
+}
+
+/// `Channel::push_data`, the second half of [`push`]: queue `data` and wake the
+/// first waiting consumer. `data` back, nothing queued, if the channel closed or
+/// filled since [`wait_push`] (anything that ran in between and pushed), so it
+/// never exceeds its capacity.
+/// # Errors
+/// `data`, not queued: the channel is closed or full.
+#[inline]
+pub fn push_data<T, F: Effects>(
+    ch: &UnsafeCell<Channel<T, F::Waiter>>,
+    fx: &mut F,
+    data: T,
+) -> Result<(), T> {
+    let queued = with(ch, |c| {
+        if c.closed || c.is_full() {
+            return Err(data);
+        }
         c.data.push_back(data);
-        c.consumers.pop_front()
-    });
-    if let Some(co) = consumer {
+        Ok(c.consumers.pop_front())
+    })?;
+    if let Some(co) = queued {
         fx.resume(co);
     }
     Ok(())

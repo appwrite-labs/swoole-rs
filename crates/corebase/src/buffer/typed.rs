@@ -18,6 +18,8 @@ pub(super) struct Token {
     kind: Kind,
     /// The queued request, which the queue owns; none for a CLOSE marker.
     value: Option<Box<dyn Any>>,
+    /// The request's footprint, in the queue's `token_bytes` until it is popped.
+    footprint: usize,
 }
 
 #[derive(Default)]
@@ -67,15 +69,18 @@ impl Detached {
 }
 
 impl Buffer {
-    /// Queue a sendfile request, which the queue owns until its entry is popped. A
-    /// refused one is dropped.
+    /// Queue a sendfile request, which the queue owns until its entry is popped,
+    /// holding `footprint` bytes ([`Buffer::held`]) meanwhile. A refused one is dropped.
     /// # Errors
     /// `NoMem` when the queue cannot grow.
-    pub fn push_file(&mut self, request: Box<dyn Any>) -> Result<(), Error> {
+    pub fn push_file(&mut self, request: Box<dyn Any>, footprint: usize) -> Result<(), Error> {
         self.push_token(Token {
             kind: Kind::Sendfile,
             value: Some(request),
-        })
+            footprint,
+        })?;
+        self.token_bytes += footprint;
+        Ok(())
     }
 
     /// Enqueue a payload-free CLOSE marker.
@@ -85,6 +90,7 @@ impl Buffer {
         self.push_token(Token {
             kind: Kind::Close,
             value: None,
+            footprint: 0,
         })
     }
 
@@ -171,7 +177,10 @@ impl Buffer {
                 self.recycle(bytes);
                 Detached::default()
             }
-            Entry::TypedToken(token) => Detached { token: token.value },
+            Entry::TypedToken(token) => {
+                self.token_bytes -= token.footprint;
+                Detached { token: token.value }
+            }
         };
         self.cursor.offset = 0;
         self.cursor.generation = self.cursor.generation.wrapping_add(1);
@@ -230,7 +239,7 @@ mod tests {
         let drops = Rc::new(Cell::new(0));
         let payload = Box::new(Payload(37, Rc::clone(&drops)));
         let token = ptr::from_ref(&*payload).cast_mut().cast();
-        assert_eq!(queue.push_file(payload), Ok(()));
+        assert_eq!(queue.push_file(payload, 0), Ok(()));
         let view = queue.front().unwrap();
         assert_eq!((view.kind, view.token), (Kind::Sendfile, token));
         assert_eq!(

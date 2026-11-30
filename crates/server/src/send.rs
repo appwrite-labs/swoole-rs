@@ -10,11 +10,14 @@ use crate::{Connection, Mode, ServerState};
 use core::ffi::{CStr, c_int};
 use std::io::IoSlice;
 use swoole_rs_corebase::ServerEvent;
+use swoole_rs_corebase::buffer::Budget;
 use swoole_rs_corebase::constants::SW_SEND_BUFFER_SIZE;
 use swoole_rs_corebase::log::LogLevel::{
     SW_LOG_NOTICE as LOG_NOTICE, SW_LOG_TRACE as LOG_TRACE, SW_LOG_WARNING as LOG_WARNING,
 };
-use swoole_rs_corebase::reactor::{Drain, Interest, Socket, count_write, steady_ms};
+use swoole_rs_corebase::reactor::{
+    Drain, Interest, Socket, SocketFileRequest, count_write, steady_ms,
+};
 use swoole_rs_corebase::reactor::{Events, SocketFields, SocketIo};
 use swoole_rs_corebase::{CCast, DataHead, log, microtime};
 use swoole_rs_error::ErrorCode as E;
@@ -245,14 +248,48 @@ pub(crate) fn send_static_range(
         kind: ServerEvent::SendFile.code(),
         ..Default::default()
     };
-    to_connection(serv, &info, &[], None, |sock, _, _| {
+    to_connection(serv, &info, &[], None, OpenedRange(file, part))
+}
+
+/// How a `SEND_FILE` event's request is queued, and what it holds once queued: the
+/// [`SocketFileRequest::footprint_of`] its file's path, which admission charges.
+trait FileQueue {
+    fn footprint(&self, data: &[u8]) -> usize;
+    /// Queues the request; false when it failed.
+    fn queue(self, sock: Socket<'_>, data: &[u8], delete_file: bool) -> bool;
+}
+
+/// A function queuing the file an event's `SendfileTask` names ([`send_file`]).
+impl<F: FnOnce(Socket<'_>, &[u8], bool) -> bool> FileQueue for F {
+    fn footprint(&self, task: &[u8]) -> usize {
+        task_name(task).map_or(0, |name| {
+            SocketFileRequest::footprint_of(name.to_bytes().len())
+        })
+    }
+    fn queue(self, sock: Socket<'_>, task: &[u8], delete_file: bool) -> bool {
+        self(sock, task, delete_file)
+    }
+}
+
+/// A static range of a file the handler already opened.
+struct OpenedRange<'a>(
+    &'a std::sync::Arc<swoole_rs_corebase::ossupport::FileRecord>,
+    &'a swoole_rs_http::HttpStaticTask,
+);
+
+impl FileQueue for OpenedRange<'_> {
+    fn footprint(&self, _: &[u8]) -> usize {
+        SocketFileRequest::footprint_of(self.0.path().len())
+    }
+    fn queue(self, sock: Socket<'_>, _: &[u8], _: bool) -> bool {
+        let Self(file, part) = self;
         swoole_rs_corebase::tls::upstream::socket_sendfile_opened(
             sock,
             file,
             part.offset,
             part.length,
         )
-    })
+    }
 }
 
 /// [`send_to_connection`] of the event `info` with its `data`, where `first` is what
@@ -262,7 +299,7 @@ fn to_connection(
     info: &DataHead,
     data: &[u8],
     first: Option<i64>,
-    queue_file: impl FnOnce(Socket<'_>, &[u8], bool) -> bool,
+    queue_file: impl FileQueue,
 ) -> bool {
     let state = serv.state();
     let (kind, session) = (info.event(), info.fd);
@@ -346,12 +383,24 @@ fn to_connection(
         }
     }
     let port = serv.port_by_server_fd(conn.server_fd());
+    if !close {
+        // A file is charged its request's footprint, not its bytes.
+        let more = if file {
+            queue_file.footprint(data)
+        } else {
+            data.len()
+        };
+        let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
+        if !sock.read(|s| budget.admits(s.held_bytes(), more)) {
+            return over_budget(serv, reactor, conn, budget);
+        }
+    }
     if close {
         if !queue_close(reactor, conn, sock) {
             return false;
         }
     } else if file {
-        if !queue_file(*sock, data, core::mem::DropGuard::dismiss(cleanup)) {
+        if !queue_file.queue(*sock, data, core::mem::DropGuard::dismiss(cleanup)) {
             return false;
         }
     } else {
@@ -387,6 +436,23 @@ fn to_connection(
         reactor.interest(sock, Interest::AddWrite);
     }
     true
+}
+
+/// Output past the connection's memory budget: the peer has stopped reading, so the
+/// send fails and the connection closes as an idle one does, its output discarded.
+#[cold]
+#[inline(never)]
+fn over_budget(serv: Server<'_>, reactor: Reactor, conn: Connection<'_>, budget: Budget) -> bool {
+    let (fd, session, limit) = (conn.fd(), conn.session_id(), budget.limit());
+    let m = format_args!(
+        "connection#{fd} (session#{session}) output exceeds connection_max_memory({limit}), closing"
+    );
+    error(LOG_WARNING, E::SW_ERROR_OUTPUT_BUFFER_OVERFLOW, m);
+    conn.set_overflow(true);
+    if crate::connection::begin_idle_close(serv, reactor, conn) {
+        reactor.trigger_close(&mut conn.event(0, 0));
+    }
+    false
 }
 
 /// A graceful close stops receiving while its remaining output drains.
@@ -770,6 +836,138 @@ mod tests {
         );
         assert!(a.conn().overflow(), "the buffer was full");
         assert_eq!(a.queued(), 6);
+    }
+
+    #[test]
+    fn output_past_the_connection_budget_closes_it() {
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        a.live.port().connection_max_memory.set(8);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"hello"), SW_OK);
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"abc"),
+            SW_OK,
+            "exactly fits"
+        );
+        assert!(!a.conn().overflow());
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"x"),
+            SW_ERR,
+            "one byte over"
+        );
+        assert_eq!(a.queued(), 8, "nothing past the budget is queued");
+        assert!(a.conn().overflow() && a.conn().close_force(), "closing");
+
+        // The kept receive buffer draws from the same budget.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        let mut recv = Box::<swoole_rs_corebase::buffer::string::OwnedString>::default();
+        recv.alloc(16, None);
+        a.sock().edit(|s| s.keep_recv_buffer(recv));
+        a.live.port().connection_max_memory.set(20);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK);
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "each buffer under its own limit, but not both together"
+        );
+        assert_eq!(a.queued(), 4);
+        assert!(a.conn().close_force(), "closing");
+
+        // Queued files hold no queued bytes, but their requests draw from it too, each
+        // admitted at exactly what it holds once queued.
+        let mut task = 0i64.to_ne_bytes().to_vec();
+        task.extend(3usize.to_ne_bytes());
+        task.extend(b"Cargo.toml\0");
+        let one = SocketFileRequest::footprint_of(b"Cargo.toml".len());
+        let a = Accepted::new();
+        a.live.port().connection_max_memory.set((2 * one).c_cast());
+        let held = || a.sock().read(SocketFields::held_bytes);
+        assert_eq!(a.send(ServerEvent::SendFile, 1, &task), SW_OK);
+        assert_eq!(
+            (held(), a.queued()),
+            (one, 0),
+            "held, though no bytes are queued"
+        );
+        assert_eq!(
+            a.send(ServerEvent::SendFile, 1, &task),
+            SW_OK,
+            "exactly fits"
+        );
+        assert_eq!(held(), 2 * one);
+        assert_eq!(
+            a.send(ServerEvent::SendFile, 1, &task),
+            SW_ERR,
+            "a third request is over"
+        );
+        assert_eq!(held(), 2 * one);
+        assert!(a.conn().close_force(), "closing");
+
+        // A static range is charged its opened file's path too: room for the request
+        // but not its path is not enough.
+        let path = std::env::current_dir().unwrap().join("Cargo.toml");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let file = std::sync::Arc::new(
+            swoole_rs_corebase::ossupport::FileRecord::open_readonly(&name).unwrap(),
+        );
+        let part = swoole_rs_http::HttpStaticTask {
+            length: 3,
+            ..Default::default()
+        };
+        let whole = SocketFileRequest::footprint_of(name.as_bytes().len());
+        let a = Accepted::new();
+        a.live.port().connection_max_memory.set(whole.c_cast());
+        assert!(send_static_range(a.serv(), 1, &file, &part), "exactly fits");
+        assert_eq!(a.sock().read(SocketFields::held_bytes), whole);
+        let a = Accepted::new();
+        a.live
+            .port()
+            .connection_max_memory
+            .set((whole - 1).c_cast());
+        assert!(
+            !send_static_range(a.serv(), 1, &file, &part),
+            "the path is over"
+        );
+        assert_eq!(a.sock().read(SocketFields::held_bytes), 0);
+        assert!(a.conn().close_force(), "closing");
+    }
+
+    #[test]
+    fn an_inline_send_counts_the_read_buffer_once() {
+        // A read's buffer is out of the socket while its callbacks run, and counts all
+        // the same: an inline send during the read sees it, once. A read takes the
+        // buffer as `on_read` does, through `lend_recv_buffer`, the only way to.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        a.live.port().connection_max_memory.set(20);
+        let held = || a.sock().read(SocketFields::held_bytes);
+        let fresh = a.sock().edit(|s| s.lend_recv_buffer(16));
+        assert!(
+            fresh.is_none(),
+            "nothing kept: the read makes a fresh buffer"
+        );
+        let mut recv = Box::<swoole_rs_corebase::buffer::string::OwnedString>::default();
+        recv.alloc(16, None);
+        assert_eq!(held(), 16, "which counts while the read holds it");
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK);
+        assert_eq!(held(), 4 + 16, "queued output and the read's buffer");
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "the read's buffer and the output together are over"
+        );
+        assert!(a.conn().close_force(), "closing");
+        a.sock().edit(|s| s.keep_recv_buffer(recv));
+        assert_eq!(held(), 4 + 16, "kept, it counts once");
+        let recv = a.sock().edit(|s| s.lend_recv_buffer(1 << 16));
+        assert_eq!(
+            held(),
+            4 + 16,
+            "the next read takes the kept one, still once"
+        );
+        a.sock().edit(SocketFields::return_recv);
+        assert_eq!(held(), 4, "and nothing once the read is done with it");
+        drop(recv);
     }
 
     #[test]

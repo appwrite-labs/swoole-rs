@@ -455,6 +455,10 @@ fn stats(call: &Call) {
         (c"aio_task_num", stats.aio_task_num),
         (c"aio_worker_num", stats.aio_worker_num),
         (c"aio_idle_worker_num", stats.aio_idle_worker_num),
+        (
+            c"aio_pending_release_worker_num",
+            stats.aio_pending_release_worker_num,
+        ),
         (c"aio_peak_worker_num", count(stats.aio_activity.peak)),
         (c"aio_created_worker_num", count(stats.aio_activity.created)),
         (

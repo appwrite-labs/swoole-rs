@@ -72,6 +72,19 @@ impl SocketFileRequest {
         })
     }
 
+    /// The memory a queued request for a file whose path is `path_length` bytes holds:
+    /// itself, its file record and the path, not the file's bytes.
+    #[must_use]
+    pub const fn footprint_of(path_length: usize) -> usize {
+        size_of::<Self>() + size_of::<FileRecord>() + path_length
+    }
+
+    /// This request's [`Self::footprint_of`].
+    #[must_use]
+    pub fn footprint(&self) -> usize {
+        Self::footprint_of(self.file.path().len())
+    }
+
     /// The file's descriptor, -1 when it failed to open.
     #[must_use]
     pub fn descriptor(&self) -> c_int {

@@ -90,6 +90,33 @@ impl<T> Queue<T> {
         chan::push(&self.0, &mut php, value, deadline).map_err(|value| (value, self.stats().error))
     }
 
+    /// `Channel::wait_push`: wait until `deadline` for room, as v6.3.0's PHP
+    /// `push` does before it copies its argument; then [`Queue::push_data`].
+    /// # Errors
+    /// The queue's error, as for [`Queue::push`].
+    pub fn wait_push(&self, deadline: Deadline) -> Result<(), i32> {
+        let Some(mut php) = Php::current() else {
+            return Err(self.stats().error);
+        };
+        // A coroutine that never resumes retains this frame and its queue.
+        if chan::wait_push(&self.0, &mut php, deadline) {
+            Ok(())
+        } else {
+            Err(self.stats().error)
+        }
+    }
+
+    /// `Channel::push_data`: queue `value` after a successful [`Queue::wait_push`].
+    /// # Errors
+    /// `value` back, not queued: the channel closed or filled since the wait, or
+    /// this runs outside a coroutine.
+    pub fn push_data(&self, value: T) -> Result<(), T> {
+        let Some(mut php) = Php::current() else {
+            return Err(value);
+        };
+        chan::push_data(&self.0, &mut php, value)
+    }
+
     /// `Channel::pop`: the oldest value, waiting until `deadline` for one.
     /// # Errors
     /// The queue's error: it is closed and empty, or the wait timed out or was

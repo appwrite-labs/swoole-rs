@@ -90,7 +90,7 @@ impl HeapEvent {
 
     /// Hands the copy to the reactor thread that owns its pipe, or frees it if the
     /// write fails.
-    fn send(self) {
+    fn send(self) -> bool {
         let pipe = self.event().pipe_socket;
         // SAFETY: the type's invariant: the live write end of the event's pipe.
         let socket = unsafe { Socket::from_ptr(pipe.cast()) };
@@ -98,12 +98,13 @@ impl HeapEvent {
         if socket.and_then(|socket| write_sync(socket, &token)) > Some(0) {
             // The reactor thread owns it now.
             _ = self.into_raw();
-            return;
+            return true;
         }
         log::sys_warning(
             c"ThreadPool::main_func",
             format_args!("sendto swoole_aio_pipe_write failed"),
         );
+        false
     }
 }
 
@@ -149,7 +150,7 @@ extern "C" fn release_callback(event: &AsyncEvent) {
 }
 
 /// Asks the main thread to join idle worker `key`.
-extern "C" fn retire(key: usize) {
+extern "C" fn retire(key: usize) -> bool {
     let pipe = swr_v1_core_aio_default_socket();
     let notice = AsyncEvent::new(
         ptr::without_provenance_mut(key),
@@ -157,7 +158,7 @@ extern "C" fn retire(key: usize) {
         Some(release_callback),
         pipe,
     );
-    HeapEvent::copy(&notice).send();
+    HeapEvent::copy(&notice).send()
 }
 
 extern "C" fn thread_init() {
@@ -207,7 +208,13 @@ fn destroyed(reactor: Running<'_>) {
 
 /// The reactor's exit condition: in-flight events keep it running.
 fn pending(event_num: &mut usize) -> bool {
-    if with_current(|threads| threads.task_num) == Some(0) {
+    if with_current(|threads| {
+        threads.task_num == 0
+            && threads
+                .pool
+                .is_some_and(|pool| pool.pending_release_worker_num() == 0)
+    }) == Some(true)
+    {
         *event_num -= 1;
     }
     true
@@ -342,4 +349,11 @@ pub fn pool_activity() -> crate::ossupport::PoolActivity {
 #[must_use]
 pub fn idle_worker_num() -> usize {
     with_current(|threads| threads.pool.map_or(0, Pool::idle_worker_num)).unwrap_or_default()
+}
+
+/// Retiring workers whose notices still need to be consumed by the reactor.
+#[must_use]
+pub fn pending_release_worker_num() -> usize {
+    with_current(|threads| threads.pool.map_or(0, Pool::pending_release_worker_num))
+        .unwrap_or_default()
 }

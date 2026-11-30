@@ -471,25 +471,10 @@ pub struct DisarmedTimer(pub(crate) Option<crate::timer_key::Held>);
 /// The receive side between readable events: the reader's buffer, the receive idle
 /// timer, and the framing loop's wait and skip.
 impl SocketFields {
-    /// The bytes kept from the last readable event, out of the socket for this read;
-    /// none when it kept none.
-    #[inline]
-    #[must_use]
-    pub fn take_recv_buffer(&mut self) -> Option<Box<crate::buffer::string::OwnedString>> {
-        self.recv_buffer.take()
-    }
-
     /// Frees the bytes kept for the next readable event: the connection closed.
     #[inline]
     pub fn free_recv_buffer(&mut self) {
         self.recv_buffer = None;
-    }
-
-    /// Keeps `recv`'s bytes for the next readable event, unless the socket kept a buffer
-    /// meanwhile, which stays.
-    #[inline]
-    pub fn keep_recv_buffer(&mut self, recv: Box<crate::buffer::string::OwnedString>) {
-        self.recv_buffer.get_or_insert(recv);
     }
 
     /// Watches the socket's receives for `idle` seconds of quiet: the read timeout and

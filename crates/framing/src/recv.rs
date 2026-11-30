@@ -40,6 +40,10 @@ pub trait Effects {
     fn data(&mut self) -> &[u8];
     /// The protocol's settings now.
     fn protocol(&self) -> Protocol;
+    /// Whether the buffer may grow to `size` bytes under the connection's memory
+    /// budget, which logs a refusal. A refused growth fails the receive, as a package
+    /// past `package_max_length` does.
+    fn admits(&mut self, size: usize) -> bool;
 }
 
 /// The protocol a receive frames by.
@@ -328,6 +332,9 @@ impl<E: Effects> Recv<'_, E> {
         if self.size() - self.start < packet {
             self.settle();
             if self.size() < packet {
+                if !self.effects.admits(packet) {
+                    return self.fail(head);
+                }
                 self.op(Op::Extend, packet);
             }
         }
@@ -428,7 +435,11 @@ impl<E: Effects> Recv<'_, E> {
                                   crate is below corebase, so it has no c_cast"
                     )]
                     let extend = double.wrapping_add(page - double % page) as u32;
-                    self.op(Op::Extend, extend.min(max) as usize);
+                    let extend = extend.min(max) as usize;
+                    if !self.effects.admits(extend) {
+                        return Status::Err;
+                    }
+                    self.op(Op::Extend, extend);
                 }
             }
             if !again {
@@ -512,6 +523,8 @@ mod tests {
         dispatches: usize,
         wait: bool,
         events: Vec<String>,
+        /// The most the connection's memory budget lets the buffer grow to.
+        budget: usize,
     }
 
     impl Native {
@@ -540,6 +553,7 @@ mod tests {
                 dispatches: 0,
                 wait: false,
                 events: Vec::new(),
+                budget: usize::MAX,
             }
         }
         fn data(&self) -> &[u8] {
@@ -556,6 +570,13 @@ mod tests {
     }
 
     impl Effects for Native {
+        fn admits(&mut self, size: usize) -> bool {
+            if size > self.budget {
+                self.events.push(format!("over budget:{size}"));
+                return false;
+            }
+            true
+        }
         fn effect(&mut self, op: Op, arg: usize, flags: &mut u32) {
             self.sync(flags, |n| {
                 let length = n.buffer.length;
@@ -663,6 +684,15 @@ mod tests {
         assert_eq!(run(&mut native), Status::Ok);
         assert_eq!(native.events, ["recv:2", "length:1", "extend:4"]);
         assert!(native.wait, "waits for the body");
+        // Past the memory budget the package can't grow its buffer: the receive
+        // fails, and with bytes past the header buffered, it resets.
+        let mut over = Native::new(Mode::Length, 2, vec![b"\x03a"]);
+        over.budget = 3;
+        assert_eq!(run(&mut over), Status::Err);
+        assert_eq!(
+            over.events,
+            ["recv:2", "length:2", "over budget:4", "Reset:0"]
+        );
         native.events.clear();
         assert_eq!(run(&mut native), Status::Ok);
         assert_eq!(native.events, ["recv:3", "package:\x03abc"]);
@@ -816,6 +846,10 @@ mod tests {
             native.events,
             ["recv:4", "extend:64", "recv:60", "package:abcde\r\n"]
         );
+        let mut over = Native::new(Mode::Eof, 4, vec![b"abcd", b"e\r\n"]);
+        over.budget = 63;
+        assert_eq!(run(&mut over), Status::Err, "past the budget it closes");
+        assert_eq!(over.events, ["recv:4", "over budget:64"]);
         assert_eq!(
             (native.buffer.length, native.buffer.offset),
             (0, 0),
