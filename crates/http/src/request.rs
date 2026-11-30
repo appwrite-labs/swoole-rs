@@ -406,7 +406,15 @@ impl HttpRequest {
         let form = form_of(self);
         if result.is_ok() {
             form.received = form.received.saturating_add(length as u64);
-            body.clear();
+            // Upstream keeps a grown allocation; drained, it goes back to the fixed
+            // size a form body starts with, which the connection's memory budget
+            // leaves out (#5704). A held request keeps nothing more between reads.
+            if body.size() > BUFFER_SIZE_BIG {
+                body.dispose();
+                body.alloc(BUFFER_SIZE_BIG, None);
+            } else {
+                body.clear();
+            }
         }
         (form.parser, form.body) = (Some(parser), Some(body));
         match result {
@@ -1156,6 +1164,23 @@ mod tests {
         assert!(
             r.body().is_some_and(|body| body.is_empty()),
             "the body buffer is cleared"
+        );
+        assert_eq!(r.body().map(|body| body.size()), Some(BUFFER_SIZE_BIG));
+        // A body grown past its initial size (a gated `extend`) goes back to it once
+        // drained, so a held request keeps nothing the budget doesn't leave out.
+        let body = r.body().unwrap();
+        body.extend(4 * BUFFER_SIZE_BIG);
+        body.append(b"le");
+        assert!(r.parse_multipart_data(i.get_mut(), |_, _| true), "parsed");
+        assert!(
+            r.body()
+                .is_some_and(|body| body.is_empty() && body.size() == BUFFER_SIZE_BIG),
+            "drained and back to its initial size"
+        );
+        r.body().unwrap().append(b" still open");
+        assert!(
+            r.parse_multipart_data(i.get_mut(), |_, _| true),
+            "the next read parses on"
         );
         let form = r.form.as_deref().unwrap();
         let names = [form.uploads[0].path(), form.fp.as_ref().unwrap().path()]
