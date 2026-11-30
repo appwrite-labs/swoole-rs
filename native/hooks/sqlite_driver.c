@@ -73,6 +73,95 @@ static void pdo_sqlite_fetch_error_func(pdo_dbh_t *dbh, pdo_stmt_t *stmt, zval *
 	swr_pdo_sqlite_error_info(info, einfo->errcode, einfo->errmsg);
 }
 
+#if PHP_VERSION_ID >= 80400
+#if PHP_VERSION_ID >= 80500
+#define SQLITE_NAME(name) ZSTR_VAL(name)
+#define sqlite_name_release(name) zend_string_release(name)
+#else
+#define SQLITE_NAME(name) (name)
+#define sqlite_name_release(name) efree((char *)(name))
+#endif
+
+/* The slot is empty before the callable goes: its last reference can run PHP code that
+ * sets the slot again. */
+static void sqlite_release_callable(zend_fcall_info_cache *fcc)
+{
+	zend_fcall_info_cache previous = *fcc;
+
+	*fcc = empty_fcall_info_cache;
+	if (ZEND_FCC_INITIALIZED(previous)) {
+		zend_fcc_dtor(&previous);
+	}
+}
+
+/* pdo_sqlite's pdo_sqlite_cleanup_callbacks: what Pdo\Sqlite's methods registered leaves
+ * the connection, and their callables are released. */
+static void sqlite_cleanup_callbacks(pdo_dbh_t *dbh)
+{
+	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
+
+	if (!H) {
+		return;
+	}
+#if PHP_VERSION_ID >= 80500
+	sqlite_release_callable(&H->authorizer_fcc);
+#endif
+	while (H->funcs) {
+		struct pdo_sqlite_func *func = H->funcs;
+		H->funcs = func->next;
+		if (H->db) {
+			sqlite3_create_function(H->db, SQLITE_NAME(func->funcname), func->argc, SQLITE_UTF8, func, NULL, NULL, NULL);
+		}
+		sqlite_name_release(func->funcname);
+		sqlite_release_callable(&func->func);
+		sqlite_release_callable(&func->step);
+		sqlite_release_callable(&func->fini);
+		efree(func);
+	}
+	while (H->collations) {
+		struct pdo_sqlite_collation *collation = H->collations;
+		H->collations = collation->next;
+		if (H->db) {
+			sqlite3_create_collation(H->db, SQLITE_NAME(collation->name), SQLITE_UTF8, collation, NULL);
+		}
+		sqlite_name_release(collation->name);
+		sqlite_release_callable(&collation->callback);
+		efree(collation);
+	}
+}
+
+static void sqlite_add_callable(zend_get_gc_buffer *gc_buffer, zend_fcall_info_cache *fcc)
+{
+	if (ZEND_FCC_INITIALIZED(*fcc)) {
+		zend_get_gc_buffer_add_fcc(gc_buffer, fcc);
+	}
+}
+
+/* pdo_sqlite's pdo_sqlite_get_gc: the callables a cycle through the handle is collected by. */
+static void sqlite_get_gc(pdo_dbh_t *dbh, zend_get_gc_buffer *gc_buffer)
+{
+	pdo_sqlite_db_handle *H = dbh->driver_data;
+
+	if (!H) {
+		return;
+	}
+#if PHP_VERSION_ID >= 80500
+	sqlite_add_callable(gc_buffer, &H->authorizer_fcc);
+#endif
+	for (struct pdo_sqlite_func *func = H->funcs; func; func = func->next) {
+		sqlite_add_callable(gc_buffer, &func->func);
+		sqlite_add_callable(gc_buffer, &func->step);
+		sqlite_add_callable(gc_buffer, &func->fini);
+	}
+	for (struct pdo_sqlite_collation *collation = H->collations; collation; collation = collation->next) {
+		sqlite_add_callable(gc_buffer, &collation->callback);
+	}
+}
+#else
+#define sqlite_cleanup_callbacks NULL
+#define sqlite_get_gc NULL
+#endif
+
 static void sqlite_handle_closer(pdo_dbh_t *dbh) /* {{{ */
 {
 	pdo_sqlite_db_handle *H = (pdo_sqlite_db_handle *)dbh->driver_data;
@@ -80,6 +169,9 @@ static void sqlite_handle_closer(pdo_dbh_t *dbh) /* {{{ */
 	if (H) {
 		pdo_sqlite_error_info *einfo = &H->einfo;
 
+#if PHP_VERSION_ID >= 80400
+		sqlite_cleanup_callbacks(dbh);
+#endif
 		if (H->db) {
 			sqlite3_close_v2(H->db);
 			H->db = NULL;
@@ -172,9 +264,9 @@ static const struct pdo_dbh_methods sqlite_methods = {
 	swr_pdo_sqlite_get_attribute,
 	NULL,	/* check_liveness: not needed */
 	NULL,
-	NULL,	/* persistent_shutdown: nothing to release */
+	sqlite_cleanup_callbacks, /* persistent_shutdown: they don't linger for the next request */
 	swr_pdo_sqlite_in_transaction,
-	NULL,
+	sqlite_get_gc,
 #if PHP_VERSION_ID >= 80400
 	pdo_sqlite_scanner
 #endif

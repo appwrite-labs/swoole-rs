@@ -32,6 +32,7 @@ pub fn minit(minit: &Minit) {
     // A bailout (`E_ERROR` for a driver built against another PDO API) is raised
     // from this outermost Rust frame.
     swoole_rs_zend::bailout::defer(pdo.register(&swoole_pdo_firebird_driver));
+    pdo.register_class(&swoole_pdo_firebird_driver, c"pdo\\firebird");
 }
 
 /// `php_swoole_firebird_mshutdown`.

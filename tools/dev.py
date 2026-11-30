@@ -202,6 +202,11 @@ def plan(args, reports):
                '--seed', '0', '--programs', '500', '--jobs', args.jobs, '--cases', ROOT / 'tests/differential/cases',
                *report('api-fuzz'))
         script('zend-bailout', 'tests/modules/zend/run.py', *php_for('curl', 'sockets'), *engines, *report('zend-bailout'))
+    # tests/modules/<module>/lifetimes: lifetime invariants with stored output; zend's are every module's.
+    for module in ('clients', 'hooks', 'httpbindings', 'ports', 'zend'):
+        if module in modules or module == 'zend':
+            pytest(module + '-lifetimes', 'tests/modules/integration/test_lifetimes.py', '-k', module + '/',
+                   *php_for('curl', 'sockets'), '--engine', f'cargo={cargo}')
     if integrate and {'base64', 'crc32'} & set(modules):
         reference_identity = reports / 'reference-identity.json'
         script('reference-identity', 'tools/extension_identity.py', '--source', ROOT / 'target/upstream/src',

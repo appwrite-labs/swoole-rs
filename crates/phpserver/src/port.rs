@@ -250,6 +250,16 @@ pub(crate) fn bound_port(object: &Value) -> Option<view::Port<'_>> {
     })
 }
 
+/// The port's `package_length_func`, a reference of the caller's.
+fn length(data: &PortData) -> Option<Callable> {
+    data.held.share().get(LENGTH)
+}
+
+/// [`length`] of the Port object `object` holds.
+pub(crate) fn length_of(object: &Value) -> Option<Callable> {
+    length(object.custom()?)
+}
+
 /// [`PortData::worker_length`] of the Port object `object` holds.
 pub(crate) fn worker_length(object: &Value, settings: &Value) -> Step {
     let data = object.custom::<PortData>();
@@ -353,24 +363,24 @@ fn on(call: &Call) {
     let Some(cb) = call.value(2) else {
         return call.set_bool(false);
     };
-    // The Port class's own private property, which runs no PHP code.
-    bailout::defer(call.update_property(Some(&PORT), property, cb));
+    // Resolved first: that can run PHP code which calls on() again, and nothing after
+    // it does until the slot and the property both name the new callable.
+    let callable = crate::callable::create(cb);
     if bailout::pending() {
         return;
     }
-    // The property write, the release and the create can each run PHP that
-    // calls on() again, so no borrow of the slot lives across them.
-    let replace = |callable| data.held.replace(index.index(), callable);
-    drop(replace(None));
-    if swoole_rs_zend::bailout::pending() {
-        return;
+    let installed = callable.is_some();
+    let replaced = data.held.replace(index.index(), callable);
+    // The Port class's own private property.
+    bailout::defer(call.update_property(Some(&PORT), property, cb));
+    if installed {
+        crate::dispatch::port_hook(serv, index);
     }
-    let Some(callable) = crate::callable::create(cb) else {
-        return call.set_bool(false);
-    };
-    crate::callable::install(replace, callable);
-    crate::dispatch::port_hook(serv, index);
-    call.set_bool(true);
+    // Last: its destructor may call on() again, and finds this one complete.
+    drop(replaced);
+    if !bailout::pending() {
+        call.set_bool(installed);
+    }
 }
 
 fn get_callback(call: &Call) {
@@ -438,6 +448,9 @@ fn set(call: &Call) {
         }
         return;
     }
+    // Kept to the end: the destructor of a `package_length_func` this replaces may
+    // call set() again, and finds this one complete.
+    let _replaced = length(data);
     if apply_settings(port, serv, &|callable| data.own_length(callable), settings).is_err() {
         return call.set_bool(false);
     }

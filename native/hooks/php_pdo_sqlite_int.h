@@ -35,9 +35,42 @@ typedef struct {
 	char *errmsg;
 } pdo_sqlite_error_info;
 
+#if PHP_VERSION_ID >= 80400
+/* Pdo\Sqlite is pdo_sqlite's class, and its methods (createFunction, createCollation, ...)
+ * keep their callables on the handle: the handle has pdo_sqlite's layout of this PHP, and
+ * sqlite_driver.c releases what they leave. */
+#if PHP_VERSION_ID >= 80500
+typedef zend_string *pdo_sqlite_name;
+#else
+typedef const char *pdo_sqlite_name;
+#endif
+
+struct pdo_sqlite_func {
+	struct pdo_sqlite_func *next;
+	int argc;
+	pdo_sqlite_name funcname;
+	zend_fcall_info_cache func;
+	zend_fcall_info_cache step;
+	zend_fcall_info_cache fini;
+};
+
+struct pdo_sqlite_collation {
+	struct pdo_sqlite_collation *next;
+	pdo_sqlite_name name;
+	zend_fcall_info_cache callback;
+};
+#endif
+
 typedef struct {
 	sqlite3 *db;
 	pdo_sqlite_error_info einfo;
+#if PHP_VERSION_ID >= 80400
+	struct pdo_sqlite_func *funcs;
+	struct pdo_sqlite_collation *collations;
+#endif
+#if PHP_VERSION_ID >= 80500
+	zend_fcall_info_cache authorizer_fcc;
+#endif
 	enum pdo_sqlite_transaction_mode transaction_mode;
 } pdo_sqlite_db_handle;
 

@@ -1,5 +1,5 @@
-/* Stays C (docs/zend.md, What stays C): version (REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85),
- * globals (EG(persistent_list)) and budget (a dbh's driver_data, as the reference its
+/* Stays C (docs/zend.md, What stays C): version (REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85,
+ * php_pdo_register_driver_specific_ce), globals (CG(class_table), EG(persistent_list)) and budget (a dbh's driver_data, as the reference its
  * driver's declaration types it). */
 #include "shim_pdo.h"
 
@@ -23,6 +23,18 @@ bool swr_zend_pdo_declare_long(const char *name, zend_long value) {
     zend_declare_class_constant_long(php_pdo_get_dbh_ce(), name, strlen(name), value);
 #endif
     return true;
+}
+
+void swr_zend_pdo_register_class(const pdo_driver_t *driver, const char *name) {
+#if PHP_VERSION_ID >= 80400
+    zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), name, strlen(name));
+    if (ce) {
+        php_pdo_register_driver_specific_ce(driver, ce);
+    }
+#else
+    (void) driver;
+    (void) name;
+#endif
 }
 
 void *swr_zend_pdo_driver_data(void *dbh) {

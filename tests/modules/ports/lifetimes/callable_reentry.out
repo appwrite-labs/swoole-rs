@@ -1,0 +1,317 @@
+none
+  holds: main main/main port port/port shutdown main
+  served: main main/main port port/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct port
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port on, on
+  destruct port
+  destruct a
+  destruct c
+  holds: main main/main port b/port shutdown main
+  served: main main/main port b/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct b
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port on, on, on
+  destruct port
+  destruct a
+  destruct b
+  destruct d
+  destruct e
+  holds: main main/main port c/port shutdown main
+  served: main main/main port c/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct c
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port on, clear
+  destruct port
+  destruct a
+  destruct b
+  holds: main main/main port null/port shutdown main
+  served: main main/main port main/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port set, set
+  destruct port
+  destruct a
+  destruct c
+  holds: main main/main port port/b shutdown main
+  served: main main/main port port/b
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct port
+  destruct b
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port set, set, set
+  destruct port
+  destruct a
+  destruct b
+  destruct d
+  destruct e
+  holds: main main/main port port/c shutdown main
+  served: main main/main port port/c
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct port
+  destruct c
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port set, null
+  destruct port
+  destruct a
+  holds: main main/main port port/null shutdown main
+  served: main main/main port port/b
+  shutdown by main
+  destroy
+  destruct b
+  destruct main
+  destruct main
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port on, set
+  destruct port
+  destruct a
+  destruct port
+  holds: main main/main port c/b shutdown main
+  served: main main/main port c/b
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct c
+  destruct b
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+port set, on
+  destruct port
+  destruct a
+  destruct port
+  holds: main main/main port b/c shutdown main
+  served: main main/main port b/c
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct b
+  destruct c
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+server on, on
+  destruct main
+  destruct a
+  destruct c
+  destruct main
+  destruct a
+  destruct c
+  holds: main b/main port port/port shutdown b
+  served: main b/main port port/port
+  shutdown by b
+  destroy
+  destruct b
+  destruct b
+  destruct port
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+server on, on, on
+  destruct main
+  destruct a
+  destruct b
+  destruct d
+  destruct e
+  holds: main main/main port port/port shutdown c
+  served: main main/main port port/port
+  shutdown by c
+  destroy
+  destruct c
+  destruct main
+  destruct port
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+server on, clear
+  destruct main
+  destruct a
+  destruct b
+  holds: main main/main port port/port shutdown null
+  served: main main/main port port/port
+  destroy
+  destruct main
+  destruct port
+  destruct port
+  collect
+  done
+  destruct main
+  exit 0 signal 0
+server set, set
+  destruct main
+  destruct a
+  destruct c
+  holds: main main/b port port/port shutdown main
+  served: main main/b port port/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct port
+  destruct port
+  collect
+  done
+  destruct b
+  exit 0 signal 0
+server set, set, set
+  destruct main
+  destruct a
+  destruct b
+  destruct d
+  destruct e
+  holds: main main/c port port/port shutdown main
+  served: main main/c port port/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct port
+  destruct port
+  collect
+  done
+  destruct c
+  exit 0 signal 0
+server on, set
+  destruct main
+  destruct a
+  destruct main
+  holds: main main/b port port/port shutdown c
+  served: main main/b port port/port
+  shutdown by c
+  destroy
+  destruct c
+  destruct main
+  destruct port
+  destruct port
+  collect
+  done
+  destruct b
+  exit 0 signal 0
+server set, on
+  destruct main
+  destruct a
+  destruct main
+  holds: main b/c port port/port shutdown main
+  served: main b/c port port/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct b
+  destruct port
+  destruct port
+  collect
+  done
+  destruct c
+  exit 0 signal 0
+server set, port set
+  destruct main
+  destruct a
+  holds: main main/b port port/port shutdown main
+  served: main main/b port port/port
+  shutdown by main
+  destroy
+  destruct main
+  destruct main
+  destruct b
+  destruct port
+  destruct port
+  collect
+  done
+  destruct c
+  exit 0 signal 0
+collected
+  destruct port
+  destruct port
+  destruct main
+  holds: main main/main port a/a shutdown a
+  served: main main/main port a/a
+  shutdown by a
+  destroy
+  collect
+  destruct main
+  destruct a
+  destruct a
+  destruct a
+  destruct b
+  destruct b
+  destruct b
+  done
+  destruct main
+  exit 0 signal 0
+released
+  destruct port
+  destruct main
+  holds: main main/main port null/port shutdown null
+  served: main main/main port a/port
+  shutdown by a
+  destroy
+  destruct a
+  server on: true
+  server listen: Swoole\Server\Port
+  destruct a
+  port on: true
+  port set:   destruct port
+true
+  destruct b
+  destruct main
+  destruct b
+  destruct b
+  collect
+  done
+  destruct main
+  exit 0 signal 0

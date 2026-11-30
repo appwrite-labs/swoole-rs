@@ -1,0 +1,54 @@
+socket setProtocol, setProtocol
+  destruct a
+  destruct c
+  recvPacket one by b
+socket setProtocol three deep
+  destruct d
+  destruct e
+  destruct g
+  destruct h
+  first recvPacket two by b
+  second recvPacket three by f
+close the listener, then the first connection
+  second recvPacket four by f
+  destruct b
+  second recvPacket five by f
+the connection replaces its own
+  destruct f
+  destruct i
+  destruct k
+  second recvPacket six by j
+  destruct j
+concurrent connections, closed in each order
+  destruct l
+  destruct m
+  p0:l p1:m p2:m p1:m p2:m p2:m
+  destruct m
+  destruct l
+  p0:l p1:m p2:m p0:l p1:m p0:l
+  destruct m
+  destruct l
+  p0:l p1:m p2:m p0:l p2:m p0:l
+client side
+  destruct n
+  destruct p
+  socket recvPacket seven by o
+  destruct o
+  destruct q
+  destruct r
+  client recv eight by s
+  destruct s
+  destruct t
+  destruct v
+  client recv nine by u
+  destruct u
+http client write_func
+  destruct w
+  destruct y
+  ok written by x
+  destruct x
+  destruct z
+  destruct end
+  ok written by last
+  destruct last
+done

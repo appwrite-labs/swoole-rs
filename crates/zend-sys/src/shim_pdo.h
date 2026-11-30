@@ -15,6 +15,10 @@ bool swr_zend_pdo_declared(const char *name);
  * a fatal error: `name` is declared already, or is "class". */
 bool swr_zend_pdo_declare_long(const char *name, zend_long value);
 
+/* From PHP 8.4, php_pdo_register_driver_specific_ce of the class with the lowercased `name`,
+ * which PDO::connect then returns for `driver`. Nothing without the class, or before 8.4. */
+void swr_zend_pdo_register_class(const pdo_driver_t *driver, const char *name);
+
 /* A pdo_dbh_t's driver_data. */
 void *swr_zend_pdo_driver_data(void *dbh);
 

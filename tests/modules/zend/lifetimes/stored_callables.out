@@ -1,0 +1,70 @@
+timer
+  destruct after a
+  clear in destructor:   destruct tick b argument
+  destruct tick b
+true
+  called after c
+  destruct after c
+  called after d
+  destruct after d
+  clearAll
+  destruct tick e
+  timers left: 0
+event
+  g read one
+  destruct a
+  destruct c
+  destruct d
+  called defer a
+  destruct defer a
+  destruct cycle a
+  called cycle b
+  destruct g
+  destruct b
+  called defer b
+  destruct defer b
+  destruct cycle c
+  called cycle b
+  destruct cycle b
+  destruct e
+  f read two
+  destruct h
+  del in destructor: true
+  destruct f
+signal
+  destruct signal a
+  destruct signal c
+  destruct signal d
+  destruct signal e
+  destruct signal b
+process pool
+  destruct pool a
+  destruct pool b
+  destruct pool d
+  destruct pool c
+  destruct pool f
+  destruct pool e
+redis server
+  destruct get a
+  destruct get c
+  destruct set a
+  destruct get b
+  GET handler: get d
+coroutine http server
+  destruct route a
+  destruct route c
+  destruct route d
+  destruct route b
+  destruct route e
+  destruct route f
+name resolver
+  remove: true
+  destruct first
+  add in destructor: true
+  kept asked for service
+  destruct second
+  remove in destructor: true
+done
+  destruct kept
+  destruct set b
+  destruct get d
