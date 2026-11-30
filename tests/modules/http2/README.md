@@ -49,6 +49,9 @@ the second response. `test_server.py` sends a request body over the server's
 stream, with the connection's framing intact after it (RFC 9113 6.4). A peer that
 sets a zero initial window and never sends WINDOW_UPDATE gets a GOAWAY and loses the
 connection once the response's send deadline (the server's `send_timeout`) passes.
+Over TLS, a WINDOW_UPDATE past 2^31-1 followed by another frame in the same record
+still gets its GOAWAY FLOW_CONTROL_ERROR (h2spec 6.9.1/2): the later frame must not
+abort the close queued behind it.
 A `Server::command()` whose reply never comes fails with `SWOOLE_ERROR_CO_TIMEDOUT`
 at the default read timeout (`socket_read_timeout`).
 `test_header_reentry.py` serves `tests/modules/http/header_reentry.php` over h2c
