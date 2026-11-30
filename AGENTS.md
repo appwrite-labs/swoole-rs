@@ -178,7 +178,7 @@ warm) and the merge tier (`merge.yml`, in `main`'s merge queue and hourly on `ma
 `needs` passed or was skipped; add a blocking job there, and renaming `required`
 means updating the ruleset in the same PR. `ext` (the Cargo-built
 swoole.so with every module, extension load and corpus, a few minutes cached) runs only when a PR
-touches `native/`, the build tools, `crates/phpstubs/`, `.github/` or `.devcontainer/`, and
+touches `native/`, the build tools, `crates/phpstubs/`, `crates/curl/`, `.github/` or `.devcontainer/`, and
 is skipped, which counts as passing, otherwise. `gates` runs the modules a PR
 touches and those depending on a touched crate. `phpt` runs the touched
 modules' PHPT families on the Cargo build in parallel shards, gated on upstream's results from

@@ -13,7 +13,7 @@ log; --private writes those programs to a local directory for a person to triage
 privately. --cases also runs each *.php in a directory: kept regressions and scripts
 aimed at code the coverage report marks unreached. A case's expected output is the
 control's, which must print it twice running, so a case fails the run unless it is
-the same or a signal ended the control. The exit status is 1 when any program diverged or any case failed.
+the same. The exit status is 1 when any program diverged or any case failed.
 
   fuzz.py --engine upstream=EXT --engine cargo=EXT --seed 1 --programs 10000 --output R.json
 """
@@ -423,6 +423,13 @@ def run_program(engines, workdir, keep, private, seed, index):
     return row
 
 
+def status(rows, sanitized):
+    """The exit status: 1 when any program diverged or any case failed. Under a
+    sanitizer a case's control may stop where the uninstrumented run checks it."""
+    passing = ('same', 'control-crash') if sanitized else ('same',)
+    return int(any(row['verdict'] == 'divergent' or 'case' in row and row['verdict'] not in passing for row in rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--engine', action='append', default=[], help='NAME=EXT; the first is the control')
@@ -441,7 +448,8 @@ def main():
     if args.print is not None:
         print(source(generate(args.seed, args.print)), end='')
         return 0
-    if 'ASAN_OPTIONS' in os.environ:
+    sanitized = 'ASAN_OPTIONS' in os.environ
+    if sanitized:
         # A sanitizer stop (an error, or a report it can't write) ends an engine with
         # SIGABRT, a crash, rather than its exit status 1, which reads as output.
         os.environ['ASAN_OPTIONS'] += ':abort_on_error=1'
@@ -470,8 +478,7 @@ def main():
     for row in report['findings']:
         print(f"{row['verdict']}: {row.get('case') or f'seed {args.seed} program {row['program']}'}", file=sys.stderr)
     print(json.dumps(counts))
-    # A control that a signal ended gives a case nothing to compare with, as for a program.
-    return 1 if counts['divergent'] or any('case' in row and row['verdict'] not in ('same', 'control-crash') for row in rows) else 0
+    return status(rows, sanitized)
 
 
 if __name__ == '__main__':

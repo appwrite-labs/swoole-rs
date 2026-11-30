@@ -100,8 +100,7 @@ unsafe extern "C" {
         retval: &mut Owned,
     ) -> bool;
     // Points libcurl's callback for the callable option at this module's.
-    // With `installed` false the option goes back to libcurl's own default.
-    safe fn swoole_curl_install_callback(handle: PhpHandle<'_>, option: c_int, installed: bool);
+    safe fn swoole_curl_install_callback(handle: PhpHandle<'_>, option: c_int);
     safe fn swoole_curl_set_header_out(handle: PhpHandle<'_>, record: bool);
     // `PHPWRITE`, which runs an output handler's PHP code.
     safe fn swoole_curl_print(data: Data<'_>, length: usize);
@@ -433,10 +432,8 @@ pub(super) fn set_plain(
     if !assign(call, handle, which as c_int, value, array, name) {
         return false;
     }
-    // From 8.4 an option left without a callable gets libcurl's default back; before 8.4 the
-    // callback is installed whatever was stored.
-    let installed = PHP_VERSION_ID < 80400 || swoole_curl_has_callable(handle, which as c_int);
-    swoole_curl_install_callback(handle, which as c_int, installed);
+    // Installed whatever was stored: without a callable the callback answers as if never set.
+    swoole_curl_install_callback(handle, which as c_int);
     swoole_curl_save_error(handle, 0);
     true
 }
@@ -619,7 +616,7 @@ extern "C" fn swoole_curl_on_prereq(
         Owned::long(primary_port.into()),
         Owned::long(local_port.into()),
     ];
-    let Called::Returned(retval) = invoke(handle, Plain::Prereq as c_int, &args) else {
+    let Called::Returned(mut retval) = invoke(handle, Plain::Prereq as c_int, &args) else {
         return Prereq::Ok;
     };
     let message = c"The CURLOPT_PREREQFUNCTION callback must return either CURL_PREREQFUNC_OK or CURL_PREREQFUNC_ABORT";
@@ -631,6 +628,10 @@ extern "C" fn swoole_curl_on_prereq(
             Prereq::Ok
         }
         None => {
+            // The value's destructor may call back into curl while libcurl is in the callback.
+            swoole_curl_set_in_callback(handle, true);
+            bailout::defer(contain_with(|| drop(std::mem::take(&mut retval))));
+            swoole_curl_set_in_callback(handle, false);
             swoole_rs_zend::type_error(message);
             Prereq::Ok
         }

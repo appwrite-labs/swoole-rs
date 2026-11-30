@@ -99,6 +99,31 @@ class PhptGate(unittest.TestCase):
         self.assertEqual([len(tests) for tests in shards], [4, 4])
         self.assertEqual(sorted(t for tests in shards for t in tests), sorted(p for p in paths if p.endswith('.phpt') and '/b/' not in p))
 
+    def test_minimum_php_reads_the_skipif_section_only(self):
+        from corpus.upstream.inventory import minimum_php
+        phpt = "--TEST--\nt\n--SKIPIF--\n<?php {}\n?>\n--FILE--\n<?php if (PHP_VERSION_ID < 80500) {{ echo 1; }}\n"
+        for skipif, expected in [("skip_if_php_version_lower_than('8.4');", (8, 4)),
+                                 ("skip_if_php_version_lower_than('8.2.0');", (8, 2)),
+                                 ("if (PHP_VERSION_ID < 80100) { skip('php version 8.1 or higher'); }", (8, 1)),
+                                 ("skip_if_php_version_lower_than('8.1'); if (PHP_VERSION_ID<80400) skip('x');", (8, 4)),
+                                 ("skip_if_php_version_ge('8.4'); skip_if_nts();", (0, 0))]:
+            self.assertEqual(minimum_php(phpt.format(skipif)), expected, skipif)
+        self.assertEqual(minimum_php('--TEST--\nt\n--FILE--\n<?php skip_if_php_version_lower_than("8.4");'), (0, 0))
+
+    def test_php_above_selects_what_an_older_php_skips(self):
+        from corpus.upstream import inventory
+        needs = {'tests/a/new.phpt': '8.4', 'tests/a/newer.phpt': '8.5', 'tests/b/old.phpt': '8.3', 'tests/b/any.phpt': None}
+        sources = {path: '--SKIPIF--\n<?php ' + (f"skip_if_php_version_lower_than('{need}');" if need else '') + '\n--FILE--\n'
+                   for path, need in needs.items()}
+        listing = ''.join(f'{inventory.COMMIT}:{path}\n' for path in [*sources, 'tests/include/skipif.inc'])
+        for above, expected in [('8.3', ['tests/a/new.phpt', 'tests/a/newer.phpt']), ('8.4', ['tests/a/newer.phpt']), ('8.5', [])]:
+            with tempfile.TemporaryDirectory() as temp, mock.patch.object(inventory, 'blobs', return_value=list(sources)), \
+                 mock.patch.object(inventory, 'blob', side_effect=lambda source, path: sources[path].encode()), \
+                 mock.patch.object(inventory.subprocess, 'check_output', return_value=listing), \
+                 mock.patch('sys.argv', ['inventory.py', '--php-above', above, '--output', f'{temp}/m.json']):
+                self.assertEqual(inventory.main(), 0)
+                self.assertEqual([test['path'] for test in json.loads(Path(temp, 'm.json').read_text())['tests']], expected)
+
     def test_the_shard_matrix_grows_with_the_tests_selected(self):
         from corpus.upstream import inventory
         paths = [f'tests/{family}/{n}.phpt' for family, count in [('small', 3), ('server', 221), ('big', 2000)]

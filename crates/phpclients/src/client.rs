@@ -331,7 +331,12 @@ fn set(call: &Call) {
     let Ok(array) = client_coro::parse_class_swoole_coroutine_client_set(call) else {
         return call.set_bool(false);
     };
-    if let Some(socket) = client_socket(call)
+    let socket = client_socket(call);
+    // Kept to the end: the destructor of a `package_length_func` this replaces may
+    // call set() again, and finds this one complete.
+    let _replaced =
+        socket.and_then(|socket| swoole_rs_hooks::socket_extra::length_owner(socket.handle()));
+    if let Some(socket) = socket
         && !crate::socket_options::socket_set(socket.handle(), array)
     {
         swoole_rs_phpswoole::invalid_setting(c"failed to apply coroutine client settings");

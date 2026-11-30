@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString, c_int};
 use swoole_rs_clients::address::assign;
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::{DataHead, net_types::SocketAddress};
-use swoole_rs_server::{callbacks::CallbackKind, port_config::PortConfig, server_methods, view};
+use swoole_rs_server::{callbacks::CallbackKind, server_methods, view};
 use swoole_rs_zend::{Call, E_ERROR, E_WARNING, Owned, Value, bailout, message, sys::IS_TRUE};
 
 /// `!serv->is_worker_thread() && serv->is_started()`: too late to configure.
@@ -102,8 +102,13 @@ fn on(call: &Call) {
     };
     let object = crate::lifecycle::ServerObject::this(call);
     let set = call.value(2).is_some_and(|cb| {
+        let Some((set, replaced)) = object.replace_callback(kind, cb) else {
+            return false;
+        };
         Props::server(object).set(property, cb);
-        object.set_callback(kind, cb)
+        // Last: its destructor may call on() again, and finds this one complete.
+        drop(replaced);
+        set && !bailout::pending()
     });
     call.set_bool(set);
 }
@@ -144,16 +149,10 @@ fn listen(call: &Call) {
         return call.set_bool(false);
     };
     let (kind, port) = (kind.c_cast::<c_int>(), port.c_cast::<c_int>());
+    let host = address.split(|&byte| byte == 0).next().unwrap_or_default();
     let ls = if serv.is_worker_thread() {
-        // `serv->get_port(type, host, port)`, compared as C strings.
-        let host = address.split(|&byte| byte == 0).next().unwrap_or_default();
-        let listening = |config: &PortConfig| {
-            config.port.get() == port && config.r#type == kind && config.host_bytes() == host
-        };
-        serv.find_port(listening)
+        serv.port_by_address(kind, host, port)
     } else {
-        // The host as C reads it: up to its first NUL.
-        let host = address.split(|&byte| byte == 0).next().unwrap_or_default();
         let host = CString::new(host).unwrap_or_default();
         server_methods::add_port(serv, kind, &host, port)
     };

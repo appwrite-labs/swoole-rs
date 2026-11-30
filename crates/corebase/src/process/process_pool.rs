@@ -1193,6 +1193,7 @@ pub enum Op {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Log {
     NoSysvmsg,
+    TooLarge,
     Alloc,
     NeedsUnixsock,
     BusExists,
@@ -1443,6 +1444,10 @@ fn log(kind: Log, arg: u64) {
         Log::NoSysvmsg => warning(
             c"ProcessPool::create",
             format_args!("current platform does not support `sysvmsg`"),
+        ),
+        Log::TooLarge => warning(
+            c"ProcessPool::create",
+            format_args!("worker_num[{arg}] is too large"),
         ),
         Log::Alloc => sys_warning(
             if arg == 0 {
@@ -1697,6 +1702,12 @@ impl<H: PoolHost> Pool<'_, H> {
         let mode = IpcMode::from_code(mode.into());
         if mode == IpcMode::MsgQueue && !self.h.have_msgqueue() {
             self.op(Op::Log(Log::NoSysvmsg), 0);
+            return false;
+        }
+        // `workers_size > UINT32_MAX`: the allocator takes the records' size as a `u32`.
+        let size = u64::from(worker_num) * size_of::<WorkerRecord>() as u64;
+        if size > u64::from(u32::MAX) {
+            self.op(Op::Log(Log::TooLarge), worker_num.into());
             return false;
         }
         // The count goes with the records, so `worker_num` never counts past `workers`.
@@ -2795,6 +2806,17 @@ mod tests {
         let mut pool = fixture.pool(script);
         assert!(!pool.create(2, 0, IpcMode::MsgQueue.code(), None));
         assert_eq!(ops(&pool), [Op::HaveMsgqueue, Op::Log(Log::NoSysvmsg)]);
+    }
+
+    #[test]
+    fn create_refuses_workers_whose_records_pass_the_allocator() {
+        let mut fixture = Fixture::new(0);
+        let mut pool = fixture.pool(Script::default());
+        let most = u32::MAX / u32::try_from(size_of::<WorkerRecord>()).unwrap();
+        for worker_num in [most + 1, 1 << 25, u32::MAX] {
+            assert!(!pool.create(worker_num, 0, IpcMode::UnixSock.code(), None));
+        }
+        assert_eq!(ops(&pool), [Op::Log(Log::TooLarge); 3]);
     }
 
     #[test]

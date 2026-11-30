@@ -24,7 +24,6 @@
 #ifdef SW_HAVE_SSH2LIB
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 
 #include "ext/standard/url.h"
@@ -130,6 +129,7 @@ static inline php_ssh2_channel_data *channel_data_create(
 /* Rust (crates/ssh2/src/php.rs): ssh2_connect's session, for the wrappers too. */
 extern "C" void swr_ssh2_forward_enter(LIBSSH2_SESSION *session);
 extern "C" void swr_ssh2_forward_leave(LIBSSH2_SESSION *session);
+extern "C" bool swr_ssh2_forward_closed(LIBSSH2_SESSION *session);
 extern "C" LIBSSH2_SESSION *php_ssh2_session_connect(const char *host, int port, zval *methods, zval *callbacks);
 /* Rust (crates/ssh2/src/php.rs): ssh2_shell's channel, for the ssh2.shell:// wrapper too. */
 extern "C" LIBSSH2_CHANNEL *swr_ssh2_shell_channel(
@@ -224,15 +224,9 @@ static void ssh2_release_call(LIBSSH2_SESSION *session, double timeout, Operatio
         libssh2_session_set_timeout(session, previous_timeout);
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
-    while (operation() == LIBSSH2_ERROR_EAGAIN && !swr_v1_ssh2_is_bound(session)) {
-        double remaining = timeout - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        bool timed_out = false;
-        bool outbound = libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND;
-        if (remaining <= 0 || !swr_v1_ssh2_channel_wait(session, outbound, remaining, &timed_out) ||
-            swr_v1_ssh2_is_bound(session)) {
-            break;
-        }
+    // Rust (crates/hooks/src/ssh2.rs) says when libssh2 may be called, or gives up.
+    bool started = false, shared = false;
+    while (swr_v1_ssh2_release_turn(session, &timeout, &started, &shared) && operation() == LIBSSH2_ERROR_EAGAIN) {
     }
 }
 

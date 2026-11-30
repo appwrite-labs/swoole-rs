@@ -469,22 +469,21 @@ impl<'a> ServerObject<'a> {
         slot.with_taken(|callable| callable.clone())
     }
 
-    /// `on()`'s server-level callback: replace callback `kind` with `callable`;
-    /// false if it is not callable, or once the old one's destructor bails out.
-    pub(crate) fn set_callback(self, kind: ServerCallback, callable: &Value) -> bool {
-        let Some(slot) = self.data.callbacks().get(kind as usize) else {
-            return false;
-        };
-        // Each callable drops out of its slot: its destructor may call on() again.
-        drop(slot.take());
+    /// `on()`'s server-level callback: `value` resolved, which can run PHP code, in
+    /// slot `kind` (nothing when it is not callable), whether it is, and the callable
+    /// the slot held. The caller drops that once the property names `value` too: its
+    /// destructor may call `on()` again. None once resolving bailed out.
+    pub(crate) fn replace_callback(
+        self,
+        kind: ServerCallback,
+        value: &Value,
+    ) -> Option<(bool, Option<Callable>)> {
+        let slot = self.data.callbacks().get(kind as usize)?;
+        let callable = crate::callable::create(value);
         if bailout::pending() {
-            return false;
+            return None;
         }
-        let Some(callable) = crate::callable::create(callable) else {
-            return false;
-        };
-        crate::callable::install(|callable| slot.replace(callable), callable);
-        true
+        Some((callable.is_some(), slot.replace(callable)))
     }
 
     /// The Port object at `index` (`property->ports.at(index)`), with a

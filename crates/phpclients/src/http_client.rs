@@ -2384,6 +2384,9 @@ fn set(call: &Call) {
     let Ok(settings) = call.arity(1, 1).and_then(|()| call.array(1)) else {
         return call.set_bool(false);
     };
+    // Kept to the end: the destructor of a `write_func` this replaces may call set()
+    // again, and finds this one complete.
+    let _replaced = client.write_func.with_taken(|callable| callable.clone());
     if !client.apply_setting(settings, true) {
         swoole_rs_phpswoole::invalid_setting(c"failed to apply HTTP client settings");
         return;

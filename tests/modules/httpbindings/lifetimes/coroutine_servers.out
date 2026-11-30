@@ -1,0 +1,19 @@
+coroutine server
+  sequential ONE by tcp
+  sequential TWO by tcp
+  concurrent C0 C1 C2 C1 C2 C2 by tcp
+  concurrent C0 C1 C2 C0 C1 C1 by tcp
+  open A B
+  after shutdown C D by tcp
+  last E by tcp
+  destruct tcp
+coroutine http server
+  sequential path /one
+  sequential path /two
+  concurrent path /c0, path /c1, path /c2, path /c1, path /c2, path /c2
+  concurrent path /c0, path /c1, path /c2, path /c0, path /c1, path /c1
+  open path /a, path /b
+  stopping
+  destruct http
+  after shutdown 
+done

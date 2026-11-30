@@ -1,0 +1,73 @@
+outlived: Closure 0
+Swoole\Server\Port::on(): Invalid instance of Swoole\Server\Port
+exit 255 signal 0
+kept: ports [Port,Port,Port]
+kept: after listen [Port,Port,Port,Port]
+kept: main:ping one:ping two:ping late:ping
+kept: destroyed
+exit 0 signal 0
+empty: ports []
+empty: after listen [Port]
+empty: main:ping one:ping two:ping late:ping
+empty: destroyed
+exit 0 signal 0
+unset: ports [Port,Port]
+unset: after listen [Port,Port,Port]
+unset: main:ping one:ping two:ping late:ping
+unset: destroyed
+exit 0 signal 0
+element: ports [Port,string,Port]
+element: after listen [Port,string,Port,Port]
+element: main:ping one:ping two:ping late:ping
+element: destroyed
+exit 0 signal 0
+null: ports null
+null: after listen [Port]
+null: main:ping one:ping two:ping late:ping
+null: destroyed
+exit 0 signal 0
+scalar: ports int
+scalar: after listen [Port]
+scalar: main:ping one:ping two:ping late:ping
+scalar: destroyed
+exit 0 signal 0
+object: ports stdClass
+object: after listen [Port]
+object: main:ping one:ping two:ping late:ping
+object: destroyed
+exit 0 signal 0
+kept: ports [Port,Port,Port]
+kept: after listen [Port,Port,Port,Port]
+kept: main:ping one:ping two:ping late:ping
+kept: destroyed
+exit 0 signal 0
+empty: ports []
+empty: after listen [Port]
+empty: main:ping one:ping two:ping late:ping
+empty: destroyed
+exit 0 signal 0
+unset: ports [Port,Port]
+unset: after listen [Port,Port,Port]
+unset: main:ping one:ping two:ping late:ping
+unset: destroyed
+exit 0 signal 0
+element: ports [Port,string,Port]
+element: after listen [Port,string,Port,Port]
+element: main:ping one:ping two:ping late:ping
+element: destroyed
+exit 0 signal 0
+null: ports null
+null: after listen [Port]
+null: main:ping one:ping two:ping late:ping
+null: destroyed
+exit 0 signal 0
+scalar: ports int
+scalar: after listen [Port]
+scalar: main:ping one:ping two:ping late:ping
+scalar: destroyed
+exit 0 signal 0
+object: ports stdClass
+object: after listen [Port]
+object: main:ping one:ping two:ping late:ping
+object: destroyed
+exit 0 signal 0

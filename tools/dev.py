@@ -202,6 +202,11 @@ def plan(args, reports):
                '--seed', '0', '--programs', '500', '--jobs', args.jobs, '--cases', ROOT / 'tests/differential/cases',
                *report('api-fuzz'))
         script('zend-bailout', 'tests/modules/zend/run.py', *php_for('curl', 'sockets'), *engines, *report('zend-bailout'))
+    # tests/modules/<module>/lifetimes: lifetime invariants with stored output; zend's are every module's.
+    for module in ('clients', 'hooks', 'httpbindings', 'ports', 'zend'):
+        if module in modules or module == 'zend':
+            pytest(module + '-lifetimes', 'tests/modules/integration/test_lifetimes.py', '-k', module + '/',
+                   *php_for('curl', 'sockets'), '--engine', f'cargo={cargo}')
     if integrate and {'base64', 'crc32'} & set(modules):
         reference_identity = reports / 'reference-identity.json'
         script('reference-identity', 'tools/extension_identity.py', '--source', ROOT / 'target/upstream/src',
@@ -274,6 +279,9 @@ def plan(args, reports):
         if integrate:
             script('phphelpers-module', 'tests/modules/phphelpers/module.py', *php_for('curl'), *engines,
                    '--build-manifest', built, *report('phphelpers-module'))
+    if 'httpbindings' in modules:
+        pytest('httpbindings-coro-length-func', 'tests/modules/httpbindings/test_coro_length_func.py',
+               *php_for('curl'), '--engine', f'cargo={cargo}')
     if 'ports' in modules:
         # SNI resolves its port inside the callback; exercise the production wrapper,
         # not only the protocol-plan and scalar-setting mini gates.
@@ -281,6 +289,7 @@ def plan(args, reports):
         script('ports-sni-originals', 'corpus/upstream/run.py',
                '--manifest', 'tests/modules/ports/sni-originals.json', *php_for('curl', 'sockets'), *sni_engines,
                '--require-all', '--isolate-cases', *report('ports-sni-originals'))
+        pytest('ports-callback-reentry', 'tests/modules/ports/test_callback_reentry.py', *php, '--engine', f'cargo={cargo}')
         if integrate:
             script('ports-configuration', 'tests/modules/ports/configuration.py', *php_for('curl', 'sockets'), *engines,
                    '--build-manifest', built, *report('ports-configuration'))

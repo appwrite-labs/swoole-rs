@@ -8,7 +8,6 @@ import argparse
 import filecmp
 import json
 import os
-import re
 from pathlib import Path
 import shlex
 import shutil
@@ -103,26 +102,15 @@ def compiler_cache_environment(args, env, log_path):
     return env
 
 
-def build_extension(source, log_path, args, extra=(), *, incremental=False, timings=None):
+def build_extension(source, log_path, args, extra=(), *, timings=None):
     require_build_space(source)
     configure, env = extension_configuration(args, extra)
     env = compiler_cache_environment(args, env, log_path)
-    if incremental and any(not Path(name).is_file() for name in re.findall(
-            r'^\S+\.lo: (\S+)$', (source / 'Makefile').read_text(), re.MULTILINE)):
-        incremental = False  # a source left the build: configure finds the files again
-    if incremental:
-        for descriptor in source.rglob('*.lo'):
-            text = descriptor.read_text(errors='replace')
-            objects = re.findall(r"^(?:pic_object|non_pic_object)='([^']+)'$", text, re.MULTILINE)
-            if any(name != 'none' and not (descriptor.parent / name).is_file() for name in objects):
-                # A libtool descriptor can survive eviction of its underlying
-                # object. Make only tracks the descriptor; invalidate it so the
-                # normal dependency graph recreates the missing object.
-                descriptor.unlink()
-    commands = [] if incremental else [('phpize', [args.phpize]), ('configure', configure)]
-    # The static Rust archive is a linker flag, not a Makefile dependency: always relink.
-    (source / 'swoole.la').unlink(missing_ok=True)
-    commands.append(('make', ['make', f'-j{args.jobs}', 'swoole.la']))
+    # Make keeps an object that is newer than its sources, whatever compiled it, so a tree built
+    # before (other flags, another compiler, a restored cache) compiles every object again.
+    for descriptor in source.rglob('*.lo'):
+        descriptor.unlink()
+    commands = [('phpize', [args.phpize]), ('configure', configure), ('make', ['make', f'-j{args.jobs}', 'swoole.la'])]
     with log_path.open('w') as log:
         for phase, command in commands:
             require_build_space(source)

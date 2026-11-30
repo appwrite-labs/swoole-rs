@@ -728,6 +728,27 @@ class Lanes(unittest.TestCase):
         self.assertNotIn('--enable-sockets', disabled)
         self.assertIn('--enable-sockets', enabled)
 
+    def test_reconfigured_reference_keeps_no_object_of_the_build_before(self):
+        """Make would keep an object newer than its sources, whatever flags compiled it."""
+        args = SimpleNamespace(jobs=2, php_config='php-config', phpize='phpize', openssl_dir='/fixture/openssl')
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / 'thirdparty').mkdir()
+            stale = [source / 'swoole.lo', source / 'thirdparty/parser.lo']
+            for descriptor in stale:
+                descriptor.write_text('')
+
+            def run(command, **_):
+                if command[0] == 'make':
+                    self.assertFalse(any(descriptor.exists() for descriptor in stale))
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(build_upstream.subprocess, 'check_output', return_value='-I/fixture/pcre'), \
+                 patch.object(build_upstream.subprocess, 'run', side_effect=run) as ran, \
+                 patch.object(build_upstream, 'copy_private'):
+                build_upstream.build_extension(source, source / 'build.log', args)
+            self.assertEqual([call.args[0][0] for call in ran.call_args_list], ['phpize', './configure', 'make'])
+
     def test_php_sockets_selects_both_profiles_without_enabling_storage_in_native(self):
         for sockets in (False, True):
             args = SimpleNamespace(lane='integrate', all_modules=True, module=None, php='php',

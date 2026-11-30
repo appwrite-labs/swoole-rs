@@ -136,6 +136,11 @@ using private peers on ephemeral ports. Families: `lifecycle`, `http`, `dns`,
 `async`, `coro_io`. `socket_custody.py` (`clients-php-socket-custody`) runs
 `socket_custody.php` the same way: imported socket and stream ownership, binary I/O,
 the factory fallback and hooked pair release.
+`clients-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo
+build) runs `lifetimes/protocol_callables.php`: a socket or client owns its
+`package_length_func` and `write_func`, a replaced one goes only once the new one is
+in, and each accepted connection holds the listener's for itself, whichever is closed,
+replaced or freed first.
 `php_reentrant_close.py` (`clients-php-reentrant-close`, every lane, Cargo build)
 closes a persistent `Swoole\Client` from its `package_length_func` while `recv()`
 holds the connection: `recv()` fails with 5001, and the key's next connect is fresh.

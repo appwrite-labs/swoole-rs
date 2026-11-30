@@ -36,6 +36,15 @@ swoole-rs-ports --all-features server_protocols`). The rest of server.cpp is
 
 `tools/dev.py` registers most of these as `ports-*` phases.
 
+### Lifetimes
+
+`ports-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build)
+runs `lifetimes/`: `ports_array.php` (a `Swoole\Server\Port` lives as long as its
+Server, whatever PHP writes to `$server->ports`, in base and process mode) and
+`callable_reentry.php` (`on()` and `set()` install the new callable and its property
+before the old callable goes, so a destructor that calls `on()` or `set()` again finds
+the first call complete; the served replies name the callables that ran).
+
 ### Event catalog and `getCallback` against the pin
 
 `catalog.rs` (the `catalog` test of `swoole-rs-ports`, in the `ports-unit` phase) is the
@@ -78,6 +87,9 @@ python3 tests/modules/ports/php.py --engine ... --output REPORT
   names (pin and SHA-256).
 - `php.py`: reflected property order, visibility and defaults; event registration/lookup, unknown-event warnings, Stringable
   reentry and callback replacement lifetime across engines.
+- `test_callback_reentry.py` (`ports-callback-reentry`, Cargo build only) runs `callback_reentry.php` against its
+  stored output: `set()`'s option warning reaches an error handler that calls `set()` and `on()` on the same port, and
+  `on()` replaces a callback from that callback's own destructor.
 - Upstream PHPTs for this module run in the merge tier's PHPT gate (the `phpt-*` jobs), which runs every pinned PHPT on upstream and the Cargo build. To attribute a gate regression to this module, see *Attributing a regression* in [corpus/upstream/README.md](../../../corpus/upstream/README.md).
 
 ## Known failures

@@ -37,6 +37,9 @@ unsafe extern "C" {
     /// PDO's `php_pdo_unregister_driver`: nothing once PDO has shut down, or
     /// when it is not loaded. It raises no error.
     safe fn php_pdo_unregister_driver(driver: &'static Driver);
+    /// From PHP 8.4, `php_pdo_register_driver_specific_ce` of the class with the
+    /// lowercased `name`; nothing without the class, or before 8.4.
+    safe fn swr_zend_pdo_register_class(driver: &'static Driver, name: CText<'_>);
     /// PDO's `pdo_throw_exception`: a `PDOException` with `sqlstate`, `code` and
     /// `message`, which PDO reads and copies. It creates the exception object and
     /// sets its properties, which runs no PHP code.
@@ -94,6 +97,13 @@ impl Pdo<'_> {
     /// driver registered it.
     pub fn unregister(&self, driver: &'static Driver) {
         php_pdo_unregister_driver(driver);
+    }
+
+    /// From PHP 8.4, `PDO::connect` returns `driver`'s connections as the class PDO's
+    /// own driver of that name declared (`name`, lowercased: `pdo\sqlite`), which
+    /// [`Pdo::unregister`] took from it. Nothing without that class.
+    pub fn register_class(&self, driver: &'static Driver, name: &CStr) {
+        swr_zend_pdo_register_class(driver, name.into());
     }
 
     /// `php_pdo_register_driver` inside `zend_try`: PDO adds `driver` under its

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Write a run.py manifest for every pinned upstream PHPT, or one shard of them,
-optionally of some families (tests/<family>/) only.
+optionally of some families (tests/<family>/) only, or of those that skip up to some PHP release.
 
 Every other file under tests/ (fixtures, helpers) becomes a support file, as do
 the fixtures tests reach outside tests/ (examples/, package.xml, the HTTP fuzz
@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -43,8 +44,32 @@ def blobs(source):
             yield path
 
 
+def blob(source, path):
+    return subprocess.check_output(['git', '-C', str(source), 'cat-file', 'blob', f'{COMMIT}:{path}'])
+
+
 def digest(source, path):
-    return hashlib.sha256(subprocess.check_output(['git', '-C', str(source), 'cat-file', 'blob', f'{COMMIT}:{path}'])).hexdigest()
+    return hashlib.sha256(blob(source, path)).hexdigest()
+
+
+# How a SKIPIF section turns older PHP away: skipif.inc's helper, or a comparison of its own.
+VERSION_SKIP = r"skip_if_php_version_lower_than\('([0-9.]+)'\)|PHP_VERSION_ID *< *([0-9]+)"
+
+
+def minimum_php(phpt):
+    """The oldest PHP release a PHPT's SKIPIF section lets through, as (major, minor); (0, 0) when any."""
+    skipif = phpt.partition('--SKIPIF--')[2].partition('--FILE--')[0]
+    return max(((*map(int, name.split('.')[:2]),) if name else (int(number) // 10000, int(number) // 100 % 100)
+                for name, number in re.findall(VERSION_SKIP, skipif)), default=(0, 0))
+
+
+def needing_php_above(source, version):
+    """The PHPTs that skip on PHP `version` (major, minor) and older, so only a run on a newer PHP shows them.
+    Whatever else such a test needs (a driver, a service, ZTS) stays with its SKIPIF, which that run executes."""
+    listing = subprocess.check_output(['git', '-C', str(source), 'grep', '-lE', VERSION_SKIP, COMMIT, '--', 'tests'],
+                                      text=True)
+    paths = [line.split(':', 1)[1] for line in listing.splitlines() if line.endswith('.phpt')]
+    return {path for path in paths if minimum_php(blob(source, path).decode(errors='replace')) > version}
 
 
 def main():
@@ -53,6 +78,8 @@ def main():
                         help='The pin checkout; cloned at the pinned tag when missing')
     parser.add_argument('--shard', default='1/1', help='INDEX/COUNT, 1-based')
     parser.add_argument('--module', action='append', help='Only this family; repeatable. Applied before sharding')
+    parser.add_argument('--php-above', metavar='MAJOR.MINOR', help='Only the tests that skip on this PHP release and '
+                        'older, which a run on a newer PHP alone shows. Applied before sharding')
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument('--output', type=Path)
     output.add_argument('--plan', action='store_true', help="Print the shard matrix for these tests, a JSON list of indexes")
@@ -64,8 +91,10 @@ def main():
         args.source.parent.mkdir(parents=True, exist_ok=True)
         prepare_pin(args.source)
     paths = list(blobs(args.source))
+    newer = needing_php_above(args.source, tuple(map(int, args.php_above.split('.')))) if args.php_above else None
     tests = shard([path for path in paths if path.endswith('.phpt')
-                   and (not args.module or path.split('/')[1] in args.module)], index, count)
+                   and (not args.module or path.split('/')[1] in args.module)
+                   and (newer is None or path in newer)], index, count)
     if args.plan:
         print(json.dumps(list(range(1, min(MAX_SHARDS, max(1, -(-len(tests) // PER_SHARD))) + 1))))
         return 0

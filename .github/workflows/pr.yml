@@ -180,7 +180,7 @@ jobs:
         run: |
           changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           echo "$changed"
-          if echo "$changed" | grep -qE '^(native/|tools/(build_(upstream|ext)|arginfo)\.py$|crates/(phpstubs|ext)/|\.github/|\.devcontainer/)'; then
+          if echo "$changed" | grep -qE '^(native/|tools/(build_(upstream|ext)|arginfo)\.py$|crates/(phpstubs|ext|curl)/|\.github/|\.devcontainer/)'; then
             echo ext=true >> "$GITHUB_OUTPUT"
           fi
           # The build variants (variant.yml) whose code this PR touches, as one JSON list.
@@ -265,6 +265,12 @@ jobs:
           --php-extension curl --php-extension sockets --require-all --isolate-cases
           --engine cargo=target/ext/swoole.so
           --output target/reports/ports-sni-originals.json
+      # The native cURL hook's callable slots, which only this build has: a skip fails here.
+      - name: Run cURL lifetimes
+        run: |
+          python3 -m pytest -q -rs tests/modules/integration/test_lifetimes.py -k hooks/ \
+            --php-extension curl --php-extension sockets --engine cargo=target/ext/swoole.so | tee "$RUNNER_TEMP/curl-lifetimes.txt"
+          ! grep -q skipped "$RUNNER_TEMP/curl-lifetimes.txt"
       # 12-hyperf needs composer; it runs in the merge tier.
       - name: Run corpus apps
         run: >

@@ -153,7 +153,8 @@ python3 corpus/upstream/gate.py upstream-*.json cargo-*.json --output phpt.json
 `inventory.py` lists every `.phpt` at the pin (family = its `tests/` directory)
 and every other file under `tests/` as a support file. `--plan` prints the shard
 matrix for the families selected, one shard per 150 tests up to 9, as a JSON list of
-indexes (`--module swoole_server`: `[1, 2]`). `gate.py` fails if any test
+indexes (`--module swoole_server`: `[1, 2]`). `--php-above 8.3` keeps the tests whose
+SKIPIF turns PHP 8.3 and older away; the merge tier's Alpine job runs them on PHP 8.5. `gate.py` fails if any test
 that passes on upstream does not pass on the Cargo build, including when its result is
 missing, and refuses interrupted shards. Tests failing on both are listed, not
 hidden. Tests of upstream fixes to code that is Rust now and not yet ported
