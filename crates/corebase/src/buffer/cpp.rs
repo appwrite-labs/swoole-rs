@@ -188,7 +188,8 @@ mod tests {
     }
 
     /// `length` bytes of readable address space nothing has touched, so no memory backs
-    /// it yet: input an append must skip or refuse, not copy.
+    /// it yet: input an append must skip or refuse, not copy. Dropping it asserts that
+    /// no page of it was read.
     struct Untouched(*mut libc::c_void, usize);
     impl Untouched {
         fn new(length: usize) -> Self {
@@ -201,11 +202,36 @@ mod tests {
         fn bytes(&self) -> &[u8] {
             unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) }
         }
+        /// Pages a read has faulted in: `mincore` counts a page once it is mapped.
+        fn resident(&self) -> usize {
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            let mut pages = vec![0u8; self.1.div_ceil(page)];
+            assert_eq!(
+                unsafe { libc::mincore(self.0, self.1, pages.as_mut_ptr().cast()) },
+                0
+            );
+            pages.iter().filter(|&&state| state & 1 != 0).count()
+        }
     }
     impl Drop for Untouched {
         fn drop(&mut self) {
+            let read = self.resident();
             assert_eq!(unsafe { libc::munmap(self.0, self.1) }, 0);
+            if !std::thread::panicking() {
+                assert_eq!(read, 0, "the input was read");
+            }
         }
+    }
+
+    /// The fixture's own check: a read of one byte is what `resident` counts.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no mmap")]
+    fn an_untouched_mapping_counts_the_pages_a_read_faults_in() {
+        // Not dropped: this one is read on purpose.
+        let input = std::mem::ManuallyDrop::new(Untouched::new(1 << 20));
+        assert_eq!(input.resident(), 0);
+        assert_eq!(std::hint::black_box(input.bytes())[4096], 0);
+        assert_eq!(input.resident(), 1);
     }
 
     /// `TEST(buffer, append_iov_boundaries_and_chunk_sizes)`.
