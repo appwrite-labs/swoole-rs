@@ -73,10 +73,9 @@ fn expand(
     wanted.min(workers - threads)
 }
 
-/// Upstream waits `static_cast<long>(max_idle_time) * 1000 * 1000` microseconds:
-/// whole seconds, so an idle time under one second retires immediately.
+/// Non-core workers wait at least one microsecond before retiring.
 fn idle_timeout(idle: f64) -> Duration {
-    Duration::from_secs(idle.c_cast::<u64>())
+    Duration::from_micros((idle * 1_000_000.0).c_cast::<u64>().max(1))
 }
 
 struct State {
@@ -384,9 +383,10 @@ mod tests {
     }
 
     #[test]
-    fn idle_timeout_truncates_to_whole_seconds() {
-        assert_eq!(idle_timeout(0.5), Duration::ZERO);
-        assert_eq!(idle_timeout(1.9), Duration::from_secs(1));
+    fn idle_timeout_truncates_to_microseconds() {
+        assert_eq!(idle_timeout(0.000_000_5), Duration::from_micros(1));
+        assert_eq!(idle_timeout(0.5), Duration::from_millis(500));
+        assert_eq!(idle_timeout(1.900_000_5), Duration::from_millis(1900));
     }
 
     static EXECUTED: AtomicUsize = AtomicUsize::new(0);
@@ -422,7 +422,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
     fn grows_to_the_cap_retires_idle_workers_and_restarts() {
-        // One core worker, at most four; idle 0.5s truncates to an immediate retirement.
         // Exercise backlog growth independently of the first task's age.
         let pool = Pool::acquire(HOOKS, 2, 1, 4, -1.0, 0.5);
         assert_eq!(pool.worker_num(), 1, "core workers start eagerly");
