@@ -900,6 +900,8 @@ def main():
         print(f'  [{name}] {row["seconds"]:.3f}s; exit={result.returncode}; failed={row["failed"]}; {row["log"]}', flush=True)
         if row['failed']:
             annotate('error', f'{name} failed', f'exit {result.returncode}, {row["log"]}')
+            # The job log is all a reader may have: say what the phase said last.
+            print('\n'.join(Path(row['log']).read_text(errors='replace').splitlines()[-20:]), flush=True)
         return row
 
     def record(row):
