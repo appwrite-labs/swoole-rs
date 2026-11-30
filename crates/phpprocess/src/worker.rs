@@ -11,7 +11,7 @@ use swoole_rs_corebase::reactor::{
     event_api,
     socket_upstream::{socket_set_kernel_read_timeout, socket_set_kernel_write_timeout},
 };
-use swoole_rs_corebase::tls::upstream::{read_sync, send_sync};
+use swoole_rs_corebase::tls::upstream::{read_sync_spare, send_sync};
 use swoole_rs_server::view;
 
 /// `SW_PIPE_CLOSE_READ` and `SW_PIPE_CLOSE_WRITE`.
@@ -155,13 +155,17 @@ pub(crate) fn child_enter(worker: Worker<'_>) {
     unsafe { swoole_rs_corebase::process::worker_globals::set_current_worker(worker.raw()) };
 }
 
-/// Read up to `buffer`'s length from the pipe: the length read, or `None`.
-pub(crate) fn pipe_read(worker: Worker<'_>, buffer: &mut [u8], blocking: bool) -> Option<usize> {
+/// One read from the pipe into `spare`'s room: the length read, or `None`.
+pub(crate) fn pipe_read(
+    worker: Worker<'_>,
+    spare: &mut swoole_rs_corebase::lent::Spare<'_>,
+    blocking: bool,
+) -> Option<usize> {
     let socket = pipe(worker)?;
     if blocking {
-        read_sync(*socket, buffer)
+        read_sync_spare(*socket, spare)
     } else {
-        swoole_rs_corebase::sys::read(socket.fd(), buffer)
+        spare.read_fd(socket.fd())
     }
 }
 

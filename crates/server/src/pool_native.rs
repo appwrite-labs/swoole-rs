@@ -442,8 +442,8 @@ static NATIVE: Native = Native;
 impl PoolNative for Native {
     fn alloc_workers(&self, count: u32) -> *mut WorkerRecord {
         // `count` workers, which the pool counts once they're allocated.
-        let size = count as usize * size_of::<WorkerRecord>();
-        mem_pool::alloc(size.c_cast::<u32>()).cast()
+        let size = u32::try_from(count as usize * size_of::<WorkerRecord>());
+        size.map_or(core::ptr::null_mut(), |size| mem_pool::alloc(size).cast())
     }
 
     fn new_message_bus(&self) -> Option<Box<dyn core::any::Any>> {

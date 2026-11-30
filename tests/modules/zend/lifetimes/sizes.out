@@ -1,0 +1,138 @@
+Table(PHP_INT_MAX): made
+Table(PHP_INT_MIN): true 64
+Table(-1): made
+Table(0): true 64
+Table(1<<40): true 64
+Table string column(PHP_INT_MAX): false true
+Table string column(PHP_INT_MIN): warning(Swoole\Table::column(): the length of string type values has to be more than zero) false true
+Table string column(-1): warning(Swoole\Table::column(): the length of string type values has to be more than zero) false true
+Table string column(0): warning(Swoole\Table::column(): the length of string type values has to be more than zero) false true
+Table string column(1<<40): false true
+Table int column(PHP_INT_MAX): true true
+Table int column(PHP_INT_MIN): true true
+Table int column(-1): true true
+Table int column(0): true true
+Table int column(1<<40): true true
+Table conflict proportion(PHP_INT_MAX): true 64
+Table conflict proportion(PHP_INT_MIN): true 64
+Table conflict proportion(-1): true 64
+Table conflict proportion(0): true 64
+Table conflict proportion(1<<40): true 64
+Atomic(PHP_INT_MAX): 4294967295
+Atomic(PHP_INT_MIN): 0
+Atomic(-1): 4294967295
+Atomic(0): 0
+Atomic(1<<40): 0
+Atomic\Long(PHP_INT_MAX): 9223372036854775807
+Atomic\Long(PHP_INT_MIN): -9223372036854775808
+Atomic\Long(-1): -1
+Atomic\Long(0): 0
+Atomic\Long(1<<40): 1099511627776
+Channel(PHP_INT_MAX): 9223372036854775807 true 1
+Channel(PHP_INT_MIN): 1 true 1
+Channel(-1): 1 true 1
+Channel(0): 1 true 1
+Channel(1<<40): 1099511627776 true 1
+Process\Pool(PHP_INT_MAX): Swoole\Exception(failed to create process pool)
+Process\Pool(PHP_INT_MIN): Swoole\Exception(the parameter $worker_num must be greater than 0)
+Process\Pool(-1): Swoole\Exception(the parameter $worker_num must be greater than 0)
+Process\Pool(0): Swoole\Exception(the parameter $worker_num must be greater than 0)
+Process\Pool(1<<40): Swoole\Process\Pool
+Process\Pool queue key(PHP_INT_MAX): Swoole\Exception(the parameter $msgqueue_key is out of range)
+Process\Pool queue key(PHP_INT_MIN): Swoole\Exception(the parameter $msgqueue_key is out of range)
+Process\Pool queue key(-1): Swoole\Process\Pool
+Process\Pool queue key(0): Swoole\Process\Pool
+Process\Pool queue key(1<<40): Swoole\Exception(the parameter $msgqueue_key is out of range)
+Process::read datagram(PHP_INT_MAX):  exits
+Process::read datagram(PHP_INT_MIN): warning(Swoole\Process::read(): size must be greater than 0) false
+Process::read datagram(-1): warning(Swoole\Process::read(): size must be greater than 0) false
+Process::read datagram(0): warning(Swoole\Process::read(): size must be greater than 0) false
+Process::read datagram(1<<40):  exits
+Process::read stream(PHP_INT_MAX):  exits
+Process::read stream(PHP_INT_MIN): warning(Swoole\Process::read(): size must be greater than 0) false
+Process::read stream(-1): warning(Swoole\Process::read(): size must be greater than 0) false
+Process::read stream(0): warning(Swoole\Process::read(): size must be greater than 0) false
+Process::read stream(1<<40):  exits
+Server max_conn(PHP_INT_MAX): started with 9223372036854775807 true
+Server max_conn(PHP_INT_MIN): started with -9223372036854775808 true
+Server max_conn(-1): started with -1 true
+Server max_conn(0): started with 0 true
+Server max_conn(1<<40): started with 1099511627776 true
+Server buffer_output_size(PHP_INT_MAX): started with 9223372036854775807 true
+Server buffer_output_size(PHP_INT_MIN): started with -9223372036854775808 true
+Server buffer_output_size(-1): started with -1 true
+Server buffer_output_size(0): started with 0 true
+Server buffer_output_size(1<<40): started with 1099511627776 true
+Server input_buffer_size(PHP_INT_MAX): started with 9223372036854775807 true
+Server input_buffer_size(PHP_INT_MIN): started with -9223372036854775808 true
+Server input_buffer_size(-1): started with -1 true
+Server input_buffer_size(0): started with 0 true
+Server input_buffer_size(1<<40): started with 1099511627776 true
+Server package_max_length(PHP_INT_MAX): started with 9223372036854775807 true
+Server package_max_length(PHP_INT_MIN): started with -9223372036854775808 true
+Server package_max_length(-1): started with -1 true
+Server package_max_length(0): started with 0 true
+Server package_max_length(1<<40): started with 1099511627776 true
+Server socket_buffer_size(PHP_INT_MAX): started with 9223372036854775807 true
+Server socket_buffer_size(PHP_INT_MIN): Swoole\Exception(socket_buffer_size must be greater than or equal to 0, got -9223372036854775808)
+Server socket_buffer_size(-1): Swoole\Exception(socket_buffer_size must be greater than or equal to 0, got -1)
+Server socket_buffer_size(0): started with 0 true
+Server socket_buffer_size(1<<40): started with 1099511627776 true
+Coroutine stack_size(PHP_INT_MAX): null ran
+Coroutine stack_size(PHP_INT_MIN): null ran
+Coroutine stack_size(-1): null ran
+Coroutine stack_size(0): null ran
+Coroutine stack_size(1<<40): null ran
+Coroutine c_stack_size(PHP_INT_MAX): null ran
+Coroutine c_stack_size(PHP_INT_MIN): null ran
+Coroutine c_stack_size(-1): null ran
+Coroutine c_stack_size(0): null ran
+Coroutine c_stack_size(1<<40): null ran
+Coroutine max_coroutine(PHP_INT_MAX): null ran
+Coroutine max_coroutine(PHP_INT_MIN): null ran
+Coroutine max_coroutine(-1): null ran
+Coroutine max_coroutine(0): null ran
+Coroutine max_coroutine(1<<40): null ran
+Coroutine socket_buffer_size(PHP_INT_MAX): null ran
+Coroutine socket_buffer_size(PHP_INT_MIN): Swoole\Exception(socket_buffer_size must be greater than or equal to 0, got -9223372036854775808)
+Coroutine socket_buffer_size(-1): Swoole\Exception(socket_buffer_size must be greater than or equal to 0, got -1)
+Coroutine socket_buffer_size(0): null ran
+Coroutine socket_buffer_size(1<<40): null ran
+Coroutine\Socket::recv(PHP_INT_MAX):  exits
+Coroutine\Socket::recv(PHP_INT_MIN): "data"
+Coroutine\Socket::recv(-1): "data"
+Coroutine\Socket::recv(0): "data"
+Coroutine\Socket::recv(1<<40):  exits
+Coroutine\Socket::recvAll(PHP_INT_MAX):  exits
+Coroutine\Socket::recvAll(PHP_INT_MIN): "data"
+Coroutine\Socket::recvAll(-1): "data"
+Coroutine\Socket::recvAll(0): "data"
+Coroutine\Socket::recvAll(1<<40):  exits
+Coroutine\Socket package_max_length(PHP_INT_MAX): "data"
+Coroutine\Socket package_max_length(PHP_INT_MIN): ""
+Coroutine\Socket package_max_length(-1): ""
+Coroutine\Socket package_max_length(0): ""
+Coroutine\Socket package_max_length(1<<40): "data"
+Coroutine\Socket SO_RCVBUF(PHP_INT_MAX): "data"
+Coroutine\Socket SO_RCVBUF(PHP_INT_MIN): "data"
+Coroutine\Socket SO_RCVBUF(-1): "data"
+Coroutine\Socket SO_RCVBUF(0): "data"
+Coroutine\Socket SO_RCVBUF(1<<40): "data"
+Coroutine\System::readFile(PHP_INT_MAX): true
+Coroutine\System::readFile(PHP_INT_MIN): true
+Coroutine\System::readFile(-1): true
+Coroutine\System::readFile(0): true
+Coroutine\System::readFile(1<<40): true
+swoole_substr_unserialize(PHP_INT_MAX): false
+swoole_substr_unserialize(PHP_INT_MIN): false
+swoole_substr_unserialize(-1): warning(swoole_substr_unserialize(): Unexpected end of serialized data) warning(swoole_substr_unserialize(): Error at offset 0 of 1 bytes) false
+swoole_substr_unserialize(0): [1,2]
+swoole_substr_unserialize(1<<40): false
+swoole_substr_json_decode(PHP_INT_MAX): warning(swoole_substr_json_decode(): Offset must be less than the length of the string) null
+swoole_substr_json_decode(PHP_INT_MIN): warning(swoole_substr_json_decode(): Offset must be not less than the negative length of the string) null
+swoole_substr_json_decode(-1): null
+swoole_substr_json_decode(0): [1,2]
+swoole_substr_json_decode(1<<40): warning(swoole_substr_json_decode(): Offset must be less than the length of the string) null
+Process\Pool(1024): Swoole\Process\Pool
+Process\Pool(33554432): Swoole\Exception(failed to create process pool)
+Process\Pool(4294967295): Swoole\Exception(failed to create process pool)

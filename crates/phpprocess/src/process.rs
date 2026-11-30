@@ -643,13 +643,17 @@ fn read(call: &Call) {
         call.set_bool(false);
         return;
     }
-    let size = size.c_cast::<usize>();
-    let mut buffer = vec![0; size];
-    let Some(length) = worker::pipe_read(worker, &mut buffer, blocking(process)) else {
-        call.set_bool(false);
-        return;
-    };
-    call.set_zstring(ZString::new(buffer.get(..length).unwrap_or_default()));
+    // Zend's allocator, as upstream's `zend_string_alloc(size)`: a size past the memory
+    // limit is PHP's fatal error.
+    let mut buffer = swoole_rs_zend::string::ZBuf::with_capacity(size.c_cast::<usize>());
+    let blocking = blocking(process);
+    if buffer
+        .fill(|spare| worker::pipe_read(worker, spare, blocking))
+        .is_none()
+    {
+        return call.set_bool(false);
+    }
+    call.set_zstring(buffer.into_zstring());
 }
 
 /// The object's `blocking` flag.

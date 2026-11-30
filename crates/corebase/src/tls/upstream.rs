@@ -457,6 +457,11 @@ pub fn read_sync(socket: Socket<'_>, buffer: &mut [impl ReadSlot]) -> Option<usi
     sync(socket, Io::Read(Fill::new(buffer)), 0)
 }
 
+/// [`read_sync_fill`] into `spare`'s room, which counts what the read wrote.
+pub fn read_sync_spare(socket: Socket<'_>, spare: &mut Spare<'_>) -> Option<usize> {
+    sync(socket, Io::<MaybeUninit<u8>>::ReadSpare(spare), 0)
+}
+
 /// `ssize_t Socket::write_sync(const void *, size_t)` of `data`.
 #[must_use]
 pub fn write_sync(socket: Socket<'_>, data: &[u8]) -> Option<usize> {
@@ -537,6 +542,8 @@ enum Io<'a, 's, S: ReadSlot = MaybeUninit<u8>> {
     Send(Drain<'a>),
     Recv(&'a mut Spare<'s>),
     Read(Fill<'a, S>),
+    /// One read into the room, which counts it.
+    ReadSpare(&'a mut Spare<'s>),
     Write(Drain<'a>),
     SendTo(&'a SocketAddress, Drain<'a>),
     RecvFrom(&'a mut SocketAddress, &'a mut Spare<'s>),
@@ -582,6 +589,7 @@ impl<S: ReadSlot> SyncEffects for Call<'_, '_, S> {
             Io::Send(data) => record_send(socket, *data, flags, ssl_send_drain, steady_ms),
             Io::Recv(spare) => recv_spare(socket, spare, flags),
             Io::Read(buffer) => buffer.read(fd),
+            Io::ReadSpare(spare) => spare.read_fd(fd),
             Io::Write(data) => data.write(fd),
             Io::SendTo(address, data) => data.sendto(fd, flags, address),
             Io::RecvFrom(address, spare) => spare.recvfrom(fd, flags, address),
@@ -594,7 +602,7 @@ impl<S: ReadSlot> SyncEffects for Call<'_, '_, S> {
         match &mut self.io {
             Io::Send(data) | Io::Write(data) | Io::SendTo(_, data) => data.advance(moved),
             Io::Read(buffer) => buffer.advance(moved),
-            Io::Recv(spare) | Io::RecvFrom(_, spare) => spare.room() > 0,
+            Io::Recv(spare) | Io::ReadSpare(spare) | Io::RecvFrom(_, spare) => spare.room() > 0,
             Io::Sendfile(_, left) => {
                 *left = left.saturating_sub(moved);
                 *left > 0
@@ -623,7 +631,7 @@ fn sync<S: ReadSlot>(socket: Socket<'_>, io: Io<'_, '_, S>, flags: c_int) -> Opt
         Io::Send(_) => (SyncMode::Send, Events::WRITE),
         Io::Recv(_) => (SyncMode::Recv, Events::READ),
         Io::Sendfile(..) => (SyncMode::Sendfile, Events::WRITE),
-        Io::Read(_) | Io::RecvFrom(..) => (SyncMode::Once, Events::READ),
+        Io::Read(_) | Io::ReadSpare(_) | Io::RecvFrom(..) => (SyncMode::Once, Events::READ),
         Io::Write(_) | Io::Writev(_) | Io::SendTo(..) => (SyncMode::Once, Events::WRITE),
     };
     let (timeout, dont_restart) = socket.read(|record| {
