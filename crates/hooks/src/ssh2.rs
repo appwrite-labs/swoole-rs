@@ -142,9 +142,10 @@ trait Released {
     fn parked(&self) -> (bool, bool);
     /// The steady clock, in seconds.
     fn now(&self) -> f64;
-    /// Sleeps off the socket: false when the coroutine was canceled.
+    /// Sleeps off the socket: false when the coroutine was canceled or the session closed.
     fn pause(&self, seconds: f64) -> bool;
-    /// Parks on the socket for the direction libssh2's last call blocked on.
+    /// Parks on the socket for the direction libssh2's last call blocked on: false when
+    /// that failed or the session closed.
     fn wait(&self, seconds: f64) -> bool;
 }
 
@@ -162,7 +163,7 @@ impl Released for Session<'_> {
     }
 
     fn pause(&self, seconds: f64) -> bool {
-        crate::sleep::system_sleep(seconds)
+        crate::sleep::system_sleep(seconds) && !session_abstract(*self).close_pending
     }
 
     fn wait(&self, seconds: f64) -> bool {
@@ -171,7 +172,7 @@ impl Released for Session<'_> {
         } else {
             Events::WRITE
         };
-        self.socket().poll(event, seconds)
+        self.socket().poll(event, seconds) && !session_abstract(*self).close_pending
     }
 }
 
