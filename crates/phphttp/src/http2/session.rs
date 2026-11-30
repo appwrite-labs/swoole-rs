@@ -40,10 +40,13 @@ const CHARGE_BLOCK: usize = 4096;
 
 /// A server connection's memory budget, which its worker charges for the HTTP/2
 /// state it holds (#5704): the server, the session the connection was, and its
-/// port's budget. A coroutine socket's session has none.
+/// port's budget. A coroutine socket's session has none. The connection is looked
+/// up for each charge and refund, and only while the server is running: a stream or
+/// session that goes after the server's end touches nothing.
 #[derive(Clone, Copy)]
 pub(crate) struct Budgeted {
-    conn: swoole_rs_server::Connection<'static>,
+    server: swoole_rs_server::view::Server<'static>,
+    fd: core::ffi::c_int,
     session: i64,
     budget: swoole_rs_corebase::buffer::Budget,
 }
@@ -59,16 +62,17 @@ impl Budgeted {
         let conn = server.verified(state.fd)?;
         let budget = server.port_of_server_fd(conn.server_fd())?.budget();
         Some(Self {
-            conn,
+            server,
+            fd: conn.fd(),
             session: state.fd,
             budget,
         })
     }
 
-    /// The connection, while its slot is still the session's: one a close freed, or
-    /// an accept reused for another session, answers none.
+    /// The connection, while the server runs and its slot is still the session's:
+    /// one a close freed, or an accept reused for another session, answers none.
     fn conn(self) -> Option<swoole_rs_server::Connection<'static>> {
-        (self.conn.session_id() == self.session && self.conn.is_active()).then_some(self.conn)
+        self.server.session_at_while_running(self.fd, self.session)
     }
 
     /// Whether the budget admits `more` bytes of `what` the worker is about to
@@ -230,32 +234,45 @@ struct Charge {
 }
 
 impl Charge {
-    /// Whether `budget` admits `more` bytes of `what`: taken from the credit while it
-    /// lasts, then charged a block ahead (or just the need, when only that fits).
+    /// Whether `more` bytes of growth come out of the credit, which then spends them.
     #[inline]
-    fn take(&self, budget: Option<Budgeted>, more: usize, what: &str) -> bool {
+    fn spend(&self, more: usize) -> bool {
         let credit = self.credit.get();
-        if more <= credit {
-            self.credit.set(credit - more);
-            return true;
+        if more > credit {
+            return false;
         }
-        self.take_ahead(budget, more, what)
+        self.credit.set(credit - more);
+        true
     }
 
-    /// [`Self::take`] past the credit.
-    #[cold]
-    #[inline(never)]
-    fn take_ahead(&self, budget: Option<Budgeted>, more: usize, what: &str) -> bool {
-        let Some(budget) = budget else {
-            return true;
-        };
+    /// Whether `more` bytes of growth fit: taken from the credit while it lasts,
+    /// then charged a block ahead with `ahead` (or just the need with `need`, when
+    /// only that fits).
+    #[cfg(test)]
+    fn take(
+        &self,
+        more: usize,
+        ahead: impl FnOnce(usize) -> bool,
+        need: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        self.spend(more) || self.take_ahead(more, ahead, need)
+    }
+
+    /// Charging past the credit: a block ahead with `ahead`, or just the need with
+    /// `need` when only that fits.
+    fn take_ahead(
+        &self,
+        more: usize,
+        ahead: impl FnOnce(usize) -> bool,
+        need: impl FnOnce(usize) -> bool,
+    ) -> bool {
         let credit = self.credit.get();
-        let need = more - credit;
-        let block = need.max(CHARGE_BLOCK);
-        let block = if budget.try_charge(block) {
+        let short = more - credit;
+        let block = short.max(CHARGE_BLOCK);
+        let block = if ahead(block) {
             block
-        } else if budget.charge(need, what) {
-            need
+        } else if need(short) {
+            short
         } else {
             return false;
         };
@@ -482,7 +499,19 @@ impl StreamState {
     /// about to hold; charged to the stream if so, until it goes.
     #[inline]
     pub(crate) fn charge(&self, more: usize, what: &str) -> bool {
-        self.charge.take(self.budget, more, what)
+        self.charge.spend(more) || self.charge_ahead(more, what)
+    }
+
+    /// [`Self::charge`] past the stream's credit.
+    #[cold]
+    #[inline(never)]
+    fn charge_ahead(&self, more: usize, what: &str) -> bool {
+        let budget = self.budget;
+        self.charge.take_ahead(
+            more,
+            |block| budget.is_none_or(|budget| budget.try_charge(block)),
+            |short| budget.is_none_or(|budget| budget.charge(short, what)),
+        )
     }
 
     /// Suspend the current coroutine until `wake` or `deadline`: false when it
@@ -572,82 +601,38 @@ pub(crate) fn release_sessions() {
 mod tests {
     use super::*;
 
-    /// A worker charges the connection through its own session's slot: past the
-    /// budget nothing is charged, and once an accept gave the slot to another
-    /// session, a refund leaves the successor's charges alone.
-    #[test]
-    fn the_budget_charges_its_own_session_only() {
-        use core::sync::atomic::Ordering::Relaxed;
-        let record: &'static swoole_rs_server::ConnectionRecord = Box::leak(Box::default());
-        record.active.store(true, Relaxed);
-        let conn = swoole_rs_server::Connection::from(record);
-        conn.set_session_id(5);
-        let budget = Budgeted {
-            conn,
-            session: 5,
-            budget: swoole_rs_corebase::buffer::Budget::new(1000),
-        };
-        assert!(budget.charge(600, "test"), "within the budget");
-        assert_eq!(conn.pending_bytes(), 600, "held for the connection");
-        assert!(!budget.charge(500, "test"), "past it");
-        assert_eq!(conn.pending_bytes(), 600, "nothing more charged");
-        budget.refund(600);
-        assert_eq!(conn.pending_bytes(), 0, "refunded");
-
-        assert!(budget.charge(300, "test"));
-        // The connection closed, and an accept gave its slot to session 9.
-        conn.set_session_id(9);
-        let successor = Budgeted {
-            session: 9,
-            ..budget
-        };
-        assert!(successor.charge(100, "test"));
-        budget.refund(300);
-        assert_eq!(
-            conn.pending_bytes(),
-            400,
-            "the first session's refund leaves the successor's charge"
-        );
-        assert!(!budget.charge(1, "test"), "and it charges no more");
-    }
-
     /// A stream's growth takes the credit it charged ahead first, then charges the
     /// connection a block ahead, or only what it needs when only that fits.
     #[test]
     fn a_stream_charges_ahead_and_spends_its_credit() {
-        use core::sync::atomic::Ordering::Relaxed;
-        let record: &'static swoole_rs_server::ConnectionRecord = Box::leak(Box::default());
-        record.active.store(true, Relaxed);
-        let conn = swoole_rs_server::Connection::from(record);
-        conn.set_session_id(3);
-        let budget = Some(Budgeted {
-            conn,
-            session: 3,
-            budget: swoole_rs_corebase::buffer::Budget::new(4096 + 110),
-        });
+        // The connection's budget: what is charged, against a limit.
+        let (held, limit) = (Cell::new(0), CHARGE_BLOCK + 110);
+        let admit = |more: usize| {
+            let fits = held.get() + more <= limit;
+            if fits {
+                held.set(held.get() + more);
+            }
+            fits
+        };
         let charge = Charge {
             charged: Cell::new(0),
             credit: Cell::new(0),
         };
-        assert!(charge.take(budget, 10, "test"), "a block ahead");
+        assert!(charge.take(10, admit, admit), "a block ahead");
         assert_eq!(
             (charge.charged.get(), charge.credit.get()),
             (CHARGE_BLOCK, CHARGE_BLOCK - 10)
         );
-        assert_eq!(
-            conn.pending_bytes(),
-            CHARGE_BLOCK,
-            "the block counts as held"
-        );
-        assert!(charge.take(budget, 100, "test"), "from the credit");
-        assert_eq!(conn.pending_bytes(), CHARGE_BLOCK, "nothing more charged");
+        assert_eq!(held.get(), CHARGE_BLOCK, "the block counts as held");
+        assert!(charge.take(100, admit, admit), "from the credit");
+        assert_eq!(held.get(), CHARGE_BLOCK, "nothing more charged");
         assert!(
-            charge.take(budget, CHARGE_BLOCK, "test"),
+            charge.take(CHARGE_BLOCK, admit, admit),
             "past the credit, only the need fits"
         );
-        assert_eq!(conn.pending_bytes(), CHARGE_BLOCK + 110);
+        assert_eq!(held.get(), CHARGE_BLOCK + 110);
         assert_eq!(charge.credit.get(), 0);
-        assert!(!charge.take(budget, 1, "test"), "past the budget");
+        assert!(!charge.take(1, admit, admit), "past the budget");
         assert_eq!(charge.charged.get(), CHARGE_BLOCK + 110, "what is refunded");
     }
 

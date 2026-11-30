@@ -386,6 +386,27 @@ impl<'a> Server<'a> {
         self.state().connection(session_id, Lookup::Verified)
     }
 
+    /// Whether this is the process's running server (`SwooleG.server`): a view kept
+    /// past the server's end (its object freed, or another server made since) is
+    /// not, and reads nothing of it.
+    #[must_use]
+    pub fn running(self) -> bool {
+        swoole_rs_corebase::swr_v1_core_server() == self.raw
+    }
+
+    /// The connection on `fd` while the server is [running](Self::running) and the
+    /// slot is still `session_id`'s, active: none once the server is not running,
+    /// once its tables are unmapped (their lookups find no slot), or once a close
+    /// freed the slot or an accept gave it to another session.
+    #[must_use]
+    pub fn session_at_while_running(self, fd: c_int, session_id: i64) -> Option<Connection<'a>> {
+        if !self.running() {
+            return None;
+        }
+        let conn = self.state().tables_ref().connection_at(fd)?;
+        (conn.is_active() && conn.session_id() == session_id).then_some(conn)
+    }
+
     /// `Server::get_connection_by_session_id(session_id)`: the session's slot,
     /// unverified.
     #[must_use]

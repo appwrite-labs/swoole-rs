@@ -1108,6 +1108,24 @@ mod tests {
         drop(recv);
     }
 
+    /// A view kept past its server's run (not the process's running server) reads
+    /// no connection, so a worker's refund at that point touches nothing.
+    #[test]
+    fn a_view_past_its_servers_run_reads_no_connection() {
+        let a = Accepted::new();
+        let serv = a.serv();
+        assert!(serv.verified(1).is_some(), "the session's slot is there");
+        assert!(
+            !serv.running(),
+            "but this is not the process's running server"
+        );
+        let fd = a.conn().fd();
+        assert!(
+            serv.session_at_while_running(fd, 1).is_none(),
+            "so nothing of it is read"
+        );
+    }
+
     #[test]
     fn close_closes_now_or_queues_behind_the_output() {
         let a = Accepted::new();
