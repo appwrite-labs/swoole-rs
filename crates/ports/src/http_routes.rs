@@ -73,9 +73,13 @@ pub(crate) struct Session<'a> {
 }
 
 impl Session<'_> {
-    /// `Server::dispatch_task` of `data` to the workers; whether it went.
+    /// `Server::dispatch_task` of `data` to the workers; whether it went. A refused
+    /// package of a session whose graceful close waits behind queued output (a GOAWAY
+    /// under TLS) is dropped, not a read error: that would abort the close and lose the
+    /// output. A refused dispatch ran no callback, so the connection is still the one read.
     pub(crate) fn task(self, data: swoole_rs_server::SendData<'_>) -> bool {
         swoole_rs_server::reactor_entry::dispatch_data(self.server, self.conn, data, self.port)
+            || self.conn.close_queued()
     }
 }
 
