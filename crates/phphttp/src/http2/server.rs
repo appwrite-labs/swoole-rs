@@ -1088,16 +1088,29 @@ pub(crate) fn on_receive(
     request: &mut RecvData<'_>,
 ) -> bool {
     let session_id = request.info().fd;
-    let session = SessionState::find(session_id).unwrap_or_else(|| {
+    let session = if let Some(session) = SessionState::find(session_id) {
+        session
+    } else {
         let default_ctx = Ctx::server_context(view, session_id);
         let max_body_size = swoole_rs_server::server_methods::package_max_length(view, conn.fd());
-        super::session::session_new(
+        let made = super::session::session_new(
             session_id,
             default_ctx,
             max_body_size,
             Box::new(|ctx: Ctx<'_>, _: Ctx<'_>| crate::http2_request(ctx)),
-        )
-    });
+        );
+        match made {
+            Ok(session) => session,
+            // Past the connection's memory budget: it is told why, and goes.
+            Err(default_ctx) => {
+                let ctx = default_ctx.ctx();
+                let calm = swoole_rs_http2::error_code::ENHANCE_YOUR_CALM;
+                _ = send(ctx, &goaway_frame(0, calm, b"memory budget"));
+                close(ctx);
+                return false;
+            }
+        }
+    };
     let zdata = swoole_rs_phpserver::php_swoole_get_recv_data(view, request);
     let data = zdata.bytes().unwrap_or_default();
     // The session stays alive until its frame is handled.
@@ -1269,7 +1282,20 @@ fn headers(
         return false;
     };
     let mut remaining = Ok(swoole_rs_http2::max_headers());
-    if new_stream && session.stream_count() > session.local(MAX_CONCURRENT_STREAMS) as usize {
+    if new_stream && stream.is_none() {
+        // Past the connection's memory budget, nothing of the stream was made. Its
+        // header block still decodes through END_HEADERS, for the HPACK table.
+        session.refuse_stream(stream_id);
+        if !reset(
+            session.default_ctx(),
+            stream_id,
+            swoole_rs_http2::error_code::REFUSED_STREAM,
+        ) {
+            close(session.default_ctx());
+            return false;
+        }
+    } else if new_stream && session.stream_count() > session.local(MAX_CONCURRENT_STREAMS) as usize
+    {
         // Decode refused streams through END_HEADERS to preserve the connection's HPACK table.
         remaining = Err(swoole_rs_http2::error_code::REFUSED_STREAM);
     } else if let Some(stream) = &stream
@@ -1580,12 +1606,26 @@ fn data(session: &Session, stream_id: u32, flags: u32, payload: &[u8]) -> bool {
     let Some(body) = unpadded(flags, payload) else {
         return abort_session(session, PROTOCOL_ERROR, b"invalid DATA padding");
     };
-    if !body.is_empty() && ctx.data_append(body, session.max_body_size).is_err() {
-        if !send_413(session, &stream) {
-            close(ctx);
-            return false;
+    if !body.is_empty() {
+        let charge = |more| stream.charge(more, "HTTP/2 request body");
+        match ctx.data_append(body, session.max_body_size, charge) {
+            Ok(()) => {}
+            Err(Some(_)) => {
+                if !send_413(session, &stream) {
+                    close(ctx);
+                    return false;
+                }
+                return reset_stream(session, &stream, swoole_rs_http2::error_code::NO_ERROR);
+            }
+            // Past the connection's memory budget.
+            Err(None) => {
+                return reset_stream(
+                    session,
+                    &stream,
+                    swoole_rs_http2::error_code::ENHANCE_YOUR_CALM,
+                );
+            }
         }
-        return reset_stream(session, &stream, swoole_rs_http2::error_code::NO_ERROR);
     }
     if !replenish(ctx, stream_id, &stream.local_window_size, initial) {
         return false;
@@ -1655,6 +1695,7 @@ fn parse_header(
         // new request, which cannot reuse a closed stream identifier.
         if stream.is_none()
             && stream_id <= session.last_stream_id.get()
+            && !session.refused(stream_id)
             && step.header.is_some_and(|(name, _)| name.starts_with(b":"))
         {
             break false;
@@ -1663,9 +1704,8 @@ fn parse_header(
             && let Some((name, value)) = step.header
             && let Ok(count) = session.remaining_headers.get()
         {
-            const ENHANCE_YOUR_CALM: u32 = 11;
             let remaining = if count == 0 {
-                Err(ENHANCE_YOUR_CALM)
+                Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
             } else if name.is_empty()
                 || (name.eq_ignore_ascii_case(b"te") && !value.eq_ignore_ascii_case(b"trailers"))
                 || (trailers && !valid_trailer(name, value))
@@ -1680,6 +1720,13 @@ fn parse_header(
                     break false;
                 }
                 Err(swoole_rs_http2::error_code::NO_ERROR)
+            } else if !stream.charge(
+                name.len() + value.len() + super::session::FIELD_OVERHEAD,
+                "HTTP/2 header",
+            ) {
+                // Past the connection's memory budget: the stream is reset with this
+                // at END_HEADERS.
+                Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
             } else {
                 if trailers {
                     crate::parse::edit(

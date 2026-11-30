@@ -950,6 +950,30 @@ mod tests {
             "pending bytes count"
         );
 
+        // What a worker holds for the connection (its HTTP/2 streams) counts too, and
+        // a worker's charge counts the bytes pending in workers.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        let budget = swoole_rs_corebase::buffer::Budget::new(14);
+        a.live.port().connection_max_memory.set(14);
+        a.conn().recv_queued_bytes().store(4, Relaxed);
+        assert!(
+            !a.conn().charge_worker(budget, 11),
+            "4 pending + 11 is over 14"
+        );
+        assert!(a.conn().charge_worker(budget, 6), "4 pending + 6 fits");
+        assert_eq!(a.conn().pending_bytes(), 10);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK, "10 + 4");
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "the worker's charge counts"
+        );
+        a.conn().refund_worker(6);
+        assert_eq!(a.conn().pending_bytes(), 4, "refunded");
+        a.conn().refund_worker(6);
+        assert_eq!(a.conn().pending_bytes(), 4, "never below what was charged");
+
         let a = Accepted::new();
         a.sock().edit(|s| s.direct_send = false);
         let request = swoole_rs_http::request_new();

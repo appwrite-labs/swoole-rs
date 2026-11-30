@@ -200,13 +200,34 @@ impl Ctx<'_> {
         Some(array.find(key)?.copy())
     }
 
-    /// Append one DATA payload within the session's request body limit.
-    fn data_append(mut self, payload: &[u8], limit: u32) -> Result<(), usize> {
-        self.state()
-            .request
-            .h2_data
-            .get_or_insert_with(|| Box::new(BoundedBytes::new(limit as usize, DATA_BUFFER_SIZE)))
-            .append(payload)
+    /// Append one DATA payload within the session's request body limit, each growth
+    /// of the body's buffer (its first allocation too) asking `charge` for the bytes
+    /// it adds first: the connection's memory budget (#5704).
+    ///
+    /// # Errors
+    /// `Some(limit)` past the body limit, `None` when `charge` refused; nothing is
+    /// appended either way.
+    fn data_append(
+        mut self,
+        payload: &[u8],
+        limit: u32,
+        mut charge: impl FnMut(usize) -> bool,
+    ) -> Result<(), Option<usize>> {
+        let request = &mut self.state().request;
+        if request.h2_data.is_none() {
+            let initial = DATA_BUFFER_SIZE.min(limit as usize);
+            if !charge(initial) {
+                return Err(None);
+            }
+            request.h2_data = Some(Box::new(BoundedBytes::new(
+                limit as usize,
+                DATA_BUFFER_SIZE,
+            )));
+        }
+        match request.h2_data.as_deref_mut() {
+            Some(data) => data.append_admitted(payload, charge),
+            None => Err(None),
+        }
     }
 
     /// `parse_multipart_data` over the whole body.

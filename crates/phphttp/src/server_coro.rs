@@ -1036,7 +1036,8 @@ fn http2(conn: &mut Connection, mut context: Ctx) -> Result<(), bailout::Bailout
     let max_body_size = conn.package_max_length().c_cast::<u32>();
     // The session holds the context, and its handler the server object.
     let this = conn.this.copy();
-    let session = crate::http2::session_new(
+    // A coroutine socket's session has no connection budget: it is always made.
+    let Ok(session) = crate::http2::session_new(
         fd,
         context.hold(),
         max_body_size,
@@ -1046,7 +1047,9 @@ fn http2(conn: &mut Connection, mut context: Ctx) -> Result<(), bailout::Bailout
             };
             http2_request(ctx, http1, server)
         }),
-    );
+    ) else {
+        return Ok(());
+    };
     loop {
         // The frame stays in the read buffer.
         if recv_packet(conn.socket, 0.0) <= Some(0) {

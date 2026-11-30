@@ -176,6 +176,7 @@ pub mod error_code {
     pub const STREAM_CLOSED: u32 = 5;
     pub const FRAME_SIZE_ERROR: u32 = 6;
     pub const REFUSED_STREAM: u32 = 7;
+    pub const ENHANCE_YOUR_CALM: u32 = 11;
 }
 
 /// The frame types this side sends (`SW_HTTP2_TYPE_*`).

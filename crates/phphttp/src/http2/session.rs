@@ -19,6 +19,102 @@ use swoole_rs_zend::bailout;
 
 pub(crate) type Session = Rc<SessionState>;
 
+/// What a server session holds beyond its streams, charged before it is made: the
+/// session and its connection context, the header decoder's field buffers at their
+/// limit, and its dynamic table with room for its entries' bookkeeping (#5704).
+pub(crate) const SESSION_FOOTPRINT: usize = size_of::<SessionState>()
+    + size_of::<crate::state::State>()
+    + 2 * MAX_DECODED_STRING
+    + 2 * 4096;
+/// What a stream holds before its headers: the stream and its context, with an
+/// estimate of the request and response objects and arrays the context makes.
+pub(crate) const STREAM_FOOTPRINT: usize =
+    size_of::<StreamState>() + size_of::<crate::state::State>() + 2048;
+/// What a decoded header field costs beyond its name and value: the strings'
+/// headers and its array bucket, as PHP holds them.
+pub(crate) const FIELD_OVERHEAD: usize = 80;
+/// What a stream charges ahead of its growth, so a request's header fields take
+/// their charge from the stream's credit, not one shared-counter update each. The
+/// credit counts as held: the budget sees at most this much more than allocated.
+const CHARGE_BLOCK: usize = 4096;
+
+/// A server connection's memory budget, which its worker charges for the HTTP/2
+/// state it holds (#5704): the server, the session the connection was, and its
+/// port's budget. A coroutine socket's session has none.
+#[derive(Clone, Copy)]
+pub(crate) struct Budgeted {
+    conn: swoole_rs_server::Connection<'static>,
+    session: i64,
+    budget: swoole_rs_corebase::buffer::Budget,
+}
+
+impl Budgeted {
+    /// The budget of the connection a server context answers, from its own port.
+    pub(crate) fn of(mut ctx: Ctx<'_>) -> Option<Self> {
+        let state = ctx.state();
+        if crate::context::co_socket(state) {
+            return None;
+        }
+        let server = crate::context::server(state);
+        let conn = server.verified(state.fd)?;
+        let budget = server.port_of_server_fd(conn.server_fd())?.budget();
+        Some(Self {
+            conn,
+            session: state.fd,
+            budget,
+        })
+    }
+
+    /// The connection, while its slot is still the session's: one a close freed, or
+    /// an accept reused for another session, answers none.
+    fn conn(self) -> Option<swoole_rs_server::Connection<'static>> {
+        (self.conn.session_id() == self.session && self.conn.is_active()).then_some(self.conn)
+    }
+
+    /// Whether the budget admits `more` bytes of `what` the worker is about to
+    /// hold; charged if so, else logged with the connection.
+    pub(crate) fn charge(self, more: usize, what: &str) -> bool {
+        if self.try_charge(more) {
+            return true;
+        }
+        self.refused(self.conn(), more, what);
+        false
+    }
+
+    /// [`Self::charge`] without the log: a charge ahead of need may be refused
+    /// where the need itself is not.
+    fn try_charge(self, more: usize) -> bool {
+        self.conn()
+            .is_some_and(|conn| conn.charge_worker(self.budget, more))
+    }
+
+    /// The worker lets `less` bytes it charged go, unless the connection is gone
+    /// (its record reset counts from zero again).
+    fn refund(self, less: usize) {
+        if less > 0
+            && let Some(conn) = self.conn()
+        {
+            conn.refund_worker(less);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refused(self, conn: Option<swoole_rs_server::Connection<'_>>, more: usize, what: &str) {
+        let fd = conn.map_or(-1, swoole_rs_server::Connection::fd);
+        let (session, limit) = (self.session, self.budget.limit());
+        swoole_rs_corebase::log::error_log(
+            swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
+            swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as core::ffi::c_int,
+            c"http2_server_budget",
+            format_args!(
+                "connection#{fd} (session#{session}) {what} of {more} bytes exceeds \
+                 connection_max_memory({limit})"
+            ),
+        );
+    }
+}
+
 /// Session fds and stream ids are small native counters, never peer-chosen
 /// hash keys: hash them by a multiply instead of `SipHash`.
 #[derive(Default)]
@@ -84,6 +180,20 @@ pub(crate) struct SessionState {
     /// The connection's context: frames that belong to no stream go out on it.
     default_ctx: Hold,
     handle: Handler,
+    /// The connection's budget, charged [`SESSION_FOOTPRINT`] for the session before
+    /// it was made, and refunded with it.
+    budget: Option<Budgeted>,
+    /// The last new stream the budget refused, whose header block is still
+    /// decoded (the HPACK table is the connection's) with no stream to hold it.
+    refused: Cell<u32>,
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget {
+            budget.refund(SESSION_FOOTPRINT);
+        }
+    }
 }
 
 /// `http2::Stream`.
@@ -106,6 +216,61 @@ pub(crate) struct StreamState {
     pub(crate) request_cid: Cell<i64>,
     pub(crate) header_sender: Cell<Option<swoole_rs_phpcoroutines::Coroutine>>,
     waiting: swoole_rs_phpcoroutines::Waiter,
+    /// The connection's budget, and what the stream has charged it: refunded when
+    /// the stream goes.
+    budget: Option<Budgeted>,
+    charge: Charge,
+}
+
+/// What a stream has charged its connection's budget, and the part of it charged
+/// ahead and not yet used.
+struct Charge {
+    charged: Cell<usize>,
+    credit: Cell<usize>,
+}
+
+impl Charge {
+    /// Whether `budget` admits `more` bytes of `what`: taken from the credit while it
+    /// lasts, then charged a block ahead (or just the need, when only that fits).
+    #[inline]
+    fn take(&self, budget: Option<Budgeted>, more: usize, what: &str) -> bool {
+        let credit = self.credit.get();
+        if more <= credit {
+            self.credit.set(credit - more);
+            return true;
+        }
+        self.take_ahead(budget, more, what)
+    }
+
+    /// [`Self::take`] past the credit.
+    #[cold]
+    #[inline(never)]
+    fn take_ahead(&self, budget: Option<Budgeted>, more: usize, what: &str) -> bool {
+        let Some(budget) = budget else {
+            return true;
+        };
+        let credit = self.credit.get();
+        let need = more - credit;
+        let block = need.max(CHARGE_BLOCK);
+        let block = if budget.try_charge(block) {
+            block
+        } else if budget.charge(need, what) {
+            need
+        } else {
+            return false;
+        };
+        self.charged.set(self.charged.get() + block);
+        self.credit.set(credit + block - more);
+        true
+    }
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget {
+            budget.refund(self.charge.charged.get());
+        }
+    }
 }
 
 thread_local! {
@@ -134,7 +299,13 @@ fn defaults() -> [u32; 6] {
 const INIT_WINDOW_SIZE: usize = 3;
 
 impl SessionState {
-    fn new(fd: i64, default_ctx: Hold, max_body_size: u32, handle: Handler) -> Self {
+    fn new(
+        fd: i64,
+        default_ctx: Hold,
+        max_body_size: u32,
+        handle: Handler,
+        budget: Option<Budgeted>,
+    ) -> Self {
         // The peer need not send every setting: start from the defaults.
         let local = defaults();
         Self {
@@ -158,7 +329,19 @@ impl SessionState {
             terminating: Cell::new(false),
             default_ctx,
             handle,
+            budget,
+            refused: Cell::new(0),
         }
+    }
+
+    /// The budget refused new stream `id`: its header block decodes without one.
+    pub(crate) fn refuse_stream(&self, id: u32) {
+        self.refused.set(id);
+    }
+
+    /// Whether new stream `id` was refused by the budget.
+    pub(crate) fn refused(&self, id: u32) -> bool {
+        id != 0 && self.refused.get() == id
     }
 
     pub(super) fn writing(&self, ctx: Ctx, action: impl FnOnce() -> bool) -> bool {
@@ -218,11 +401,24 @@ impl SessionState {
         self.local.get(field).copied().unwrap_or(0)
     }
 
-    /// `get_stream`, or `create_stream` when `create`.
+    /// `get_stream`, or `create_stream` when `create`: none when the connection's
+    /// budget can't admit a new stream, charged before anything of it is made.
     pub(crate) fn stream(&self, id: u32, create: bool) -> Option<Stream> {
         if !create {
             return self.streams.with_taken(|streams| streams.get(&id).cloned());
         }
+        // With a block of credit for its header fields when there is room for it.
+        let (charged, credit) = match self.budget {
+            // Without a budget (a coroutine socket's session), no charge ever runs out.
+            None => (0, usize::MAX),
+            Some(budget) if budget.try_charge(STREAM_FOOTPRINT + CHARGE_BLOCK) => {
+                (STREAM_FOOTPRINT + CHARGE_BLOCK, CHARGE_BLOCK)
+            }
+            Some(budget) if budget.charge(STREAM_FOOTPRINT, "HTTP/2 stream") => {
+                (STREAM_FOOTPRINT, 0)
+            }
+            Some(_) => return None,
+        };
         let hold = self.default_ctx().stream_context(self.fd, id);
         let stream = Rc::new(StreamState {
             hold,
@@ -236,6 +432,11 @@ impl SessionState {
             request_cid: Cell::default(),
             header_sender: Cell::default(),
             waiting: swoole_rs_phpcoroutines::Waiter::default(),
+            budget: self.budget,
+            charge: Charge {
+                charged: Cell::new(charged),
+                credit: Cell::new(credit),
+            },
         });
         let replaced = self
             .streams
@@ -277,6 +478,13 @@ impl StreamState {
         self.hold.ctx()
     }
 
+    /// Whether the connection's budget admits `more` bytes of `what` the stream is
+    /// about to hold; charged to the stream if so, until it goes.
+    #[inline]
+    pub(crate) fn charge(&self, more: usize, what: &str) -> bool {
+        self.charge.take(self.budget, more, what)
+    }
+
     /// Suspend the current coroutine until `wake` or `deadline`: false when it
     /// timed out or was canceled, with the last error saying which.
     pub(crate) fn wait(&self, deadline: swoole_rs_corebase::timer::Deadline) -> bool {
@@ -294,18 +502,34 @@ impl StreamState {
 }
 
 /// Create a connection's session once, retaining its context and request handler.
+/// A server connection's budget is charged [`SESSION_FOOTPRINT`] first.
+///
+/// # Errors
+/// `default_ctx` back, to refuse the connection on, when its budget can't admit it.
 pub(crate) fn session_new(
     fd: i64,
     default_ctx: Hold,
     max_body_size: u32,
     handle: Handler,
-) -> Session {
+) -> Result<Session, Hold> {
     if let Some(session) = SessionState::find(fd) {
-        return session;
+        return Ok(session);
     }
-    let session = Rc::new(SessionState::new(fd, default_ctx, max_body_size, handle));
+    let budget = Budgeted::of(default_ctx.ctx());
+    if let Some(budget) = budget
+        && !budget.charge(SESSION_FOOTPRINT, "HTTP/2 session")
+    {
+        return Err(default_ctx);
+    }
+    let session = Rc::new(SessionState::new(
+        fd,
+        default_ctx,
+        max_body_size,
+        handle,
+        budget,
+    ));
     with_sessions(|sessions| sessions.insert(fd, session.clone()));
-    session
+    Ok(session)
 }
 
 /// `swoole_http2_server_session_free`: forget connection `fd`'s session,
@@ -347,6 +571,85 @@ pub(crate) fn release_sessions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker charges the connection through its own session's slot: past the
+    /// budget nothing is charged, and once an accept gave the slot to another
+    /// session, a refund leaves the successor's charges alone.
+    #[test]
+    fn the_budget_charges_its_own_session_only() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let record: &'static swoole_rs_server::ConnectionRecord = Box::leak(Box::default());
+        record.active.store(true, Relaxed);
+        let conn = swoole_rs_server::Connection::from(record);
+        conn.set_session_id(5);
+        let budget = Budgeted {
+            conn,
+            session: 5,
+            budget: swoole_rs_corebase::buffer::Budget::new(1000),
+        };
+        assert!(budget.charge(600, "test"), "within the budget");
+        assert_eq!(conn.pending_bytes(), 600, "held for the connection");
+        assert!(!budget.charge(500, "test"), "past it");
+        assert_eq!(conn.pending_bytes(), 600, "nothing more charged");
+        budget.refund(600);
+        assert_eq!(conn.pending_bytes(), 0, "refunded");
+
+        assert!(budget.charge(300, "test"));
+        // The connection closed, and an accept gave its slot to session 9.
+        conn.set_session_id(9);
+        let successor = Budgeted {
+            session: 9,
+            ..budget
+        };
+        assert!(successor.charge(100, "test"));
+        budget.refund(300);
+        assert_eq!(
+            conn.pending_bytes(),
+            400,
+            "the first session's refund leaves the successor's charge"
+        );
+        assert!(!budget.charge(1, "test"), "and it charges no more");
+    }
+
+    /// A stream's growth takes the credit it charged ahead first, then charges the
+    /// connection a block ahead, or only what it needs when only that fits.
+    #[test]
+    fn a_stream_charges_ahead_and_spends_its_credit() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let record: &'static swoole_rs_server::ConnectionRecord = Box::leak(Box::default());
+        record.active.store(true, Relaxed);
+        let conn = swoole_rs_server::Connection::from(record);
+        conn.set_session_id(3);
+        let budget = Some(Budgeted {
+            conn,
+            session: 3,
+            budget: swoole_rs_corebase::buffer::Budget::new(4096 + 110),
+        });
+        let charge = Charge {
+            charged: Cell::new(0),
+            credit: Cell::new(0),
+        };
+        assert!(charge.take(budget, 10, "test"), "a block ahead");
+        assert_eq!(
+            (charge.charged.get(), charge.credit.get()),
+            (CHARGE_BLOCK, CHARGE_BLOCK - 10)
+        );
+        assert_eq!(
+            conn.pending_bytes(),
+            CHARGE_BLOCK,
+            "the block counts as held"
+        );
+        assert!(charge.take(budget, 100, "test"), "from the credit");
+        assert_eq!(conn.pending_bytes(), CHARGE_BLOCK, "nothing more charged");
+        assert!(
+            charge.take(budget, CHARGE_BLOCK, "test"),
+            "past the credit, only the need fits"
+        );
+        assert_eq!(conn.pending_bytes(), CHARGE_BLOCK + 110);
+        assert_eq!(charge.credit.get(), 0);
+        assert!(!charge.take(budget, 1, "test"), "past the budget");
+        assert_eq!(charge.charged.get(), CHARGE_BLOCK + 110, "what is refunded");
+    }
 
     #[test]
     fn a_session_starts_from_the_default_settings() {

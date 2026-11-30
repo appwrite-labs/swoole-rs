@@ -67,6 +67,10 @@ pub struct ConnectionRecord {
     /// Explicit receive pause, independent of the queued-byte throttle timer.
     recv_paused: Cell<bool>,
     pub recv_queued_bytes: AtomicU32,
+    /// What the connection's workers hold for it (its HTTP/2 streams, their header
+    /// and body state), charged by the worker that holds them and refunded as they
+    /// go: in the shared table, so the reactor's admissions count it too (#5704).
+    worker_held: AtomicU32,
     pub send_queued_bytes: Cell<u32>,
     pub waiting_time: Cell<u16>,
     pub local_port: Cell<u16>,
@@ -151,6 +155,7 @@ impl ConnectionRecord {
         self.reactor_id.set(0);
         self.close_errno.set(0);
         self.recv_queued_bytes.store(0, Relaxed);
+        self.worker_held.store(0, Relaxed);
         self.send_queued_bytes.set(0);
         self.waiting_time.set(0);
         self.local_port.set(0);
@@ -631,13 +636,46 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// The bytes dispatched to workers and not yet consumed (`recv_queued_bytes`),
-    /// which the connection holds outside its socket: what each admission against its
-    /// budget counts beside the socket's own (#5704).
+    /// What the connection holds outside its socket: the bytes dispatched to workers
+    /// and not yet consumed (`recv_queued_bytes`), and what its workers hold for it.
+    /// Each admission against its budget counts it beside the socket's own (#5704).
     #[inline]
     #[must_use]
     pub fn pending_bytes(self) -> usize {
         self.record.recv_queued_bytes.load(Relaxed) as usize
+            + self.record.worker_held.load(Relaxed) as usize
+    }
+
+    /// Whether `budget` admits `more` bytes a worker holds for the connection beside
+    /// what it already holds outside its socket; if so, the charge is made, and the
+    /// worker [refunds](Self::refund_worker) it when it lets them go. Relaxed: the
+    /// count publishes no other memory, and each change is one atomic step, so it
+    /// stays exact; a concurrent charge seen late errs by at most that charge.
+    #[must_use]
+    pub fn charge_worker(self, budget: swoole_rs_corebase::buffer::Budget, more: usize) -> bool {
+        let Ok(more) = u32::try_from(more) else {
+            return false;
+        };
+        let queued = self.record.recv_queued_bytes.load(Relaxed) as usize;
+        self.record
+            .worker_held
+            .try_update(Relaxed, Relaxed, |held| {
+                budget
+                    .admits(held as usize + queued, more as usize)
+                    .then(|| held.checked_add(more))
+                    .flatten()
+            })
+            .is_ok()
+    }
+
+    /// A worker lets `less` bytes it charged for the connection go.
+    pub fn refund_worker(self, less: usize) {
+        let less = u32::try_from(less).unwrap_or(u32::MAX);
+        // A reset record starts from zero: never below it.
+        _ = self
+            .record
+            .worker_held
+            .try_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(less)));
     }
 
     /// `Server::store_pipe_fd`: a pipe end's slot names its pipe, which nothing reads
