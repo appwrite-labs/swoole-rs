@@ -190,23 +190,13 @@ impl PortData {
 
 pub(crate) static PORT: CustomClass<PortData> = CustomClass::new();
 
-/// `getSocket()` of a bound port: a `Socket` over a duplicate of its
-/// descriptor, kept alive by an extra reference as upstream's
-/// `php_swoole_convert_to_socket`; false if `dup` fails. Registered only when
-/// Swoole was built with ext/sockets. `port` is a live `ListenPort`.
+/// Return a Socket that owns a duplicate of the bound port's descriptor.
 pub(crate) fn socket(port: swoole_rs_server::view::Port<'_>, call: &Call) {
     let fd = port.fd();
     let Ok(fd) = swoole_rs_corebase::sys::dup(fd) else {
         return call.set_bool(false);
     };
-    let socket = swoole_rs_phpswoole::socket_create(fd).0;
-    // The reference upstream's `sw_zval_dup` leaks.
-    #[expect(
-        clippy::mem_forget,
-        reason = "the reference upstream's sw_zval_dup leaks"
-    )]
-    std::mem::forget(socket.copy());
-    call.set_owned(socket);
+    call.set_owned(swoole_rs_phpswoole::socket_create(fd).0);
 }
 
 /// A new Port object bound to `port`, one of the ports of its server `serv`.

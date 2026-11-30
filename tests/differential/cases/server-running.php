@@ -25,6 +25,8 @@ $server->on('receive', function ($server, $fd, $reactor, $data) {
     s('heartbeat.close', fn() => $server->heartbeat(true));
     // Only with ext/sockets.
     if (method_exists($server->ports[0], 'getSocket')) {
+        s('server.getSocket.released', fn() => WeakReference::create($server->getSocket())->get() === null);
+        s('port.getSocket.released', fn() => WeakReference::create($server->ports[0]->getSocket())->get() === null);
         s('port.getSocket', fn() => get_class($server->ports[0]->getSocket()));
     }
     $server->shutdown();
