@@ -2200,7 +2200,13 @@ impl<H: PoolHost> Pool<'_, H> {
     /// `ProcessPool::push_message(msg)`: the `EventData` with `head` and `data` into
     /// the message box, then wake the master.
     fn push_event(&mut self, head: &DataHead, data: &[u8]) -> bool {
-        if self.p.message_box().is_null() || data.len() > self.h.event_size() - EVENT_DATA {
+        if self.p.message_box().is_null() {
+            return false;
+        }
+        if data.len() > self.h.event_size() - EVENT_DATA {
+            crate::log::set_last_error(
+                swoole_rs_error::ErrorCode::SW_ERROR_INVALID_PARAMS as c_int,
+            );
             return false;
         }
         let head = DataHead {
@@ -2213,13 +2219,6 @@ impl<H: PoolHost> Pool<'_, H> {
 
     /// `ProcessPool::push_message(type, data, length)`.
     fn push(&mut self, kind: u8, data: &[u8]) -> bool {
-        if self.p.message_box().is_null() {
-            return false;
-        }
-        assert!(
-            data.len() < self.h.event_size() - EVENT_DATA,
-            "the message fits in EventData"
-        );
         let head = DataHead {
             kind,
             ..DataHead::default()
@@ -3094,6 +3093,20 @@ mod tests {
         pool.h.answers.insert(Op::BoxPush, -1);
         assert!(!pool.push(1, b"ab"));
         assert_eq!(ops(&pool), [Op::BoxPush]);
+
+        let capacity = pool.h.event_size() - EVENT_DATA;
+        let data = vec![0; capacity + 1];
+        assert!(!pool.push(1, &data[..capacity]));
+        assert_eq!(
+            pool.h.log.last(),
+            Some(&(Op::BoxPush, pool.h.event_size() as u64))
+        );
+        assert!(!pool.push(1, &data));
+        assert_eq!(
+            crate::log::last_error(),
+            swoole_rs_error::ErrorCode::SW_ERROR_INVALID_PARAMS as c_int
+        );
+        assert_eq!(ops(&pool), [Op::BoxPush, Op::BoxPush]);
     }
 
     #[test]
