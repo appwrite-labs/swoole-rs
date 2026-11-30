@@ -53,7 +53,10 @@ impl Array {
         } else {
             Item::store(value)
         };
-        if bailout::pending() || !swoole_rs_zend::host::exception().is_null() {
+        if bailout::pending()
+            || crate::host::deferred()
+            || !swoole_rs_zend::host::exception().is_null()
+        {
             return false;
         }
         self.write().push(item);

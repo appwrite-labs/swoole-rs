@@ -48,14 +48,21 @@ pub fn barrier_minit(minit: &Minit) {
     );
 }
 
-/// A Barrier stored in a container, by reference; `None` for other objects.
-/// Upstream shares an unconstructed one's null resource; reading it back
-/// gives an unconstructed Barrier.
+/// A Barrier stored in a container, by reference; `None` for other objects. An
+/// unconstructed one is Swoole's fatal error (v6.3.0's
+/// `php_swoole_thread_barrier_cast` checks it), stored as nothing.
 pub(crate) fn shared(value: &ZValue) -> Option<Item> {
     let barrier = value.custom::<BarrierObject>()?;
+    let Some(barrier) = barrier.0.get() else {
+        crate::host::defer(crate::host::Pending::Unconstructed { list: true });
+        return Some(Item {
+            kind: Kind::Undef,
+            value: Value::Bare,
+        });
+    };
     Some(Item {
         kind: Kind::Barrier,
-        value: Value::Barrier(barrier.0.get().cloned()),
+        value: Value::Barrier(Some(Arc::clone(barrier))),
     })
 }
 

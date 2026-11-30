@@ -29,6 +29,11 @@ def main():
                     early=run_isolated(engine.command(witness,'unconstructed',kind),timeout=30)
                     text=early.stdout+early.stderr
                     row['values'].setdefault('unconstructed',{})[kind]=[early.returncode!=0,'must call constructor first' in text,'survived' in text]
+                # Sharing one through a container (v6.3.0's php_swoole_thread_*_cast): fatal too.
+                for kind in ('Swoole\\Thread\\Lock','Swoole\\Thread\\Atomic','Swoole\\Thread\\Atomic\\Long','Swoole\\Thread\\Barrier'):
+                    early=run_isolated(engine.command(witness,'unconstructed',kind,'store'),timeout=30)
+                    text=early.stdout+early.stderr
+                    row['values'].setdefault('unconstructed_store',{})[kind]=[early.returncode!=0,'must call constructor first' in text,'survived' in text]
             if a.require_zts and not row['zts_exercised']:row['detail']='Required actual ZTS workers unavailable';continue
             row['status']='passed'
         rows=report['results'];values=[r.get('values') for r in rows]

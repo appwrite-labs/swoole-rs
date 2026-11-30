@@ -118,6 +118,12 @@ pub(crate) fn defer(pending: Pending) {
     });
 }
 
+/// Whether a fatal error is waiting for [`finish`]: upstream raised it where it
+/// arose, so nothing after that point ran.
+pub(crate) fn deferred() -> bool {
+    PENDING.with(|cell| cell.get().is_some())
+}
+
 /// The fatal "must call constructor first": Swoole's for an `ArrayList` (or a
 /// Barrier), PHP's for a Map or Queue. Neither returns.
 pub(crate) fn unconstructed(list: bool) {

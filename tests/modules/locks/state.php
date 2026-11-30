@@ -11,12 +11,19 @@ if (PHP_ZTS && class_exists('Swoole\Thread')) {
     }
 }
 if (PHP_ZTS && class_exists('Swoole\Thread\Atomic') && ($argv[1] ?? '') === 'unconstructed') {
-    // A method on an object whose constructor has not set it up yet: the float's
-    // deprecation runs this handler while the constructor parses its argument.
-    set_error_handler(function () {
+    // An object whose constructor has not set it up yet: the float's deprecation runs
+    // this handler while the constructor parses its argument. `call` calls a method on
+    // it, `store` shares it through a Thread\Map.
+    $action = $argv[3] ?? 'call';
+    set_error_handler(function () use ($action) {
         foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT) as $frame) {
             if (($frame['function'] ?? '') === '__construct' && isset($frame['object'])) {
-                $frame['object']->get();
+                if ($action === 'store') {
+                    $map = new Swoole\Thread\Map();
+                    $map['shared'] = $frame['object'];
+                } else {
+                    $frame['object']->get();
+                }
                 echo "survived\n";
             }
         }
