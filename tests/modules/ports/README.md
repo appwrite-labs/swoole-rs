@@ -36,6 +36,12 @@ swoole-rs-ports --all-features server_protocols`). The rest of server.cpp is
 
 `tools/dev.py` registers most of these as `ports-*` phases.
 
+### Lifetimes
+
+`ports-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build)
+runs `lifetimes/ports_array.php`: a `Swoole\Server\Port` lives as long as its
+Server, whatever PHP writes to `$server->ports`, in base and process mode.
+
 ### Event catalog and `getCallback` against the pin
 
 `catalog.rs` (the `catalog` test of `swoole-rs-ports`, in the `ports-unit` phase) is the
