@@ -248,7 +248,7 @@ fn add(call: &Call) {
     let socket = EventSocket::new(fd, FD_USER);
     if !socket.add(events_of(events)) {
         fatal_warning(c"swoole_event_add failed");
-        socket.free(false);
+        socket.free(true);
         call.set_bool(false);
         return;
     }
