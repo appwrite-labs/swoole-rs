@@ -10,6 +10,21 @@ if (PHP_ZTS && class_exists('Swoole\Thread')) {
         exit(0);
     }
 }
+if (PHP_ZTS && class_exists('Swoole\Thread\Atomic') && ($argv[1] ?? '') === 'unconstructed') {
+    // A method on an object whose constructor has not set it up yet: the float's
+    // deprecation runs this handler while the constructor parses its argument.
+    set_error_handler(function () {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT) as $frame) {
+            if (($frame['function'] ?? '') === '__construct' && isset($frame['object'])) {
+                $frame['object']->get();
+                echo "survived\n";
+            }
+        }
+        return true;
+    });
+    new ($argv[2])(1.5);
+    exit(0);
+}
 function atomic_values($class): array {
     $a = new $class(-1);
     $values = [$a->get(), $a->add(), $a->sub(), $a->cmpset(-1, 123), $a->get()];
