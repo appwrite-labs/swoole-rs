@@ -16,6 +16,7 @@ use swoole_rs_zend::{E_ERROR, Zvals, bailout};
 pub(crate) struct Stats {
     pub(crate) event_num: i64,
     pub(crate) signal_listener_num: i64,
+    pub(crate) aio_activity: swoole_rs_corebase::ossupport::PoolActivity,
     pub(crate) aio_task_num: i64,
     pub(crate) aio_worker_num: i64,
     pub(crate) aio_idle_worker_num: i64,
@@ -231,6 +232,7 @@ pub(crate) fn stats(stats: &mut Stats) {
     iouring_stats(stats);
     if let Some((tasks, workers, queued)) = swoole_rs_corebase::offload::threads::stats() {
         let count = |n| i64::try_from(n).unwrap_or(i64::MAX);
+        stats.aio_activity = swoole_rs_corebase::offload::threads::pool_activity();
         stats.aio_task_num = count(tasks);
         stats.aio_worker_num = count(workers);
         stats.aio_idle_worker_num = count(swoole_rs_corebase::offload::threads::idle_worker_num());

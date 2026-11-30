@@ -83,6 +83,21 @@ struct State {
     queue: VecDeque<(usize, Instant)>,
 }
 
+/// Lifetime counters for the process-wide asynchronous worker pool.
+#[derive(Clone, Copy, Default)]
+pub struct PoolActivity {
+    pub peak: usize,
+    pub created: usize,
+    pub released: usize,
+    pub scale_ups: usize,
+}
+
+#[derive(Default)]
+struct Workers {
+    handles: HashMap<usize, JoinHandle<()>>,
+    activity: PoolActivity,
+}
+
 pub struct Pool {
     config: Config,
     hooks: PoolHooks,
@@ -92,7 +107,7 @@ pub struct Pool {
     closing: AtomicUsize,
     task_id: AtomicUsize,
     next_key: AtomicUsize,
-    threads: Mutex<HashMap<usize, JoinHandle<()>>>,
+    threads: Mutex<Workers>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,7 +128,7 @@ impl Pool {
             closing: AtomicUsize::new(0),
             task_id: AtomicUsize::new(0),
             next_key: AtomicUsize::new(0),
-            threads: Mutex::new(HashMap::new()),
+            threads: Mutex::default(),
         }
     }
 
@@ -134,7 +149,7 @@ impl Pool {
             state.running = false;
         }
         self.ready.notify_all();
-        let threads = std::mem::take(&mut *lock(&self.threads));
+        let threads = std::mem::take(&mut lock(&self.threads).handles);
         // Workers never unwind: a panicking native hook aborts at the FFI edge.
         for (_, thread) in threads {
             drop(thread.join());
@@ -156,7 +171,9 @@ impl Pool {
                 .spawn(move || self.work(core, key))
         });
         if let Ok(thread) = spawned {
-            threads.insert(key, thread);
+            threads.handles.insert(key, thread);
+            threads.activity.created += 1;
+            threads.activity.peak = threads.activity.peak.max(threads.handles.len());
         } else {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             (self.hooks.spawn_failed)();
@@ -164,7 +181,7 @@ impl Pool {
     }
 
     fn schedule(&'static self, state: &State) {
-        let threads = lock(&self.threads).len();
+        let mut threads = lock(&self.threads);
         let age = state
             .queue
             .front()
@@ -172,11 +189,13 @@ impl Pool {
         let n = expand(
             self.waiting.load(Ordering::SeqCst),
             state.queue.len(),
-            threads,
+            threads.handles.len(),
             self.config.workers,
             self.config.wait,
             age,
         );
+        threads.activity.scale_ups += usize::from(n > 0);
+        drop(threads);
         for _ in 0..n {
             self.spawn(false);
         }
@@ -236,7 +255,10 @@ impl Pool {
 
     /// Joins a retired worker; false if it is not (or no longer) registered.
     pub fn join(&self, key: usize) -> bool {
-        let thread = lock(&self.threads).remove(&key);
+        let mut threads = lock(&self.threads);
+        let thread = threads.handles.remove(&key);
+        threads.activity.released += usize::from(thread.is_some());
+        drop(threads);
         thread.is_some_and(|thread| thread.join().is_ok())
     }
 }
@@ -284,7 +306,12 @@ impl Pool {
 
     #[must_use]
     pub fn worker_num(&self) -> usize {
-        lock(&self.threads).len()
+        lock(&self.threads).handles.len()
+    }
+
+    #[must_use]
+    pub(crate) fn activity(&self) -> PoolActivity {
+        lock(&self.threads).activity
     }
 
     #[must_use]
@@ -451,6 +478,11 @@ mod tests {
             pool.worker_num() == 1
         });
         assert!(!pool.join(usize::MAX), "unknown workers are reported");
+        let activity = pool.activity();
+        assert_eq!(activity.created, 4);
+        assert_eq!(activity.peak, 4);
+        assert_eq!(activity.released, 3);
+        assert!((1..=3).contains(&activity.scale_ups));
         assert_eq!(pool.queue_size(), 0, "the queue drains");
 
         // A second reference keeps the pool alive; the last one shuts it down.
@@ -459,9 +491,7 @@ mod tests {
         assert_eq!(second.worker_num(), 1, "another reference keeps it running");
         second.release();
         assert!(
-            SHARED
-                .get()
-                .is_some_and(|pool| lock(&pool.threads).is_empty()),
+            SHARED.get().is_some_and(|pool| pool.worker_num() == 0),
             "shutdown joins every worker"
         );
 
@@ -470,6 +500,11 @@ mod tests {
         let pool = Pool::acquire(HOOKS, 0, 0, 0, 0.0, 0.0);
         assert_eq!(pool.task_id(), 0, "task ids restart");
         assert_eq!(pool.worker_num(), 1, "the original core size is kept");
+        assert_eq!(
+            pool.activity().created,
+            5,
+            "restart creates a new core worker"
+        );
         pool.dispatch(99);
         until(|| EXECUTED.load(Ordering::SeqCst) == 41);
         pool.release();

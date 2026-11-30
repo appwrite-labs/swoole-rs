@@ -27,7 +27,7 @@ pub use system::{
 mod msg_queue;
 pub use msg_queue::QueueRecord;
 mod pool;
-pub use pool::{Pool, PoolHooks, complete as pool_complete};
+pub use pool::{Pool, PoolActivity, PoolHooks, complete as pool_complete};
 
 #[cfg(test)]
 mod isolated_process {

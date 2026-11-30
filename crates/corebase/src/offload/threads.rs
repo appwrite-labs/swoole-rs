@@ -330,6 +330,14 @@ pub fn stats() -> Option<(usize, usize, usize)> {
     })
 }
 
+/// Pool lifecycle counters, including previous runs in the same process.
+#[must_use]
+pub fn pool_activity() -> crate::ossupport::PoolActivity {
+    with_current(|threads| threads.pool.map(Pool::activity))
+        .flatten()
+        .unwrap_or_default()
+}
+
 /// Workers available to take a queued task, or zero before the AIO pool starts.
 #[must_use]
 pub fn idle_worker_num() -> usize {
