@@ -24,7 +24,7 @@ use swoole_rs_corebase::{
     swr_v1_core_set_iouring_entries, swr_v1_core_set_iouring_flag, swr_v1_core_set_iouring_workers,
     swr_v1_core_set_wait_signal,
 };
-use swoole_rs_zend::{Array, Call, E_ERROR, E_WARNING, Value, bailout, handlers, report};
+use swoole_rs_zend::{Array, Call, E_WARNING, Value, bailout, handlers, report};
 
 /// `SW_ERROR_OPERATION_NOT_SUPPORT` and `SW_ERROR_DNSLOOKUP_RESOLVE_FAILED`.
 const OPERATION_NOT_SUPPORT: i32 =
@@ -141,11 +141,7 @@ fn async_set(call: &Call) {
         return;
     }
     if !swoole_rs_corebase::reactor::thread_reactor().is_null() {
-        // E_ERROR bails out: upstream goes no further.
-        fatal_error(
-            E_ERROR,
-            c"eventLoop has already been created. unable to change settings",
-        );
+        options::invalid_setting(c"eventLoop has already been created. unable to change settings");
         return;
     }
     let Ok(options) = swoole_rs_phpstubs::swoole::parse_swoole_async_set(call) else {
