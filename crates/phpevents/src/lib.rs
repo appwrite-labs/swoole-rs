@@ -510,7 +510,6 @@ fn cycle(call: &Call) {
         }
         event_api::swoole_event_cycle(before, None);
     } else {
-        event_api::swoole_event_cycle(before, None);
         let callback = callable(zcallback, None, false);
         if bailout::pending() {
             return;
