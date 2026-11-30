@@ -82,10 +82,12 @@ pub(crate) fn run_entry(
     let status = thread.request(&file, internal, path.as_deref(), start.argc, &mut start);
     request::stdio_close();
     drop(file);
-    left(status.0);
-    thread.leave();
     swoole_rs_corebase::swoole_thread_clean(false);
+    thread.leave();
     THREADS.fetch_sub(1, Ordering::SeqCst);
+    // Published only after RSHUTDOWN and TSRM cleanup (v6.3.0): an owner that sees
+    // the thread gone may rely on its resources being released.
+    left(status.0);
 }
 
 impl Steps for Start<'_> {
