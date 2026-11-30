@@ -55,7 +55,7 @@ impl SocketFields {
         for (bit, call) in [
             (1, "GETFL"),
             (2, "SETFL, opts"),
-            (4, "GETFL"),
+            (4, "GETFD"),
             (8, "SETFD, opts"),
         ] {
             if result.warnings & bit != 0 {

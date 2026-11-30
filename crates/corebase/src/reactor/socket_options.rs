@@ -40,18 +40,17 @@ fn fcntl(fd: c_int, command: c_int, argument: Option<c_int>) -> std::io::Result<
 }
 
 /// Read one descriptor flag word, set or clear `bit`, write it back. Bit 0 of the
-/// warnings is the read failing (upstream warns and continues with -1), bit 1 the write.
+/// warnings is the read failing, which fails the call before any write (v6.3.0), bit 1
+/// the write.
 fn update(fd: c_int, get: c_int, set: c_int, bit: c_int, on: bool) -> (bool, u32) {
-    let mut warnings = 0;
-    let mut flags = fcntl(fd, get, None).unwrap_or_else(|_| {
-        warnings |= 1;
-        -1
-    });
-    flags = if on { flags | bit } else { flags & !bit };
+    let Ok(flags) = fcntl(fd, get, None) else {
+        return (false, 1);
+    };
+    let flags = if on { flags | bit } else { flags & !bit };
     if fcntl(fd, set, Some(flags)).is_err() {
-        return (false, warnings | 2);
+        return (false, 2);
     }
-    (true, warnings)
+    (true, 0)
 }
 
 /// What a descriptor option call did, for the caller's logging.
@@ -260,13 +259,22 @@ mod tests {
             "cloexec untouched"
         );
         close(fd);
-        // -1, not the closed fd: a parallel test may reuse that number.
+        // -1, not the closed fd: a parallel test may reuse that number. A failed read
+        // fails the call before any write (v6.3.0 `_fcntl_set_option`).
         let closed = swr_v1_socket_fd_option(-1, Some(true), Some(true));
         assert_eq!(
             closed,
             SocketOptionResult {
                 ok: false,
-                warnings: 3
+                warnings: 1
+            }
+        );
+        let closed = swr_v1_socket_fd_option(-1, None, Some(true));
+        assert_eq!(
+            closed,
+            SocketOptionResult {
+                ok: false,
+                warnings: 4
             }
         );
     }
