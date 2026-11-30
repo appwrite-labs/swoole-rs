@@ -125,6 +125,12 @@ pub fn swr_cpp_buffer_length(this: &OutputQueue) -> u32 {
     this.stats().0
 }
 
+/// [`crate::buffer::Buffer::held`]: queued bytes and sendfile request footprints.
+#[must_use]
+pub fn swr_cpp_buffer_held(this: &OutputQueue) -> usize {
+    this.with(|queue| queue.held())
+}
+
 /// `count()`: queued entries.
 #[must_use]
 pub fn swr_cpp_buffer_count(this: &OutputQueue) -> usize {
@@ -329,11 +335,13 @@ mod tests {
         {
             let buffer = new_buffer(4);
             let request = Box::new(Request(Rc::clone(&destroyed)));
-            assert_eq!(buffer.with(|queue| queue.push_file(request)), Ok(()));
+            assert_eq!(buffer.with(|queue| queue.push_file(request, 40)), Ok(()));
             swr_cpp_buffer_typed_close(&buffer);
             assert_eq!(swr_cpp_buffer_count(&buffer), 2);
             assert_eq!(swr_cpp_buffer_length(&buffer), 0);
+            assert_eq!(swr_cpp_buffer_held(&buffer), 40, "the request is held");
             swr_cpp_buffer_pop(&buffer);
+            assert_eq!(swr_cpp_buffer_held(&buffer), 0, "and refunded when popped");
             assert_eq!(*destroyed.borrow(), [EntryKind::Sendfile]);
             assert_eq!(swr_cpp_buffer_typed_front(&buffer).kind, EntryKind::Close);
         }

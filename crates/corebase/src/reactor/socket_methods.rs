@@ -492,6 +492,16 @@ impl SocketFields {
         self.recv_buffer.get_or_insert(recv);
     }
 
+    /// The bytes the socket holds for its peer, which its connection's
+    /// [`Budget`](crate::buffer::Budget) is charged: its kept receive buffer's
+    /// allocation and its queued output, sendfile requests included.
+    #[inline]
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let recv = self.recv_buffer.as_deref().map_or(0, |recv| recv.size());
+        recv + self.held_output()
+    }
+
     /// Watches the socket's receives for `idle` seconds of quiet: the read timeout and
     /// `timer` as the receive idle timer.
     #[inline]

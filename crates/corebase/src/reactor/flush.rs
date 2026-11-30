@@ -93,7 +93,7 @@ mod tests {
             match kind {
                 EntryKind::Close => swr_cpp_buffer_typed_close(buffer),
                 EntryKind::Sendfile => {
-                    let status = buffer.with(|queue| queue.push_file(Box::new(())));
+                    let status = buffer.with(|queue| queue.push_file(Box::new(()), 0));
                     assert_eq!(status, Ok(()));
                 }
                 EntryKind::Data => buffer.append(b"x"),

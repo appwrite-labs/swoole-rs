@@ -79,6 +79,37 @@ impl BoundedBytes {
     }
 }
 
+/// A connection's memory budget (#5704): the most bytes the buffers its peer can
+/// grow hold together, each under its own limit too. A buffer that counts its own
+/// bytes is charged by reading that count when it grows, so it is refunded when it
+/// drains or is freed, and no path can leak a charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget(u32);
+
+impl Budget {
+    /// `connection_max_memory`'s default, 1 GiB: past the most any upstream PHPT has
+    /// one connection hold, a 300 MiB `package_max_length` with a 256 MiB
+    /// `socket_buffer_size`.
+    pub const DEFAULT: Self = Self(1 << 30);
+
+    #[must_use]
+    pub const fn new(limit: u32) -> Self {
+        Self(limit)
+    }
+
+    #[must_use]
+    pub const fn limit(self) -> u32 {
+        self.0
+    }
+
+    /// Whether `more` bytes fit beside the `held` ones.
+    #[inline]
+    #[must_use]
+    pub const fn admits(self, held: usize, more: usize) -> bool {
+        more <= (self.0 as usize).saturating_sub(held)
+    }
+}
+
 impl AsRef<[u8]> for BoundedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
@@ -114,6 +145,9 @@ pub struct Buffer {
     recycled_bytes: usize,
     chunk_size: u32,
     length: u32,
+    /// The queued sendfile requests' footprints, which `length` doesn't count: what a
+    /// connection's [`Budget`] is charged for them until each is popped.
+    token_bytes: usize,
     cursor: typed::Cursor,
 }
 
@@ -172,6 +206,7 @@ impl Buffer {
                 chunk_size
             },
             length: 0,
+            token_bytes: 0,
             cursor: typed::Cursor::default(),
         }
     }
@@ -216,6 +251,14 @@ impl Buffer {
     #[must_use]
     pub fn stats(&self) -> (u32, usize) {
         (self.length, self.entries.len())
+    }
+
+    /// The memory the queue holds for its peer: queued bytes and the footprints of
+    /// queued sendfile requests.
+    #[inline]
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.length as usize + self.token_bytes
     }
 
     /// Whether it still holds a native token, which it may not be dropped with.
@@ -323,7 +366,7 @@ mod tests {
         /// Queues `request` as a sendfile request: its address, and the status.
         pub(super) fn push(&self, request: Box<u32>) -> (*mut c_void, Result<(), Error>) {
             let token = ptr::from_ref(&*request).cast_mut().cast();
-            (token, self.queue().push_file(request))
+            (token, self.queue().push_file(request, 0))
         }
         pub(super) fn appendv(&self, parts: &[&[u8]], offset: i64) -> Result<(), Error> {
             self.queue().appendv(parts.iter().copied(), offset)
