@@ -381,6 +381,7 @@ impl Session<'_> {
 /// A read on `own` frees its HTTP request (dispatched, or its connection closed):
 /// the charge comes off `own`, the read's own socket, which a callback closing the
 /// connection can't hand to a successor the way it hands the slot.
+#[inline]
 pub fn free_http_request(
     own: swoole_rs_corebase::reactor::Socket<'_>,
     request: Option<Box<swoole_rs_http::HttpRequest>>,
@@ -621,6 +622,7 @@ impl<'a> Connection<'a> {
     /// unless `own` left the reactor. A callback may have closed the connection and an
     /// accept given the slot to a successor; then the request is freed and its charge
     /// comes off `own`, not off whatever socket the slot holds now.
+    #[inline]
     pub fn settle_http_request(
         self,
         own: swoole_rs_corebase::reactor::Socket<'_>,
