@@ -147,15 +147,19 @@ def worker_leak_check(php, env, timeout):
 
 
 def origin(report):
-    """'upstream' when the first repository code a report names is upstream's reference build
-    (target/upstream, which swoole.so never compiles), 'notice' for a file with no error in it
-    (ASan's note on a coroutine stack switch), else 'ours'. PHP's own frames are skipped."""
+    """'upstream' when the first repository code a report names is upstream's: its reference build
+    (target/upstream, which swoole.so never compiles) or the oracle's copies of its source, which
+    crates/oracle/build.rs writes to its OUT_DIR as `*_upstream.*`. 'notice' for a file with no
+    error in it (ASan's note on a coroutine stack switch), else 'ours'. PHP's own frames are
+    skipped."""
     if 'ERROR: ' not in report and 'runtime error' not in report:
         return 'notice'
     for line in report.splitlines():
         for path in line.split(str(ROOT) + '/')[1:]:
             if not path.startswith('target/asan/php/'):
-                return 'upstream' if path.startswith('target/upstream/') else 'ours'
+                file = Path(path.split(':')[0])
+                copied = file.parent.name == 'out' and file.stem.endswith('_upstream')
+                return 'upstream' if path.startswith('target/upstream/') or copied else 'ours'
     return 'ours'
 
 
