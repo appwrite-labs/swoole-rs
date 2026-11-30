@@ -52,19 +52,24 @@ use crate::sys::errno;
 pub(crate) use crate::sys::set_errno;
 
 /// `Socket::wait_for`'s loop around `mode`'s progress rule on the bytes `hooks`
-/// holds, waiting for `event` up to `timeout_ms` (no limit unless positive;
-/// the elapsed time since the start is subtracted on every wait, as upstream does).
+/// holds, waiting for `event` up to `timeout_ms` (no limit unless positive): an
+/// absolute deadline that bounds every wait and the ENOBUFS backoff (v6.3.0).
 /// Returns the bytes moved, or None with the last error and errno set.
 pub fn swr_v1_socket_sync(
     hooks: &mut impl SyncEffects,
     mode: SyncMode,
     flags: c_int,
     event: crate::reactor::Events,
-    mut timeout_ms: c_int,
+    timeout_ms: c_int,
 ) -> Option<usize> {
-    // Upstream reads the clock only for a timeout to count down; the loop returns
-    // once it is spent, so `began` is set exactly while `timeout_ms` is positive.
-    let began = (timeout_ms > 0).then(Instant::now);
+    // Upstream reads the clock only for a timeout to count down.
+    let deadline = (timeout_ms > 0)
+        .then(|| Instant::now() + Duration::from_millis(timeout_ms.unsigned_abs().into()));
+    let timed_out = |hooks: &mut _| {
+        SyncEffects::set_last_error(hooks, libc::ETIMEDOUT);
+        set_errno(libc::ETIMEDOUT);
+        None
+    };
     hooks.prepare();
     let mut bytes: usize = 0;
     let call_flags = if mode == SyncMode::Recv {
@@ -104,27 +109,32 @@ pub fn swr_v1_socket_sync(
             Step::Ready => return Some(bytes),
             Step::Continue => {
                 if hooks.take_nobufs() {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return timed_out(hooks);
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
             }
         }
+        // Each wait gets what is left of the deadline, in whole milliseconds.
+        let wait_ms = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return timed_out(hooks);
+                }
+                remaining.as_millis().c_cast::<c_int>()
+            }
+            None => timeout_ms,
+        };
         let events = hooks.events(event);
         if let Err(error) =
-            crate::reactor::fd_wait(hooks.fd(), events, timeout_ms, hooks.dont_restart())
+            crate::reactor::fd_wait(hooks.fd(), events, wait_ms, hooks.dont_restart())
         {
             hooks.set_last_error(error.last_error());
             set_errno(error.errno());
             return None;
-        }
-        if let Some(began) = began {
-            let elapsed = began.elapsed().as_millis().c_cast::<c_int>();
-            timeout_ms -= elapsed;
-            if timeout_ms <= 0 {
-                hooks.set_last_error(libc::ETIMEDOUT);
-                set_errno(libc::ETIMEDOUT);
-                return None;
-            }
         }
     }
 }
@@ -309,6 +319,73 @@ mod tests {
             LAST_ERROR.with(|last| *last.borrow()),
             crate::reactor::socket_io::POLL_TIMEOUT
         );
+        // SAFETY: closes the pair this test opened.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    /// v6.3.0's core-test `socket.recv_sync_waitall_deadline`: the bytes of a
+    /// `MSG_WAITALL` receive come apart, and one deadline covers every wait, so the
+    /// receive completes. Twice upstream's timings, for a loaded runner: bytes at 200,
+    /// 380 and 560 ms of a 700 ms wait. Subtracting the time since the start after
+    /// each wait (v6.2.6) left 500 - 380 = 120 ms after the second byte, ending at
+    /// 500 ms.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no AF_UNIX sockets")]
+    fn one_deadline_covers_every_wait() {
+        thread_local! {
+            static READ_FD: std::cell::Cell<c_int> = const { std::cell::Cell::new(-1) };
+        }
+        fn recv_some(left: usize, _: c_int) -> Option<usize> {
+            let mut buffer = [0_u8; 8];
+            // SAFETY: `buffer` holds the at most 8 bytes asked for.
+            let received = unsafe {
+                libc::recv(
+                    READ_FD.with(std::cell::Cell::get),
+                    buffer.as_mut_ptr().cast(),
+                    left.min(buffer.len()),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            usize::try_from(received).ok()
+        }
+        fn readable() -> i16 {
+            libc::POLLIN
+        }
+        let mut fds = [0; 2];
+        // SAFETY: `fds` receives the pair.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        READ_FD.with(|fd| fd.set(fds[0]));
+        let writer = fds[1];
+        let start = Instant::now();
+        let sender = std::thread::spawn(move || {
+            for at in [200, 380, 560] {
+                let due = start + Duration::from_millis(at);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                // SAFETY: one byte from a live buffer to the pair's other end.
+                assert_eq!(unsafe { libc::send(writer, b"x".as_ptr().cast(), 1, 0) }, 1);
+            }
+        });
+        let mut nobufs = false;
+        let mut hooks = SyncHooks {
+            events: readable,
+            left: 3,
+            ..hooks(fds[0], &mut nobufs, recv_some)
+        };
+        let result = swr_v1_socket_sync(
+            &mut hooks,
+            SyncMode::Recv,
+            libc::MSG_WAITALL,
+            crate::reactor::Events::from_bits(1),
+            700,
+        );
+        sender.join().unwrap();
+        assert_eq!(result, Some(3), "after {:?}", start.elapsed());
         // SAFETY: closes the pair this test opened.
         unsafe {
             libc::close(fds[0]);
