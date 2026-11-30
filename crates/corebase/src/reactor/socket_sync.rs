@@ -407,6 +407,70 @@ mod tests {
         }
     }
 
+    /// An EINTR under a deadline retries with what is left of it, not the whole
+    /// timeout: interrupted at 100 and 180 ms of a 200 ms wait, the call ends near
+    /// 200 ms. Re-polling for the original 200 ms after each interrupt ended near 380.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no signals")]
+    fn an_interrupted_wait_keeps_the_deadline() {
+        extern "C" fn ignore(_: c_int) {}
+        fn again(_: usize, _: c_int) -> Option<usize> {
+            set_errno(libc::EAGAIN);
+            None
+        }
+        fn readable() -> i16 {
+            libc::POLLIN
+        }
+        // SAFETY: a no-op handler without SA_RESTART, so the signal interrupts poll.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as libc::sighandler_t;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let mut fds = [0; 2];
+        // SAFETY: `fds` receives the pair; nothing is written, so the wait never ends early.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: this thread's own id.
+        let waiter = unsafe { libc::pthread_self() };
+        let start = Instant::now();
+        let interrupter = std::thread::spawn(move || {
+            for at in [100, 180] {
+                let due = start + Duration::from_millis(at);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                // SAFETY: the waiting thread outlives this one, which it joins.
+                unsafe { libc::pthread_kill(waiter, libc::SIGUSR1) };
+            }
+        });
+        let mut nobufs = false;
+        let mut hooks = SyncHooks {
+            events: readable,
+            left: 4,
+            ..hooks(fds[0], &mut nobufs, again)
+        };
+        let result = swr_v1_socket_sync(
+            &mut hooks,
+            SyncMode::Once,
+            0,
+            crate::reactor::Events::from_bits(1),
+            200,
+        );
+        let elapsed = start.elapsed();
+        interrupter.join().unwrap();
+        assert_eq!(result, None);
+        assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+        // SAFETY: closes the pair this test opened.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
     /// Each wait asks for the descriptor again, as upstream's `wait_event` reads
     /// `this->fd`: a signal handler an earlier wait dispatched may have swapped it.
     #[test]
