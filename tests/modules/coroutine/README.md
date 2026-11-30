@@ -13,8 +13,10 @@ case binary with the crates and system.py's static libswoole.a (the pin's thirdp
 
 | Upstream TEST | Rust case |
 | --- | --- |
-| `coroutine_base.<name>`, all 26 (`create` through `c_api`) | `coroutine_base.<name>` |
+| `coroutine_base.<name>`, all but `outer_timeout_removes_wait_timer` (27 of 28, `create` through `c_api`) | `coroutine_base.<name>` |
 | `coroutine_async_file.async_file` | `coroutine_async_file.async_file`: `AsyncFile` left the build (nothing called it), so the case makes the hooked call each member made, with the TEST's inputs and expected values |
+
+`outer_timeout_removes_wait_timer` checks that a wait's own timer is deleted when another timer ends the wait first, through `Coroutine::resume_on_timeout`. Nothing here has that entry point: the only timed-out resume is the wait's own timer (`scheduler::until`'s `timed_out`, by cid), so that case has nothing to run against.
 
 The facade's getters are field reads over crates/corebase/src/coroutine's record, its operations
 crates/corebase/src/coroutine's `suspend`, `resume`, `cancel` and
