@@ -162,7 +162,7 @@ impl<'a> Read<'a> {
     #[inline(always)]
     fn framed(&mut self, mode: Mode, packages: impl Packages) -> bool {
         let socket = self.socket;
-        let owner = crate::framing_recv::PortSource(self.port);
+        let owner = crate::framing_recv::PortSource(self.port, self.conn);
         let initial = self.framing_flags.take();
         let buffer = self.buffer();
         framing_recv::receive(socket, owner, buffer, mode, packages, initial) != Status::Err
@@ -245,10 +245,16 @@ impl Connection for Read<'_> {
             Framing::Redis => {
                 let session = self.session();
                 let max_length = self.port.protocol.get().package_max_length;
+                let (port, conn, socket) = (self.port, self.conn, self.socket);
+                let origin = swoole_rs_clients::resp_recv::ORIGIN;
+                let admits = move |size| {
+                    let id = conn.session_id();
+                    crate::framing_recv::admits_growth(port, id, socket, 0, size, origin)
+                };
                 let buffer = self.buffer();
                 // A redis port's `onPackage` is `dispatch_task`.
                 let dispatch = |data: swoole_rs_server::SendData<'_>| session.task(data);
-                crate::resp_recv::recv_packet(max_length, session.socket, buffer, dispatch)
+                crate::resp_recv::recv_packet(max_length, session.socket, buffer, dispatch, admits)
             }
         }
     }
@@ -383,9 +389,22 @@ impl Connection for Read<'_> {
         self.buffer().reduce(offset.cast_signed());
     }
 
-    fn extend(&mut self, size: u64) {
-        self.buffer()
-            .extend(usize::try_from(size).unwrap_or(usize::MAX));
+    fn extend(&mut self, size: u64) -> bool {
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        // An upload's body grows beside the receive buffer, which then counts too.
+        let upload = self
+            .request
+            .as_deref_mut()
+            .and_then(HttpRequest::body)
+            .is_some();
+        let beside = if upload { self.recv.size() } else { 0 };
+        let (port, session) = (self.port, self.conn.session_id());
+        let origin = c"ListenPort::readable_callback_http";
+        if !crate::framing_recv::admits_growth(port, session, self.socket, beside, size, origin) {
+            return false;
+        }
+        self.buffer().extend(size);
+        true
     }
 
     #[inline]

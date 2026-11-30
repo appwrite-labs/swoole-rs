@@ -28,8 +28,9 @@ pub trait RespConnection {
     fn view(&mut self) -> (&[u8], usize, &mut RespRequest);
     /// `buffer->offset = offset`.
     fn set_offset(&mut self, offset: i64);
-    /// `buffer->extend(size)`.
-    fn extend(&mut self, size: usize);
+    /// `buffer->extend(size)`, unless the connection's memory budget refuses it (and
+    /// logs why): whether it grew.
+    fn extend(&mut self, size: usize) -> bool;
     /// `protocol->onPackage` of the whole content.
     fn dispatch(&mut self) -> Dispatched;
     /// `buffer->clear()`, after a dispatch.
@@ -69,8 +70,9 @@ pub fn recv_packet(c: &mut impl RespConnection, maximum: u32, page: usize) -> bo
         match action {
             RespAction::ReadAgain => {
                 let grown = resp_extend_size(length, size, maximum, page);
-                if grown != 0 {
-                    c.extend(grown);
+                // Past the connection's memory budget it closes, as past `maximum`.
+                if grown != 0 && !c.extend(grown) {
+                    return false;
                 }
             }
             RespAction::Wait => return true,
@@ -116,6 +118,8 @@ mod tests {
         offset: i64,
         request: RespRequest,
         packages: Vec<Vec<u8>>,
+        /// The most the connection's memory budget lets the buffer grow to.
+        budget: usize,
     }
 
     impl RespConnection for Script {
@@ -139,8 +143,12 @@ mod tests {
             self.offset = offset;
         }
 
-        fn extend(&mut self, size: usize) {
+        fn extend(&mut self, size: usize) -> bool {
+            if size > self.budget {
+                return false;
+            }
             self.size = size;
+            true
         }
 
         fn dispatch(&mut self) -> Dispatched {
@@ -155,7 +163,17 @@ mod tests {
     }
 
     fn run(reads: &[&[u8]], size: usize, maximum: u32) -> (Vec<bool>, Script) {
+        run_within(reads, size, maximum, usize::MAX)
+    }
+
+    fn run_within(
+        reads: &[&[u8]],
+        size: usize,
+        maximum: u32,
+        budget: usize,
+    ) -> (Vec<bool>, Script) {
         let mut script = Script {
+            budget,
             reads: reads.iter().map(|r| r.to_vec()).collect(),
             content: Vec::new(),
             size,
@@ -190,6 +208,13 @@ mod tests {
         assert_eq!(script.packages, [command.to_vec()]);
         let (results, _) = run(&[command], 16, 32);
         assert_eq!(results, [false]);
+        let (results, script) = run_within(&[command], 16, 1024, 32);
+        assert_eq!(
+            results,
+            [false],
+            "under the package limit, past the budget: closed"
+        );
+        assert_eq!(script.packages, Vec::<Vec<u8>>::new(), "nothing dispatched");
         let (results, _) = run(&[b"?bad\r\n"], 16, 32);
         assert_eq!(results, [true]);
         let (results, _) = run(&[b"*bad\r\n"], 16, 32);
