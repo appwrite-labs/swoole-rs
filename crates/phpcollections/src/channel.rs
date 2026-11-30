@@ -178,11 +178,12 @@ fn push(call: &Call) {
         return;
     };
     let Some(data) = call.value(1) else { return };
-    match queue.push(data.copy(), deadline) {
+    // Copied once there is room (v6.3.0: `wait_push`, then `ZVAL_COPY`): a blocked
+    // producer holds no extra reference to its value.
+    match queue.push_with(|| data.copy(), deadline) {
         Ok(()) => call.set_bool(true),
-        Err((value, error)) => {
+        Err(error) => {
             set_error(call, error.into());
-            drop(value);
             call.set_bool(false);
         }
     }

@@ -90,6 +90,22 @@ impl<T> Queue<T> {
         chan::push(&self.0, &mut php, value, deadline).map_err(|value| (value, self.stats().error))
     }
 
+    /// [`Queue::push`] of the value `make` returns once there is room, as v6.3.0's
+    /// `wait_push` then `ZVAL_COPY`: nothing is made before the wait or on failure.
+    /// # Errors
+    /// The queue's error, as for [`Queue::push`].
+    pub fn push_with(self, make: impl FnOnce() -> T, deadline: Deadline) -> Result<(), i32> {
+        let Some(mut php) = Php::current() else {
+            return Err(self.stats().error);
+        };
+        // A coroutine that never resumes retains this frame and its queue.
+        if chan::push_with(&self.0, &mut php, make, deadline) {
+            Ok(())
+        } else {
+            Err(self.stats().error)
+        }
+    }
+
     /// `Channel::pop`: the oldest value, waiting until `deadline` for one.
     /// # Errors
     /// The queue's error: it is closed and empty, or the wait timed out or was

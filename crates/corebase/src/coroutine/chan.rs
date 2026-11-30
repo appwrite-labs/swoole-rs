@@ -219,20 +219,57 @@ pub fn pop<T, F: Effects>(
 /// error set, when it fails. After the final resume the channel is not touched.
 /// # Errors
 /// `data`, not queued: the channel is closed, or the wait timed out or was canceled.
+#[inline]
 pub fn push<T, F: Effects>(
     ch: &UnsafeCell<Channel<T, F::Waiter>>,
     fx: &mut F,
     data: T,
     deadline: Deadline,
 ) -> Result<(), T> {
+    if !reserve(ch, fx, deadline) {
+        return Err(data);
+    }
+    deliver(ch, fx, data);
+    Ok(())
+}
+
+/// [`push`] of the item `make` returns once there is room (`wait_push`, then
+/// `push_data`): nothing is made before the wait, and nothing on failure. False,
+/// with the error set, when the channel is closed or the wait timed out or was
+/// canceled.
+#[inline]
+pub fn push_with<T, F: Effects>(
+    ch: &UnsafeCell<Channel<T, F::Waiter>>,
+    fx: &mut F,
+    make: impl FnOnce() -> T,
+    deadline: Deadline,
+) -> bool {
+    if !reserve(ch, fx, deadline) {
+        return false;
+    }
+    deliver(ch, fx, make());
+    true
+}
+
+/// `wait_push`: whether a producer may push now, waiting until `deadline` for room;
+/// false with the error set when the channel is closed or the wait failed.
+#[inline]
+fn reserve<T, F: Effects>(
+    ch: &UnsafeCell<Channel<T, F::Waiter>>,
+    fx: &mut F,
+    deadline: Deadline,
+) -> bool {
     let (closed, wait_first) = with(ch, |c| (c.closed, c.is_full() || !c.producers.is_empty()));
     if closed {
         with(ch, |c| c.error = Some(Error::Closed));
-        return Err(data);
+        return false;
     }
-    if wait_first && wait(ch, fx, Role::Producer, deadline).is_err() {
-        return Err(data);
-    }
+    !(wait_first && wait(ch, fx, Role::Producer, deadline).is_err())
+}
+
+/// `push_data`: queue `data` and wake the first waiting consumer.
+#[inline]
+fn deliver<T, F: Effects>(ch: &UnsafeCell<Channel<T, F::Waiter>>, fx: &mut F, data: T) {
     let consumer = with(ch, |c| {
         c.data.push_back(data);
         c.consumers.pop_front()
@@ -240,7 +277,6 @@ pub fn push<T, F: Effects>(
     if let Some(co) = consumer {
         fx.resume(co);
     }
-    Ok(())
 }
 
 /// `Channel::close`: wakes producers, then consumers.
