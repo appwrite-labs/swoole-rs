@@ -187,14 +187,14 @@ mod tests {
         buffer.with(|queue| queue.appendv(parts.iter().copied(), offset))
     }
 
-    /// `length` bytes of address space no read is allowed in: input an append must
-    /// skip or refuse without reading.
-    struct Unreadable(*mut libc::c_void, usize);
-    impl Unreadable {
+    /// `length` bytes of readable address space nothing has touched, so no memory backs
+    /// it yet: input an append must skip or refuse, not copy.
+    struct Untouched(*mut libc::c_void, usize);
+    impl Untouched {
         fn new(length: usize) -> Self {
             let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
             let start =
-                unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_NONE, flags, -1, 0) };
+                unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, flags, -1, 0) };
             assert_ne!(start, libc::MAP_FAILED);
             Self(start, length)
         }
@@ -202,7 +202,7 @@ mod tests {
             unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) }
         }
     }
-    impl Drop for Unreadable {
+    impl Drop for Untouched {
         fn drop(&mut self) {
             assert_eq!(unsafe { libc::munmap(self.0, self.1) }, 0);
         }
@@ -338,12 +338,12 @@ mod tests {
     /// `TEST(buffer, length_overflow_is_rejected_before_reading_input)`. No slice is
     /// `SIZE_MAX` long, so that vector goes to the length check the appends start with.
     #[test]
-    #[cfg_attr(miri, ignore = "Miri has no PROT_NONE mapping")]
+    #[cfg_attr(miri, ignore = "Miri has no mmap")]
     fn length_overflow_is_rejected_before_reading_input() {
         let buffer = new_buffer(4);
         buffer.append(b"keep");
         let front = swr_cpp_buffer_typed_front(&buffer).data;
-        let input = Unreadable::new(u32::MAX as usize);
+        let input = Untouched::new(u32::MAX as usize);
 
         assert_eq!(
             buffer.with(|queue| queue.append(input.bytes())),
@@ -374,11 +374,11 @@ mod tests {
     /// `TEST(buffer, skipped_prefix_does_not_count_toward_buffer_limit)`.
     #[test]
     #[cfg(target_pointer_width = "64")]
-    #[cfg_attr(miri, ignore = "Miri has no PROT_NONE mapping")]
+    #[cfg_attr(miri, ignore = "Miri has no mmap")]
     fn skipped_prefix_does_not_count_toward_buffer_limit() {
         let tail = b"tail";
         let prefix_length = u32::MAX as usize + 64;
-        let prefix = Unreadable::new(prefix_length);
+        let prefix = Untouched::new(prefix_length);
         let buffer = new_buffer(3);
         buffer.append_from(
             &[prefix.bytes(), tail],
