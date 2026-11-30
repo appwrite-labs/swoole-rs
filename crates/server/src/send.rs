@@ -957,11 +957,15 @@ mod tests {
         let budget = swoole_rs_corebase::buffer::Budget::new(14);
         a.live.port().connection_max_memory.set(14);
         a.conn().recv_queued_bytes().store(4, Relaxed);
+        let session = a.conn().session_id();
         assert!(
-            !a.conn().charge_worker(budget, 11),
+            !a.conn().charge_worker(session, budget, 11),
             "4 pending + 11 is over 14"
         );
-        assert!(a.conn().charge_worker(budget, 6), "4 pending + 6 fits");
+        assert!(
+            a.conn().charge_worker(session, budget, 6),
+            "4 pending + 6 fits"
+        );
         assert_eq!(a.conn().pending_bytes(), 10);
         assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK, "10 + 4");
         assert_eq!(
@@ -969,10 +973,29 @@ mod tests {
             SW_ERR,
             "the worker's charge counts"
         );
-        a.conn().refund_worker(6);
+        a.conn().refund_worker(session, 6);
         assert_eq!(a.conn().pending_bytes(), 4, "refunded");
-        a.conn().refund_worker(6);
+        a.conn().refund_worker(session, 6);
         assert_eq!(a.conn().pending_bytes(), 4, "never below what was charged");
+
+        // The connection closed and an accept gave its slot to the next session: a
+        // worker still holding the first session's charge changes nothing of it.
+        let conn = a.conn();
+        assert!(conn.charge_worker(session, budget, 6));
+        conn.recv_queued_bytes().store(0, Relaxed);
+        conn.open_session(session + 1);
+        assert_eq!(conn.pending_bytes(), 0, "the successor holds nothing");
+        assert!(conn.charge_worker(session + 1, budget, 3));
+        conn.refund_worker(session, 6);
+        assert!(
+            !conn.charge_worker(session, budget, 1),
+            "a stale charge fails"
+        );
+        assert_eq!(
+            conn.pending_bytes(),
+            3,
+            "the stale refund and charge left the successor's count"
+        );
 
         let a = Accepted::new();
         a.sock().edit(|s| s.direct_send = false);

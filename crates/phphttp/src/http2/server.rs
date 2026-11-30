@@ -1337,6 +1337,7 @@ fn header_block(
         return true;
     }
     session.header_stream_id.set(0);
+    session.end_header_block();
     let Some(stream) = stream else {
         // Even after reset, indexing in this block affects subsequent streams.
         return true;

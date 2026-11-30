@@ -2,7 +2,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use swoole_rs_corebase::constants::SocketTypeCode;
@@ -31,6 +31,36 @@ const _: () = assert!(
         && align_of::<AtomicU8>() == align_of::<WebSocketStatus>(),
     "the WebSocket status keeps its byte"
 );
+
+/// `ConnectionRecord::worker_held`'s word: the low 32 bits of the session it
+/// counts for, then the count. A slot's session ids differ in those bits unless
+/// 2^32 accepts of the server came between them, while one worker still held a
+/// charge: a stream would have to outlive four billion connections.
+struct WorkerHeld;
+
+impl WorkerHeld {
+    /// A reset slot's: session 0, nothing held.
+    const EMPTY: u64 = 0;
+
+    /// The low 32 bits of `session_id`, which name it in the word.
+    fn tag(session_id: libc::c_long) -> u64 {
+        session_id.cast_unsigned() & u64::from(u32::MAX)
+    }
+
+    fn pack(session_id: libc::c_long, count: u32) -> u64 {
+        (Self::tag(session_id) << 32) | u64::from(count)
+    }
+
+    /// The count, whichever session it is for.
+    fn count(packed: u64) -> u32 {
+        u32::try_from(packed & u64::from(u32::MAX)).unwrap_or(u32::MAX)
+    }
+
+    /// The count, if `packed` is `session_id`'s.
+    fn of(packed: u64, session_id: libc::c_long) -> Option<u32> {
+        (packed >> 32 == Self::tag(session_id)).then(|| Self::count(packed))
+    }
+}
 
 /// A connection-table slot's record.
 #[derive(Default)]
@@ -70,7 +100,9 @@ pub struct ConnectionRecord {
     /// What the connection's workers hold for it (its HTTP/2 streams, their header
     /// and body state), charged by the worker that holds them and refunded as they
     /// go: in the shared table, so the reactor's admissions count it too (#5704).
-    worker_held: AtomicU32,
+    /// Packed with the session it counts for ([`WorkerHeld`]): a charge or refund
+    /// for another session changes nothing.
+    worker_held: AtomicU64,
     pub send_queued_bytes: Cell<u32>,
     pub waiting_time: Cell<u16>,
     pub local_port: Cell<u16>,
@@ -155,7 +187,7 @@ impl ConnectionRecord {
         self.reactor_id.set(0);
         self.close_errno.set(0);
         self.recv_queued_bytes.store(0, Relaxed);
-        self.worker_held.store(0, Relaxed);
+        self.worker_held.store(WorkerHeld::EMPTY, Relaxed);
         self.send_queued_bytes.set(0);
         self.waiting_time.set(0);
         self.local_port.set(0);
@@ -643,39 +675,61 @@ impl<'a> Connection<'a> {
     #[must_use]
     pub fn pending_bytes(self) -> usize {
         self.record.recv_queued_bytes.load(Relaxed) as usize
-            + self.record.worker_held.load(Relaxed) as usize
+            + WorkerHeld::count(self.record.worker_held.load(Relaxed)) as usize
     }
 
-    /// Whether `budget` admits `more` bytes a worker holds for the connection beside
-    /// what it already holds outside its socket; if so, the charge is made, and the
-    /// worker [refunds](Self::refund_worker) it when it lets them go. Relaxed: the
-    /// count publishes no other memory, and each change is one atomic step, so it
-    /// stays exact; a concurrent charge seen late errs by at most that charge.
+    /// `session_id`'s connection from now on: its session, and nothing its workers
+    /// hold for it yet. A charge or refund for an earlier session of the slot fails.
+    pub fn open_session(self, session_id: libc::c_long) {
+        self.record.session_id.set(session_id);
+        self.record
+            .worker_held
+            .store(WorkerHeld::pack(session_id, 0), Relaxed);
+    }
+
+    /// Whether `budget` admits `more` bytes a worker holds for `session_id`'s
+    /// connection beside what it already holds outside its socket; if so, the charge
+    /// is made, and the worker [refunds](Self::refund_worker) it when it lets them go.
+    /// Only while the slot is still that session's, in the same atomic step: a close
+    /// and an accept of the slot for another session in between make it fail.
+    ///
+    /// Relaxed: the count publishes no other memory, and each change is one atomic
+    /// step, so it stays exact; a concurrent charge seen late errs by at most that
+    /// charge.
     #[must_use]
-    pub fn charge_worker(self, budget: swoole_rs_corebase::buffer::Budget, more: usize) -> bool {
+    pub fn charge_worker(
+        self,
+        session_id: libc::c_long,
+        budget: swoole_rs_corebase::buffer::Budget,
+        more: usize,
+    ) -> bool {
         let Ok(more) = u32::try_from(more) else {
             return false;
         };
         let queued = self.record.recv_queued_bytes.load(Relaxed) as usize;
         self.record
             .worker_held
-            .try_update(Relaxed, Relaxed, |held| {
+            .try_update(Relaxed, Relaxed, |packed| {
+                let held = WorkerHeld::of(packed, session_id)?;
                 budget
                     .admits(held as usize + queued, more as usize)
-                    .then(|| held.checked_add(more))
+                    .then(|| Some(WorkerHeld::pack(session_id, held.checked_add(more)?)))
                     .flatten()
             })
             .is_ok()
     }
 
-    /// A worker lets `less` bytes it charged for the connection go.
-    pub fn refund_worker(self, less: usize) {
+    /// A worker lets `less` bytes it charged for `session_id`'s connection go:
+    /// nothing when the slot is another session's now, whose count starts from zero.
+    pub fn refund_worker(self, session_id: libc::c_long, less: usize) {
         let less = u32::try_from(less).unwrap_or(u32::MAX);
-        // A reset record starts from zero: never below it.
         _ = self
             .record
             .worker_held
-            .try_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(less)));
+            .try_update(Relaxed, Relaxed, |packed| {
+                let held = WorkerHeld::of(packed, session_id)?;
+                Some(WorkerHeld::pack(session_id, held.saturating_sub(less)))
+            });
     }
 
     /// `Server::store_pipe_fd`: a pipe end's slot names its pipe, which nothing reads

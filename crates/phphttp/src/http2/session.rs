@@ -89,7 +89,7 @@ impl Budgeted {
     /// where the need itself is not.
     fn try_charge(self, more: usize) -> bool {
         self.conn()
-            .is_some_and(|conn| conn.charge_worker(self.budget, more))
+            .is_some_and(|conn| conn.charge_worker(self.session, self.budget, more))
     }
 
     /// The worker lets `less` bytes it charged go, unless the connection is gone
@@ -98,7 +98,7 @@ impl Budgeted {
         if less > 0
             && let Some(conn) = self.conn()
         {
-            conn.refund_worker(less);
+            conn.refund_worker(self.session, less);
         }
     }
 
@@ -356,9 +356,16 @@ impl SessionState {
         self.refused.set(id);
     }
 
-    /// Whether new stream `id` was refused by the budget.
+    /// Whether new stream `id` was refused by the budget, while its header block is
+    /// still being decoded.
     pub(crate) fn refused(&self, id: u32) -> bool {
         id != 0 && self.refused.get() == id
+    }
+
+    /// The header block in progress ended: a refused stream's exemption ends with it,
+    /// so a later HEADERS frame on that stream is handled as on any closed stream.
+    pub(crate) fn end_header_block(&self) {
+        self.refused.set(0);
     }
 
     pub(super) fn writing(&self, ctx: Ctx, action: impl FnOnce() -> bool) -> bool {

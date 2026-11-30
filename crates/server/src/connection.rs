@@ -174,7 +174,7 @@ pub fn add<'a>(
         return Err(sock);
     }
     gs.session_round.store(session_id, Relaxed);
-    conn.set_session_id(session_id);
+    conn.open_session(session_id);
     let buffer_size = ls.socket_buffer_size.get().cast_unsigned();
     let socket = sock.socket();
     socket.edit(|s| {
