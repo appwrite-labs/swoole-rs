@@ -69,6 +69,11 @@ Swoole\Coroutine\run(function () use ($coLock, &$events) {
         }
     });
     Swoole\Coroutine::sleep(0.005);
+    // The second lock() nested: only the second unlock() releases.
+    if (!$coLock->unlock()) {
+        throw new RuntimeException('Owner failed to leave its nested lock');
+    }
+    Swoole\Coroutine::sleep(0.005);
     $events[] = 'release';
     if (!$coLock->unlock()) {
         throw new RuntimeException('Owner failed to release');
@@ -115,7 +120,7 @@ foreach ([false, true] as $shared) {
             $observations['coroutine_object'][] = $lock->errCode;
         });
         if (!Swoole\Coroutine::cancel($cid)) throw new RuntimeException('Contender cancellation failed');
-        if (!$lock->lock(LOCK_EX | LOCK_NB) || !$lock->unlock() || !$lock->unlock()) {
+        if (!$lock->lock(LOCK_EX | LOCK_NB) || !$lock->unlock() || !$lock->unlock() || !$lock->unlock()) {
             throw new RuntimeException('Canceled waiter changed owner reentrancy or empty unlock');
         }
         // A successful operation deliberately leaves the last failure code in place.

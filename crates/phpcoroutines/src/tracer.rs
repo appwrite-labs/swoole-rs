@@ -534,18 +534,12 @@ fn prof_end(call: &Call) {
         call.set_bool(false);
         return;
     };
-    let Some(json) = trace_json() else {
-        call.set_bool(false);
-        return;
-    };
     let path =
         <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(until_nul(file.bytes()));
-    if std::fs::write(path, json.bytes()).is_err() {
-        call.set_bool(false);
-        return;
-    }
+    let written = trace_json().is_some_and(|json| std::fs::write(path, json.bytes()).is_ok());
+    // The session ends whether or not its trace could be written.
     profiling_clear();
-    call.set_bool(true);
+    call.set_bool(written);
 }
 
 // --- blocking detection -----------------------------------------------------

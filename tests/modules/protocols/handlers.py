@@ -28,7 +28,7 @@ def main():
             assert run.returncode == 0 and not run.stderr, run.stderr + run.stdout
             value = json.loads(run.stdout)
             assert len(value['lookups']) == 529
-            assert len(value['properties']) == 7
+            assert len(value['properties']) == 10
             if reference is None:
                 reference = value
             assert value == reference, 'Actual registration/lookup/property/error order differs'

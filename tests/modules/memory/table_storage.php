@@ -17,7 +17,9 @@ for ($width = 1; $width <= 17; ++$width) {
     storage_require($table->create(), 'create');
     // PHP rounds requested string capacity to8 before the4-byte length prefix.
     $rounded = ($width + 7) & ~7;
-    $legacy_pool = 48 + 64 * (88 + 8 + $rounded + 4 + 24);
+    // Table::calc_memory_size at conflict proportion 1.0: 128 aligned rows (88-byte header,
+    // integer, length-prefixed string), the 64 conflict slices and their pool, 64 index slots.
+    $legacy_pool = 128 * ((88 + 8 + $rounded + 4 + 7) & ~7) + 64 * 24 + 48 + 64 * 8;
     storage_require($table->getMemorySize() === $legacy_pool, 'legacy reported pool bytes');
     storage_require($table->memorySize === $legacy_pool, 'memorySize property');
     $memory[] = [$width, $legacy_pool];
