@@ -67,8 +67,9 @@ impl RespConnection for Stream {
         self.offset = offset;
     }
 
-    fn extend(&mut self, size: usize) {
+    fn extend(&mut self, size: usize) -> bool {
         self.size = size;
+        true
     }
 
     fn dispatch(&mut self) -> Dispatched {

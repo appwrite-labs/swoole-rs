@@ -108,6 +108,10 @@ impl NativeEffects {
 }
 
 impl Effects for NativeEffects {
+    /// Native code has no memory budget: every growth is admitted.
+    fn admits(&mut self, _: usize) -> bool {
+        true
+    }
     fn effect(&mut self, op: Op, arg: usize, flags: &mut u32) {
         if let Some(op) = code(op) {
             _ = self.call(op, arg, flags);
