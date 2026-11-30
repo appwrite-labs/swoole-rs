@@ -1,24 +1,24 @@
 # Unsafe code by crate
 
-`unsafe` blocks, fns and impls in non-test code of each crate under `crates/`, counted by `tools/budget.py` on `10a52fe`. ✅ marks a crate whose `lib.rs` has `#![forbid(unsafe_code)]`. The PR tier fails a pull request that raises a crate's count or drops its `forbid`.
+`unsafe` blocks, fns and impls in non-test code of each crate under `crates/`, counted by `tools/budget.py` on `bae42b3`. ✅ marks a crate whose `lib.rs` has `#![forbid(unsafe_code)]`. The PR tier fails a pull request that raises a crate's count or drops its `forbid`.
 
 | crate | unsafe | forbids |
 | --- | ---: | :---: |
 | `corebase` | 123 |  |
-| `zend` | 49 |  |
+| `zend` | 50 |  |
 | `server` | 24 |  |
 | `hooks` | 13 |  |
-| `curl` | 12 |  |
 | `phpcoroutines` | 10 |  |
 | `phpstdext` | 10 |  |
 | `phpswoole` | 9 |  |
-| `phphttp` | 7 |  |
+| `curl` | 8 |  |
+| `phphttp` | 8 |  |
 | `phpruntime` | 6 |  |
 | `phpprocess` | 4 |  |
+| `ssh2` | 4 |  |
 | `clients` | 3 |  |
 | `zlib` | 3 |  |
 | `cares-sys` | 2 |  |
-| `ssh2` | 2 |  |
 | `curl-sys` | 1 |  |
 | `ext` | 1 |  |
 | `firebird` | 1 |  |
