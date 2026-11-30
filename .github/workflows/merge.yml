@@ -85,8 +85,6 @@ jobs:
         run: cargo fetch --locked
       - name: Prepare hyperf
         run: python3 corpus/thirdparty/hyperf.py --prepare
-      - name: Record buffer baseline
-        run: python3 tests/modules/buffer/baseline.py --sanitize
       # Unit, native, ABI, model and PHP gates, every application and original PHPT, upstream as control.
       - name: Run gates
         run: |
