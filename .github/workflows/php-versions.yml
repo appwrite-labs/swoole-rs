@@ -7,6 +7,9 @@ name: PHP versions
 # build. No services: the tests that need one skip on both engines, as do the network ones.
 # PHP 8.3 runs here on arm64 alone (GitHub's ubuntu-24.04-arm; gcrunner has no arm64 shape):
 # every other job in CI is x86-64, and a release ships arm64 binaries (#4507).
+# The 8.4-zts entry is a thread-safe PHP 8.4 with --enable-swoole-thread, for tests/swoole_thread/
+# alone (one job): its entry_result tests need both ZTS and PHP 8.4, and the merge tier's zts
+# variant is PHP 8.3.
 # Nightly; a PR that changes this workflow or php.sh runs it too.
 on:
   schedule:
@@ -20,7 +23,7 @@ defaults:
 
 jobs:
   build:
-    name: Build PHP ${{ matrix.php }} ${{ matrix.arch }}
+    name: Build PHP ${{ matrix.php }}${{ matrix.zts }} ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || format('gcrunner={0}/runner=build', github.run_id) }}
     # The arm64 runner has 4 cores where `build` has 8.
     timeout-minutes: ${{ matrix.arch == 'arm64' && 60 || 40 }}
@@ -29,8 +32,10 @@ jobs:
       matrix:
         php: ['8.2', '8.4', '8.5']
         arch: [x64]
+        zts: ['']
         include:
           - {php: '8.3', arch: arm64}
+          - {php: '8.4', arch: x64, zts: '-zts'}
     env:
       PHP_SERIES: ${{ matrix.php }}
     steps:
@@ -52,14 +57,14 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/php
-          key: php-${{ matrix.php }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
+          key: php-${{ matrix.php }}${{ matrix.zts }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
       - name: Build PHP
-        run: .devcontainer/php.sh target/php
+        run: .devcontainer/php.sh target/php ${{ matrix.zts && '--enable-zts' }}
       - name: Fetch crates
         run: cargo fetch --locked
       - name: Build engines
         run: |
-          php="--php-config $PWD/target/php/bin/php-config --php-sockets"
+          php="--php-config $PWD/target/php/bin/php-config --php-sockets ${{ matrix.zts && '--configure=--enable-swoole-thread' }}"
           python3 tools/build_upstream.py $php --phpize $PWD/target/php/bin/phpize | tee upstream.log
           python3 tools/build_ext.py $php
           mkdir -p target/phpt
@@ -69,12 +74,12 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
-          name: engines-${{ matrix.php }}
+          name: engines-${{ matrix.php }}${{ matrix.zts }}
           path: target/phpt/
 
   # A version whose build failed fails its shards too; the others still run.
   phpt:
-    name: PHPT PHP ${{ matrix.php }} ${{ matrix.arch }} ${{ matrix.shard }}/4
+    name: PHPT PHP ${{ matrix.php }}${{ matrix.zts }} ${{ matrix.arch }} ${{ matrix.zts && 'swoole_thread' || format('{0}/4', matrix.shard) }}
     needs: build
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || format('gcrunner={0}/runner=standard', github.run_id) }}
@@ -85,7 +90,9 @@ jobs:
         php: ['8.2', '8.4', '8.5']
         arch: [x64]
         shard: [1, 2, 3, 4]
+        zts: ['']
         include:
+          - {php: '8.4', arch: x64, zts: '-zts', shard: 1}
           - {php: '8.3', arch: arm64, shard: 1}
           - {php: '8.3', arch: arm64, shard: 2}
           - {php: '8.3', arch: arm64, shard: 3}
@@ -98,17 +105,17 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/php
-          key: php-${{ matrix.php }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
+          key: php-${{ matrix.php }}${{ matrix.zts }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
           fail-on-cache-miss: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: engines-${{ matrix.php }}
+          name: engines-${{ matrix.php }}${{ matrix.zts }}
           path: target/phpt
       # Exit 1 means some tests failed, which the gate judges. Re-runs as phpt-gate does,
       # when gate.py --should-recheck says so (too many flagged is a broad breakage, not flakiness).
       - name: Run and gate PHPTs
         run: |
-          python3 corpus/upstream/inventory.py --shard ${{ matrix.shard }}/4 --output target/phpt/manifest.json
+          python3 corpus/upstream/inventory.py ${{ matrix.zts && '--module swoole_thread' || format('--shard {0}/4', matrix.shard) }} --output target/phpt/manifest.json
           options="--manifest target/phpt/manifest.json --timeout 30 --php $PWD/target/php/bin/php"
           mkdir -p target/phpt/results
           for engine in upstream cargo; do
@@ -120,13 +127,13 @@ jobs:
           fi
           set -- target/phpt/results/*.json
           if ls target/phpt/recheck/*.json >/dev/null 2>&1; then set -- "$@" --recheck target/phpt/recheck/*.json; fi
-          python3 corpus/upstream/gate.py "$@" --output phpt-${{ matrix.php }}-${{ matrix.shard }}.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 corpus/upstream/gate.py "$@" --output phpt-${{ matrix.php }}${{ matrix.zts }}-${{ matrix.shard }}.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
-          name: phpt-${{ matrix.php }}-${{ matrix.shard }}
+          name: phpt-${{ matrix.php }}${{ matrix.zts }}-${{ matrix.shard }}
           path: |
-            phpt-${{ matrix.php }}-${{ matrix.shard }}.json
+            phpt-${{ matrix.php }}${{ matrix.zts }}-${{ matrix.shard }}.json
             target/phpt/results/
             target/phpt/recheck/
