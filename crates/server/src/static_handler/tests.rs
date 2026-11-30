@@ -404,6 +404,7 @@ impl Drop for Server {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri can't call the C++ oracle")]
 fn malformed_path_escapes_return_400_before_filesystem_lookup() {
     let config = Config::default();
     let server = Server::new(&config);
@@ -426,6 +427,7 @@ fn malformed_path_escapes_return_400_before_filesystem_lookup() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "a 16 MiB rewrite takes Miri over half an hour")]
 fn oversized_rewrite_handles_404_before_filesystem_lookup() {
     let server = Server::new(&Config::default());
     let mut handler = server.handler(b"/file.txt");
@@ -971,6 +973,7 @@ fn former_conditional_gate() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri can't call the C++ oracle")]
 fn preconditions_and_if_range_share_validators() {
     let file = HttpStaticObservation {
         mtime: 1_730_000_000,
