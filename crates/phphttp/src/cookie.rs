@@ -389,12 +389,23 @@ pub(crate) fn header_line(
     cookie.line()
 }
 
-/// Serialize the cookie object supplied in place of a name.
-pub(crate) fn object_header_line(object: &Value) -> Option<ZString> {
+/// Serialize the cookie object supplied in place of a name. `usable` is the
+/// response's own check, made once the cookie is found and before it is
+/// serialized; a cookie that fails to serialize is reset.
+pub(crate) fn object_header_line(object: &Value, usable: impl FnOnce() -> bool) -> Option<ZString> {
     let Some(held) = object.custom() else {
         return warn("The first argument must be a string or a Http\\Cookie object");
     };
-    constructed(Some(held))?.line()
+    let held = constructed(Some(held));
+    if !usable() {
+        return None;
+    }
+    let held = held?;
+    let line = held.line();
+    if line.is_none() {
+        held.with(Cookie::reset);
+    }
+    line
 }
 
 #[cfg(test)]
