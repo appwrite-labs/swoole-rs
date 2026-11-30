@@ -124,6 +124,9 @@ pub(crate) trait Connection {
     fn parse<R>(&mut self, parse: impl FnOnce(&mut Request, &mut Buffer) -> R) -> R;
     /// `init_multipart_parser(serv)`, then its body buffer becomes current. Whether it succeeded.
     fn init_multipart(&mut self) -> bool;
+    /// `parse_multipart_data` of the body buffer into the receive buffer, whose
+    /// growth the connection's memory budget admits (a refusal is too large).
+    fn parse_multipart(&mut self) -> bool;
     /// The client a log names: `conn->session_id`, `port->host`, `port->port`.
     fn client(&mut self) -> (i64, String, i64);
 }
@@ -421,7 +424,7 @@ fn preface(n: &mut impl Connection) -> Step {
 
 /// A multipart upload streamed to disk.
 fn form(n: &mut impl Connection) -> Option<Step> {
-    if !n.parse(Request::parse_multipart_data) {
+    if !n.parse_multipart() {
         return Some(Step::Reply(Reply::BadRequest));
     }
     let request = n.request();
@@ -739,6 +742,14 @@ pub(crate) mod tests {
             assert!(self.request, "a current request");
             parse(&mut self.req, &mut self.buf)
         }
+        fn parse_multipart(&mut self) -> bool {
+            assert!(self.request, "a current request");
+            let budget = self.budget;
+            self.req
+                .parse_multipart_data(&mut self.buf, |beside, size| {
+                    (beside + size) as u64 <= budget
+                })
+        }
         fn init_multipart(&mut self) -> bool {
             let upload_max = usize::try_from(self.uploads).unwrap();
             self.req
@@ -866,6 +877,33 @@ pub(crate) mod tests {
             f.dispatched.len() == 1 && !f.effects.contains(&Effect::Upload),
             "a plain body is not flagged"
         );
+    }
+
+    /// A multipart body rewritten into the receive buffer grows it beside the body
+    /// buffer, and the budget counts both.
+    #[test]
+    fn a_multipart_rewrite_past_the_connection_budget_is_413() {
+        let head = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 300\r\n\r\n";
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n";
+        let upload = |budget| {
+            let mut f = fake(&[&[&head[..], body].concat()]);
+            // Room for the head, not for the rewritten part behind it.
+            f.buf.extend(128);
+            (f.max, f.uploads, f.budget) = (200, 1024, budget);
+            // The head fills the buffer; the body arrives in the next read.
+            for _ in 0..2 {
+                run(Readable::Http, &mut f);
+            }
+            f
+        };
+        let f = upload(u64::MAX);
+        assert_eq!(f.dispatched.len(), 1, "within the budget: dispatched");
+        assert_eq!(f.buf.size(), 200, "the rewrite grew the receive buffer");
+        // The body buffer (`SW_BUFFER_SIZE_BIG`) is held beside the growth to 200.
+        let f = upload(65536 + 199);
+        assert_eq!(f.sent, [Reply::TooLarge], "past the budget: 413");
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
+        assert_eq!(f.buf.size(), 128, "and the receive buffer didn't grow");
     }
 
     #[test]

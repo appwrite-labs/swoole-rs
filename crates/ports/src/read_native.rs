@@ -438,6 +438,17 @@ impl Connection for Read<'_> {
         parse(request, &mut self.recv)
     }
 
+    fn parse_multipart(&mut self) -> bool {
+        let (port, conn, socket) = (self.port, self.conn, self.socket);
+        let origin = c"ListenPort::readable_callback_http";
+        let admits = |beside, size| {
+            let session = conn.session_id();
+            crate::framing_recv::admits_growth(port, session, socket, beside, size, origin)
+        };
+        let request = self.request.get_or_insert_with(swoole_rs_http::request_new);
+        request.parse_multipart_data(&mut self.recv, admits)
+    }
+
     fn init_multipart(&mut self) -> bool {
         let dir = self.server.upload_tmp_dir();
         let max = self.config().upload_max_filesize.get();

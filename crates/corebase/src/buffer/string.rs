@@ -358,13 +358,33 @@ impl StringBuffer {
     /// # Errors
     /// Returns the limit before writing anything if the complete fragment cannot fit.
     pub fn append_bounded(&mut self, parts: &[&[u8]], limit: usize) -> Result<(), usize> {
+        self.append_admitted(parts, limit, |_| true)
+            .map_err(|_| limit)
+    }
+
+    /// [`Self::append_bounded`], where a growth first asks `admits` for the size it
+    /// would reach: a connection's memory budget (#5704).
+    ///
+    /// # Errors
+    /// `Some(limit)` past the limit, `None` when `admits` refused the growth; either
+    /// way before writing anything.
+    pub fn append_admitted(
+        &mut self,
+        parts: &[&[u8]],
+        limit: usize,
+        admits: impl FnOnce(usize) -> bool,
+    ) -> Result<(), Option<usize>> {
         let end = parts
             .iter()
             .try_fold(self.len(), |n, part| n.checked_add(part.len()))
             .filter(|&n| n <= limit)
-            .ok_or(limit)?;
+            .ok_or(Some(limit))?;
         if end > self.size {
-            self.reserve_exact(self.size.saturating_mul(2).max(end).min(limit));
+            let size = self.size.saturating_mul(2).max(end).min(limit);
+            if !admits(size) {
+                return Err(None);
+            }
+            self.reserve_exact(size);
         }
         for part in parts {
             self.append(part);
