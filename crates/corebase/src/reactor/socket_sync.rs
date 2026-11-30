@@ -52,19 +52,25 @@ use crate::sys::errno;
 pub(crate) use crate::sys::set_errno;
 
 /// `Socket::wait_for`'s loop around `mode`'s progress rule on the bytes `hooks`
-/// holds, waiting for `event` up to `timeout_ms` (no limit unless positive;
-/// the elapsed time since the start is subtracted on every wait, as upstream does).
+/// holds, waiting for `event` up to `timeout_ms` (no limit unless positive): an
+/// absolute deadline that bounds every wait, its EINTR retries and the ENOBUFS
+/// backoff (v6.3.0, whose `wait_event` re-polls for the same timeout on EINTR).
 /// Returns the bytes moved, or None with the last error and errno set.
 pub fn swr_v1_socket_sync(
     hooks: &mut impl SyncEffects,
     mode: SyncMode,
     flags: c_int,
     event: crate::reactor::Events,
-    mut timeout_ms: c_int,
+    timeout_ms: c_int,
 ) -> Option<usize> {
-    // Upstream reads the clock only for a timeout to count down; the loop returns
-    // once it is spent, so `began` is set exactly while `timeout_ms` is positive.
-    let began = (timeout_ms > 0).then(Instant::now);
+    // Upstream reads the clock only for a timeout to count down.
+    let deadline = (timeout_ms > 0)
+        .then(|| Instant::now() + Duration::from_millis(timeout_ms.unsigned_abs().into()));
+    let timed_out = |hooks: &mut _| {
+        SyncEffects::set_last_error(hooks, libc::ETIMEDOUT);
+        set_errno(libc::ETIMEDOUT);
+        None
+    };
     hooks.prepare();
     let mut bytes: usize = 0;
     let call_flags = if mode == SyncMode::Recv {
@@ -104,25 +110,43 @@ pub fn swr_v1_socket_sync(
             Step::Ready => return Some(bytes),
             Step::Continue => {
                 if hooks.take_nobufs() {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return timed_out(hooks);
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
             }
         }
+        // Each wait gets what is left of the deadline, in whole milliseconds.
+        let wait_ms = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return timed_out(hooks);
+                }
+                remaining.as_millis().c_cast::<c_int>()
+            }
+            None => timeout_ms,
+        };
         let events = hooks.events(event);
-        if let Err(error) =
-            crate::reactor::fd_wait(hooks.fd(), events, timeout_ms, hooks.dont_restart())
-        {
-            hooks.set_last_error(error.last_error());
-            set_errno(error.errno());
-            return None;
-        }
-        if let Some(began) = began {
-            let elapsed = began.elapsed().as_millis().c_cast::<c_int>();
-            timeout_ms -= elapsed;
-            if timeout_ms <= 0 {
-                hooks.set_last_error(libc::ETIMEDOUT);
-                set_errno(libc::ETIMEDOUT);
+        // Under a deadline, an EINTR comes back here rather than re-polling for the same
+        // `wait_ms`: its signals are dispatched as `fd_wait` would, then the next wait
+        // gets only what is left, so a retry can't run past the deadline.
+        let restart_here = deadline.is_some() && !hooks.dont_restart();
+        match crate::reactor::fd_wait(
+            hooks.fd(),
+            events,
+            wait_ms,
+            hooks.dont_restart() || restart_here,
+        ) {
+            Ok(()) => {}
+            Err(crate::reactor::socket_io::IoError::Failed(libc::EINTR)) if restart_here => {
+                crate::reactor::signals::dispatch();
+            }
+            Err(error) => {
+                hooks.set_last_error(error.last_error());
+                set_errno(error.errno());
                 return None;
             }
         }
@@ -308,6 +332,159 @@ mod tests {
         assert_eq!(
             LAST_ERROR.with(|last| *last.borrow()),
             crate::reactor::socket_io::POLL_TIMEOUT
+        );
+        // SAFETY: closes the pair this test opened.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    /// v6.3.0's core-test `socket.recv_sync_waitall_deadline`: the bytes of a
+    /// `MSG_WAITALL` receive come apart, and one deadline covers every wait, so the
+    /// receive completes. Twice upstream's timings, for a loaded runner: bytes at 200,
+    /// 380 and 560 ms of a 700 ms wait. Subtracting the time since the start after
+    /// each wait (v6.2.6) left 500 - 380 = 120 ms after the second byte, ending at
+    /// 500 ms.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no AF_UNIX sockets")]
+    fn one_deadline_covers_every_wait() {
+        thread_local! {
+            static READ_FD: std::cell::Cell<c_int> = const { std::cell::Cell::new(-1) };
+        }
+        fn recv_some(left: usize, _: c_int) -> Option<usize> {
+            let mut buffer = [0_u8; 8];
+            // SAFETY: `buffer` holds the at most 8 bytes asked for.
+            let received = unsafe {
+                libc::recv(
+                    READ_FD.with(std::cell::Cell::get),
+                    buffer.as_mut_ptr().cast(),
+                    left.min(buffer.len()),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            usize::try_from(received).ok()
+        }
+        fn readable() -> i16 {
+            libc::POLLIN
+        }
+        let mut fds = [0; 2];
+        // SAFETY: `fds` receives the pair.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        READ_FD.with(|fd| fd.set(fds[0]));
+        let writer = fds[1];
+        let start = Instant::now();
+        let sender = std::thread::spawn(move || {
+            for at in [200, 380, 560] {
+                let due = start + Duration::from_millis(at);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                // SAFETY: one byte from a live buffer to the pair's other end.
+                assert_eq!(unsafe { libc::send(writer, b"x".as_ptr().cast(), 1, 0) }, 1);
+            }
+        });
+        let mut nobufs = false;
+        let mut hooks = SyncHooks {
+            events: readable,
+            left: 3,
+            ..hooks(fds[0], &mut nobufs, recv_some)
+        };
+        let result = swr_v1_socket_sync(
+            &mut hooks,
+            SyncMode::Recv,
+            libc::MSG_WAITALL,
+            crate::reactor::Events::from_bits(1),
+            700,
+        );
+        sender.join().unwrap();
+        assert_eq!(result, Some(3), "after {:?}", start.elapsed());
+        // SAFETY: closes the pair this test opened.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    /// An EINTR under a deadline retries with what is left of it, not the whole
+    /// timeout: interrupted at 100 and 180 ms of a 200 ms wait, the call ends near
+    /// 200 ms. Re-polling for the original 200 ms after each interrupt ended near 380.
+    /// Linux: SIGRTMAX.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "Miri has no signals")]
+    fn an_interrupted_wait_keeps_the_deadline() {
+        /// The waiting thread's id, which only `pthread_kill` reads (a pointer on musl).
+        struct Waiter(libc::pthread_t);
+        // SAFETY: an id the other thread only passes to `pthread_kill`.
+        unsafe impl Send for Waiter {}
+
+        extern "C" fn ignore(_: c_int) {}
+        fn again(_: usize, _: c_int) -> Option<usize> {
+            set_errno(libc::EAGAIN);
+            None
+        }
+        fn readable() -> i16 {
+            libc::POLLIN
+        }
+        // SIGRTMAX, which nothing else here uses: SIGUSR1's handler belongs to other
+        // tests running at the same time. Restored below.
+        let signal = libc::SIGRTMAX();
+        // SAFETY: zeroed is a valid empty sigaction.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a no-op handler without SA_RESTART, so the signal interrupts poll.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as libc::sighandler_t;
+            assert_eq!(
+                libc::sigaction(signal, &raw const action, &raw mut previous),
+                0
+            );
+        }
+        let mut fds = [0; 2];
+        // SAFETY: `fds` receives the pair; nothing is written, so the wait never ends early.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: this thread's own id.
+        let waiter = Waiter(unsafe { libc::pthread_self() });
+        let start = Instant::now();
+        let interrupter = std::thread::spawn(move || {
+            let waiter = waiter;
+            for at in [100, 180] {
+                let due = start + Duration::from_millis(at);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                // SAFETY: the waiting thread outlives this one, which it joins.
+                unsafe { libc::pthread_kill(waiter.0, signal) };
+            }
+        });
+        let mut nobufs = false;
+        let mut hooks = SyncHooks {
+            events: readable,
+            left: 4,
+            ..hooks(fds[0], &mut nobufs, again)
+        };
+        let result = swr_v1_socket_sync(
+            &mut hooks,
+            SyncMode::Once,
+            0,
+            crate::reactor::Events::from_bits(1),
+            200,
+        );
+        let elapsed = start.elapsed();
+        interrupter.join().unwrap();
+        // SAFETY: puts back the disposition this test replaced.
+        assert_eq!(
+            unsafe { libc::sigaction(signal, &raw const previous, std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(result, None);
+        // Retried after both interrupts (not ended by the first), and within the deadline.
+        assert!(
+            elapsed >= Duration::from_millis(190) && elapsed < Duration::from_millis(300),
+            "{elapsed:?}"
         );
         // SAFETY: closes the pair this test opened.
         unsafe {
