@@ -1250,6 +1250,12 @@ unsafe fn drain_write_buffer() {
         assert_eq!(n, Some(data.len()));
         assert!(out_buffer_length(wsock) > 1024);
 
+        let queued = out_buffer_length(wsock);
+        swoole_rs_ffi::reactor_write::reactor_drain_write_buffer_until(tg(), handle(wsock), || {
+            None
+        });
+        assert_eq!(out_buffer_length(wsock), queued);
+
         let rsock = sock(&p, false) as usize;
         std::thread::scope(|scope| {
             let t = scope.spawn(|| {
