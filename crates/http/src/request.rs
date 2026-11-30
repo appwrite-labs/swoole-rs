@@ -1322,6 +1322,26 @@ mod tests {
         );
         assert!(f.request.too_large, "a writer past the budget: 413");
         assert!(form_of(&mut f.request).fp.is_none(), "no writer opened");
+
+        // The first writer is admitted, the list's growth is not.
+        let mut f = Fixture::new();
+        f.request.max_length = 1 << 20;
+        f.request.body().expect("a body buffer").append(files);
+        let mut asked = 0;
+        f.request.parse_multipart_data(
+            f.input.get_mut(),
+            |_| true,
+            |_| {
+                asked += 1;
+                asked == 1
+            },
+        );
+        assert_eq!(asked, 2, "the writer, then the list");
+        assert!(f.request.too_large, "the list's growth refused: 413");
+        assert!(
+            form_of(&mut f.request).uploads.is_empty(),
+            "no upload is listed"
+        );
     }
 
     #[test]

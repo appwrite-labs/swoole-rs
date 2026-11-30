@@ -602,6 +602,9 @@ pub(crate) mod tests {
         request_budget: usize,
         /// The request footprints admitted, in order: the last is what it holds.
         request_admitted: Vec<usize>,
+        /// The admission, counted from the form's, the budget refuses whatever its
+        /// size: other holdings having grown meanwhile.
+        refuse_request_at: Option<usize>,
         /// `upload_max_filesize`.
         uploads: u64,
         http2: bool,
@@ -629,6 +632,7 @@ pub(crate) mod tests {
             budget: u64::MAX,
             request_budget: usize::MAX,
             request_admitted: Vec::new(),
+            refuse_request_at: None,
             uploads: 0,
             http2: false,
             dispatched: Vec::new(),
@@ -761,7 +765,8 @@ pub(crate) mod tests {
                 &mut self.buf,
                 |size| size as u64 <= budget,
                 |footprint| {
-                    let admitted = footprint <= self.request_budget;
+                    let admitted = footprint <= self.request_budget
+                        && self.refuse_request_at != Some(self.request_admitted.len());
                     if admitted {
                         self.request_admitted.push(footprint);
                     }
@@ -986,6 +991,19 @@ pub(crate) mod tests {
             [Reply::TooLarge],
             "one byte short of the writer: 413"
         );
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
+
+        // The writer is admitted, but the list's growth is not.
+        let mut f = fake(&[&[&head[..], body].concat()]);
+        f.buf.extend(512);
+        (f.max, f.uploads, f.refuse_request_at) = (300, 1024, Some(2));
+        run(Readable::Http, &mut f);
+        assert_eq!(
+            f.request_admitted,
+            [form, writer],
+            "the writer was admitted"
+        );
+        assert_eq!(f.sent, [Reply::TooLarge], "the list's growth refused: 413");
         assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
     }
 
