@@ -416,11 +416,6 @@ fn encoded(
     (out.fill(write).ok()? == size).then(|| Frame::Heap(out.into_zstring()))
 }
 
-/// Upstream's encoders fail a masked header-only frame after writing it.
-fn header_only_mask(flags: FrameFlags) -> bool {
-    flags.is_masked() && flags.is_header_only()
-}
-
 /// `websocket::encode`.
 #[must_use]
 pub fn encode(data: &[u8], opcode: u8, flags: u8) -> Option<Frame> {
@@ -439,10 +434,9 @@ pub fn encode(data: &[u8], opcode: u8, flags: u8) -> Option<Frame> {
         return None;
     }
     let size = encoded_size(data.len(), flags).ok()?;
-    let frame = encoded(size, |out| {
+    encoded(size, |out| {
         encode_frame(data.len(), data, opcode, flags, out)
-    })?;
-    (!header_only_mask(flags)).then_some(frame)
+    })
 }
 
 /// `websocket::pack_close_frame`.
@@ -466,8 +460,7 @@ pub fn close_frame(code: i32, reason: &[u8], flags: u8) -> Option<Frame> {
         return None;
     }
     let size = encoded_size(length, flags.with_final()).ok()?;
-    let frame = encoded(size, |out| encode_close(code, reason, flags, out))?;
-    (!header_only_mask(flags)).then_some(frame)
+    encoded(size, |out| encode_close(code, reason, flags, out))
 }
 
 /// `FrameObject::uncompress`: the inflated payload, as a string.
@@ -571,19 +564,22 @@ fn to_string(call: &Call) {
 /// `websocket::decode` of a whole frame, warning as it does; the input is
 /// unmasked in place.
 fn decode(data: &mut [u8]) -> Option<DecodedFrame> {
-    let func = c"websocket::decode";
+    let func = c"websocket::parse_frame";
     let error = match swoole_rs_websocket::decode_in_place(data) {
         Ok(frame) => return Some(frame),
         Err(error) => error,
     };
     let frame = error.frame;
     let expected = match error.kind {
-        DecodeErrorKind::CompressedControl => {
+        DecodeErrorKind::InvalidControl => {
             warning(
                 func,
                 &format!(
-                    "invalid compressed websocket control frame received: opcode={}",
-                    frame.opcode.code()
+                    "invalid websocket control frame received: opcode={}, rsv1={}, fin={}, payload_length={}",
+                    frame.opcode.code(),
+                    u8::from(frame.flags.is_compressed()),
+                    u8::from(frame.flags.is_final()),
+                    frame.payload_length
                 ),
             );
             return None;
@@ -946,17 +942,5 @@ mod tests {
     fn bytes_truncate_like_uint8_t() {
         assert_eq!(byte(0x1_09), 9, "low byte");
         assert_eq!(byte(-1), 255, "two's complement");
-    }
-
-    #[test]
-    fn a_masked_header_only_frame_fails() {
-        assert!(
-            header_only_mask(FrameFlags::from_bits(FLAG_MASK | FLAG_ENCODE_HEADER_ONLY)),
-            "both"
-        );
-        assert!(
-            !header_only_mask(FrameFlags::from_bits(FLAG_MASK)),
-            "mask only"
-        );
     }
 }

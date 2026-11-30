@@ -146,5 +146,22 @@ foreach ([1, 123, 125] as $length) {
         }
     }
 }
+// Received control frames at the limits pack refuses to produce: unfinished ones and
+// payloads either side of 125 bytes, as raw wire bytes.
+foreach ([8, 9, 10] as $opcode) {
+    foreach ([0, 2, 125, 126] as $length) {
+        foreach ([0, 0x80] as $fin) {
+            foreach ([0, 0x80] as $mask) {
+                $payload = substr("\x03\xe8" . str_repeat('r', 124), 0, $length);
+                $wire = chr($fin | $opcode) . ($length < 126 ? chr($mask | $length) : chr($mask | 126) . pack('n', $length))
+                    . ($mask ? "\0\0\0\0" : '') . $payload;
+                $decoded = Frame::unpack($wire);
+                $cases["received-control/$opcode/$length/$fin/$mask"] = $decoded === false ? false
+                    : [$decoded->opcode, $decoded->finish, $decoded->flags, bin2hex($decoded->data ?? ''),
+                        $decoded->code ?? null, $decoded->reason ?? null];
+            }
+        }
+    }
+}
 echo json_encode(['cases' => $cases, 'errors' => $errors], JSON_THROW_ON_ERROR), "\n";
 exit($errors ? 1 : 0);

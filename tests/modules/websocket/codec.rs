@@ -89,7 +89,7 @@ fn decode_in_place(data: &mut [u8]) -> (i64, DecodedFrame) {
                         .unwrap_or(-1)
                 }
                 DecodeErrorKind::LengthOverflow => -1,
-                DecodeErrorKind::CompressedControl => INVALID_CONTROL,
+                DecodeErrorKind::InvalidControl => INVALID_CONTROL,
             };
             (total, error.frame)
         }
@@ -146,7 +146,7 @@ fn layouts() {
 
 #[test]
 fn typed_errors_preserve_header_facts_and_payload() {
-    use DecodeErrorKind::{CompressedControl, IncompleteBody, IncompleteHeader, LengthOverflow};
+    use DecodeErrorKind::{IncompleteBody, IncompleteHeader, InvalidControl, LengthOverflow};
     for (wire, kind, header, payload) in [
         (vec![], IncompleteHeader, 0, 0),
         (vec![0x81, 3, b'a'], IncompleteBody, 2, 3),
@@ -156,7 +156,7 @@ fn typed_errors_preserve_header_facts_and_payload() {
             10,
             0,
         ),
-        (vec![0xc9, 0x81, 1, 2, 3, 4, b'q'], CompressedControl, 6, 1),
+        (vec![0xc9, 0x81, 1, 2, 3, 4, b'q'], InvalidControl, 6, 1),
     ] {
         let mut data = wire.clone();
         let error = swoole_rs_websocket::decode_in_place(&mut data)
@@ -220,7 +220,7 @@ fn encode_and_decode_prefixes() {
                 assert_eq!(written, size);
                 assert!(wire[0] == FILL && wire[size + 1] == FILL);
                 assert!(oracle.len() == size && oracle == wire[1..=size]);
-                assert_eq!(accepted, !((flags & 32 != 0) && (flags & 64 != 0)));
+                assert!(accepted);
                 encoded += 1;
                 // Every header prefix and incomplete/complete body, plus trailing bytes.
                 if flags & 64 != 0 {
@@ -294,7 +294,7 @@ fn close_frames() {
                     assert!(size == 0 && oracle_length == 0 && !accepted);
                 } else {
                     assert!(size == oracle_length && wire[1..=size] == oracle[..size]);
-                    assert_eq!(accepted, !((flags & 32 != 0) && (flags & 64 != 0)));
+                    assert!(accepted);
                 }
                 assert!(wire[0] == FILL && wire[size + 1] == FILL);
                 closes += 1;
@@ -312,9 +312,10 @@ fn decoder_reads_every_first_byte() {
             let (length, complete) = if second == 0 { (2, 2i64) } else { (6, 6) };
             let mut native = [first, second, 1, 2, 3, 4];
             let mut rust = native;
-            // Compressed (RSV1) close/ping/pong frames are rejected before unmasking.
+            // Compressed (RSV1) or unfinished close/ping/pong frames are rejected before
+            // unmasking.
             let opcode = first & 15;
-            let invalid = first & 64 != 0 && (8..=10).contains(&opcode);
+            let invalid = (first & 64 != 0 || first & 128 == 0) && (8..=10).contains(&opcode);
             let (success, expected) = reference_decode(&mut native[..length]);
             assert_eq!(success, !invalid);
             let (total, actual) = decode_in_place(&mut rust[..length]);
@@ -327,7 +328,7 @@ fn decoder_reads_every_first_byte() {
     }
 }
 
-/// Observed policy: wire-length control bounds, permissive FIN/RSV, orphan and
+/// Observed policy: payload-length control bounds, permissive FIN/RSV, orphan and
 /// overlapping fragments, a FIN message during active fragmentation, the exact
 /// aggregate limit and the preserved initial fragment opcode and flags.
 #[test]
@@ -402,44 +403,14 @@ fn decision_policy() {
                 if fin { Error::None } else { Error::Overlap },
             );
         }
+        let (ok, big) = (Error::None, Error::ControlTooBig);
         for opcode in [9, 10] {
-            check(
-                opcode,
-                flags,
-                126,
-                126 - header,
-                active,
-                Control,
-                Error::None,
-            );
-            check(
-                opcode,
-                flags,
-                127,
-                127 - header,
-                active,
-                Reject,
-                Error::ControlTooBig,
-            );
+            check(opcode, flags, header + 125, 125, active, Control, ok);
+            check(opcode, flags, header + 126, 126, active, Reject, big);
         }
-        check(
-            8,
-            flags,
-            127,
-            127 - header,
-            active,
-            ClientClose,
-            Error::None,
-        );
-        check(
-            8,
-            flags,
-            128,
-            128 - header,
-            active,
-            Reject,
-            Error::CloseTooBig,
-        );
+        check(8, flags, header + 125, 125, active, ClientClose, ok);
+        let big = Error::CloseTooBig;
+        check(8, flags, header + 126, 126, active, Reject, big);
         active.closing = true;
         check(8, flags, header, 0, active, ServerClose, Error::None);
         check(15, flags, header, 0, active, Unknown, Error::None);
@@ -480,6 +451,12 @@ fn extended_ping_dispatches_from_offset_two() {
     };
     let decision = decide_frame(&extended, 5, &Context::default()).expect("a complete frame");
     assert!(decision.action == Action::Control && decision.offset == 2 && decision.length == 3);
+    let empty = DecodedFrame {
+        payload_length: 0,
+        ..extended
+    };
+    let decision = decide_frame(&empty, 4, &Context::default()).expect("a complete frame");
+    assert!(decision.action == Action::Control && decision.length == 0);
 }
 
 #[test]
