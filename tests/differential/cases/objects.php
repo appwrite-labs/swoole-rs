@@ -1,4 +1,8 @@
 <?php
+s('server.class_order', fn() => array_values(array_intersect(get_declared_classes(), [
+    Swoole\Http\Cookie::class, Swoole\SendFile::class, Swoole\Http\Server::class,
+    Swoole\Redis\Server::class, Swoole\WebSocket\Server::class, Swoole\Coroutine\Http\Server::class,
+])));
 $a = s('long.new', fn() => new Swoole\Atomic\Long(PHP_INT_MAX - 1));
 s('long.add', fn() => $a->add(1));
 s('long.add.wrap', fn() => $a->add(1));

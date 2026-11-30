@@ -444,10 +444,11 @@ pub(crate) fn startup(minit: &swoole_rs_zend::Minit) {
         T(http_minit::<0>),
         T(http_minit::<1>),
         T(http_minit::<2>),
+        T(crate::sendfile::register),
         T(http_minit::<3>),
-        T(http_minit::<4>),
-        T(http_minit::<5>),
         M(families.redis_minit),
+        T(http_minit::<5>),
+        T(http_minit::<4>),
         M(families.name_resolver_minit),
     ]);
     steps.extend(optional::minit());
@@ -696,14 +697,14 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
     let mut steps = vec![
         Step::Hook(families.server_rshutdown),
         Step::Hook(families.http.server_rshutdown),
+        Step::Hook(families.redis_rshutdown),
+        Step::Hook(families.process.rshutdown),
         Step::Hook(families.http.response_rshutdown),
         Step::Hook(crate::asynchronous::rshutdown),
-        Step::Hook(families.redis_rshutdown),
         Step::Hook(families.coroutine_rshutdown[0]),
         Step::Hook(families.coroutine_rshutdown[1]),
         Step::Hook(families.timer_rshutdown),
         Step::Hook(families.runtime.rshutdown),
-        Step::Hook(families.process.rshutdown),
     ];
     steps.extend(optional::rshutdown(families));
     steps.extend([
