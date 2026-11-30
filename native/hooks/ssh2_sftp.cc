@@ -141,8 +141,8 @@ static ssize_t php_ssh2_sftp_stream_read(php_stream *stream, char *buf, size_t c
  */
 static int php_ssh2_sftp_stream_close(php_stream *stream, int close_handle) {
     php_ssh2_sftp_handle_data *data = (php_ssh2_sftp_handle_data *) stream->abstract;
-    if (auto session = stream_session(data)) {
-        libssh2_sftp_close(data->handle);
+    if (auto *sftp = static_cast<php_ssh2_sftp_data *>(data->sftp_rsrc->ptr); sftp && sftp->session_rsrc) {
+        release_ssh_resource(sftp->session_rsrc, 0, [&] { return libssh2_sftp_close_handle(data->handle); });
     }
     zend_list_delete(data->sftp_rsrc);
     efree(data);

@@ -632,9 +632,7 @@ extern "C" bool swr_ssh2_publickey_attribute(const libssh2_publickey_list *keys,
 
 static void php_ssh2_pkey_subsys_dtor(zend_resource *rsrc) {
     php_ssh2_pkey_subsys_data *data = (php_ssh2_pkey_subsys_data *) rsrc->ptr;
-    LIBSSH2_PUBLICKEY *pkey = data->pkey;
-
-    libssh2_publickey_shutdown(pkey);
+    release_ssh_resource(data->session_rsrc, 0, [&] { return libssh2_publickey_shutdown(data->pkey); });
     zend_list_delete(data->session_rsrc);
     efree(data);
 }

@@ -529,6 +529,12 @@ UDP receive, from both a coroutine and (`reactor` argument) a non-coroutine time
 callback. The normal gates and io_uring, c-ares and thread-context variants run it; the latter must complete the
 canceled request before the operation releases its buffers.
 
+`ssh2_release.php` frees a channel and a remote-forward listener (with a queued connection)
+while another coroutine is parked reading on their session, and a channel whose session is
+then closed under the waiting release. It needs an SSH server (`TEST_SSH2_*`, as upstream's
+`tests/swoole_ssh2` take them), so the debug tier's first Cargo PHPT shard runs it.
+`ssh2::tests` in `crates/hooks` check the release's turns over a fake session.
+
 The network socket fixture constructs the actual `SocketRecord` and calls its
 Rust operations through typed fields and socket handles. Its C++ status adapters
 keep the original integer assertions. Twenty member exports used only by Rust
