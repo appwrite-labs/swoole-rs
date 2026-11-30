@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use swoole_rs_clients::framing_recv::Source;
 use swoole_rs_clients::protocol::{Package, Protocol};
 use swoole_rs_corebase::DataHead;
-use swoole_rs_corebase::reactor::{Socket, SocketFields};
+use swoole_rs_corebase::reactor::Socket;
 use swoole_rs_server::port_config::PortConfig;
 
 pub use swoole_rs_clients::framing_recv::{default_length_func, swoole_hton64, swoole_ntoh64};
@@ -56,9 +56,7 @@ pub(crate) fn admits_growth(
     origin: &CStr,
 ) -> bool {
     let budget = port.budget();
-    let held = socket.read(SocketFields::held_output) + beside;
-    if budget.admits(held, size) {
-        socket.edit(|s| s.lend_recv(beside + size));
+    if socket.edit(|s| s.admit_recv_growth(budget, beside, size)) {
         return true;
     }
     let (fd, limit) = (socket.fd(), budget.limit());

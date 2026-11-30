@@ -471,59 +471,10 @@ pub struct DisarmedTimer(pub(crate) Option<crate::timer_key::Held>);
 /// The receive side between readable events: the reader's buffer, the receive idle
 /// timer, and the framing loop's wait and skip.
 impl SocketFields {
-    /// The bytes kept from the last readable event, out of the socket for this read;
-    /// none when it kept none, and the read makes a `fresh` one. Either way, the
-    /// buffer the read holds still counts in [`Self::held_bytes`] (#5704), for a send
-    /// its callbacks make too, until it [keeps](Self::keep_recv_buffer) or
-    /// [returns](Self::return_recv) it: the only way a read takes it.
-    #[inline]
-    #[must_use]
-    pub fn lend_recv_buffer(
-        &mut self,
-        fresh: usize,
-    ) -> Option<Box<crate::buffer::string::OwnedString>> {
-        let recv = self.recv_buffer.take();
-        self.lent_recv = recv.as_deref().map_or(fresh, |recv| recv.size());
-        recv
-    }
-
-    /// The readable event's buffer grew to `bytes`, which [`Self::held_bytes`] counts
-    /// until it [keeps](Self::keep_recv_buffer) or [returns](Self::return_recv) it.
-    #[inline]
-    pub fn lend_recv(&mut self, bytes: usize) {
-        self.lent_recv = bytes;
-    }
-
-    /// The readable event's buffer is gone (freed, or handed to a worker with its
-    /// payload): it holds nothing out of the socket any more.
-    #[inline]
-    pub fn return_recv(&mut self) {
-        self.lent_recv = 0;
-    }
-
     /// Frees the bytes kept for the next readable event: the connection closed.
     #[inline]
     pub fn free_recv_buffer(&mut self) {
         self.recv_buffer = None;
-    }
-
-    /// Keeps `recv`'s bytes for the next readable event, unless the socket kept a buffer
-    /// meanwhile, which stays.
-    #[inline]
-    pub fn keep_recv_buffer(&mut self, recv: Box<crate::buffer::string::OwnedString>) {
-        self.lent_recv = 0;
-        self.recv_buffer.get_or_insert(recv);
-    }
-
-    /// The bytes the socket holds for its peer, which its connection's
-    /// [`Budget`](crate::buffer::Budget) is charged: its kept receive buffer's
-    /// allocation, or what a readable event holds of it out of the socket meanwhile,
-    /// and its queued output, sendfile requests included.
-    #[inline]
-    #[must_use]
-    pub fn held_bytes(&self) -> usize {
-        let recv = self.recv_buffer.as_deref().map_or(0, |recv| recv.size());
-        recv + self.lent_recv + self.held_output()
     }
 
     /// Watches the socket's receives for `idle` seconds of quiet: the read timeout and
