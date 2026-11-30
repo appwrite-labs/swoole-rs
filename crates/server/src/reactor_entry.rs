@@ -268,9 +268,14 @@ fn dispatch_input(
     // the fd (`close_connection`'s Release of `closed`), which no later read is ordered before.
     // Only the atomic count of queued bytes, which is shared by reference, is kept past it.
     let port = port.or_else(|| server.port_of_server_fd(conn.server_fd()));
+    let mode = state.config_ref().mode_;
     // A payload copied for the workers is held until one consumes it: the
-    // connection's budget admits it first. A whole buffer handed over is not a copy.
-    if buffer.is_none() && len > 0 && !admits_pending(conn, port, len) {
+    // connection's budget admits it first. Base mode makes no lasting copy: its worker
+    // runs inline on the reader's own buffer, which the budget already counts, and
+    // `recv_queued_bytes` drops again before this returns, so there is no growth to
+    // admit. A whole buffer handed over is not a copy either.
+    if mode != crate::Mode::Base && buffer.is_none() && len > 0 && !admits_pending(conn, port, len)
+    {
         return false;
     }
     let queued = conn.recv_queued_bytes();
@@ -287,7 +292,6 @@ fn dispatch_input(
         fd: fd.into(),
         ..swoole_rs_corebase::DataHead::default()
     });
-    let mode = state.config_ref().mode_;
     let dispatched = if mode == crate::Mode::Process {
         crate::factory::dispatch(server, &mut task)
     } else {

@@ -782,12 +782,14 @@ pub(crate) mod tests {
             {
                 return false;
             }
-            if self.req.footprint() > self.request_budget {
-                self.req.too_large = true;
-                return false;
-            }
-            self.request_admitted.push(self.req.footprint());
-            true
+            let (budget, admitted) = (self.request_budget, &mut self.request_admitted);
+            self.req.admit_form(|footprint| {
+                let fits = footprint <= budget;
+                if fits {
+                    admitted.push(footprint);
+                }
+                fits
+            })
         }
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)

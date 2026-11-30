@@ -597,12 +597,8 @@ impl<'a> Connection<'a> {
         let Some(socket) = self.socket() else {
             return swoole_rs_http::request_free(Some(request));
         };
-        let footprint = request.footprint();
         // A session socket holds nothing else.
-        let replaced = socket.edit(|socket| {
-            socket.count_request(footprint);
-            socket.hold_owner(request)
-        });
+        let replaced = socket.edit(|socket| socket.hold_request(request));
         if let Some(Ok(old)) = replaced.map(Box::<dyn core::any::Any>::downcast) {
             swoole_rs_http::request_free(Some(old));
         }

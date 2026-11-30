@@ -456,14 +456,13 @@ impl Connection for Read<'_> {
         }
         // The form, its parser and body buffer, grow the request: past the budget, it
         // is too large.
-        let request = self.request.get_or_insert_with(swoole_rs_http::request_new);
-        let growth = crate::framing_recv::Growth::Request(request.footprint());
+        let (port, conn, socket) = (self.port, self.conn, self.socket);
         let origin = c"ListenPort::readable_callback_http";
-        if crate::framing_recv::admits_growth(self.port, self.conn, self.socket, growth, origin) {
-            return true;
-        }
-        self.request().too_large = true;
-        false
+        let request = self.request.get_or_insert_with(swoole_rs_http::request_new);
+        request.admit_form(|footprint| {
+            let growth = crate::framing_recv::Growth::Request(footprint);
+            crate::framing_recv::admits_growth(port, conn, socket, growth, origin)
+        })
     }
 
     fn client(&mut self) -> (i64, String, i64) {

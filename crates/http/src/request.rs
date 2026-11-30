@@ -124,6 +124,12 @@ pub struct HttpRequest {
     pub chunk_scan_offset: usize,
 }
 
+impl swoole_rs_corebase::buffer::Footprint for HttpRequest {
+    fn footprint(&self) -> usize {
+        HttpRequest::footprint(self)
+    }
+}
+
 impl Default for HttpRequest {
     /// `HttpRequest()`.
     fn default() -> Self {
@@ -161,6 +167,16 @@ impl HttpRequest {
     #[must_use]
     pub fn footprint(&self) -> usize {
         size_of::<Self>() + self.form.as_deref().map_or(0, |form| form.footprint(None))
+    }
+
+    /// A new multipart form grows the request: whether `admits`, the connection's
+    /// memory budget, takes its footprint. A refusal makes the request too large.
+    pub fn admit_form(&mut self, admits: impl FnOnce(usize) -> bool) -> bool {
+        if admits(self.footprint()) {
+            return true;
+        }
+        self.too_large = true;
+        false
     }
 
     /// [`Self::footprint`] once its form's body buffer has grown to `body` bytes.

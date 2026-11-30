@@ -1029,6 +1029,21 @@ mod tests {
             "nothing more pending"
         );
         assert_eq!(calls(), [], "nothing reached a worker");
+
+        // Base mode makes no lasting copy: the worker runs inline on the reader's own
+        // buffer. The same dispatch needs no admission and goes.
+        let mut a = Accepted::new();
+        a.live.config_mut().mode_ = Mode::Base;
+        let conn = a.conn();
+        conn.recv_queued_bytes().store(15, Relaxed);
+        a.live.port().connection_max_memory.set(20);
+        let data = SendData::new(head, &payload);
+        calls();
+        assert!(
+            crate::reactor_entry::dispatch_data(a.serv(), conn, data, None),
+            "15 pending + 10 is not refused in base mode"
+        );
+        assert_ne!(calls(), [], "it reached the worker");
     }
 
     #[test]

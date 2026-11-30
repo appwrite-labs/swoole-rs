@@ -474,12 +474,17 @@ impl SocketFields {
         true
     }
 
-    /// The connection holds an HTTP request of `footprint` bytes between reads: what a
-    /// read's admitted growth left, which counts until it is
+    /// The socket holds `request` for its connection between reads, in place of any
+    /// earlier one, which it returns: its [footprint](crate::buffer::Footprint), what
+    /// a read's admitted growth left, counts until it is
     /// [released](Self::release_request).
     #[inline]
-    pub fn count_request(&mut self, footprint: usize) {
-        self.request = footprint;
+    pub fn hold_request<T: core::any::Any + crate::buffer::Footprint>(
+        &mut self,
+        request: Box<T>,
+    ) -> Option<Box<dyn core::any::Any>> {
+        self.request = request.footprint();
+        self.hold_owner(request)
     }
 
     /// The connection's HTTP request is gone: dispatched and freed, or freed with its

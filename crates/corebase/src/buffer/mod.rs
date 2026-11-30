@@ -110,6 +110,11 @@ impl Budget {
     }
 }
 
+/// What a held object costs its connection's [`Budget`]: the memory it holds.
+pub trait Footprint {
+    fn footprint(&self) -> usize;
+}
+
 impl AsRef<[u8]> for BoundedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
