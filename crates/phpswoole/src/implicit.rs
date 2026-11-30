@@ -67,6 +67,8 @@ fn implicit_fn(call: &Call) {
         call.set_long(i64::from(
             arg.map_or(0, |arg| swr_zval_facade_refcount(arg)),
         ));
+    } else if is(b"aio_task") {
+        aio_task(call, arg);
     } else if is(b"func_handler") {
         let lookup = arg.map_or_else(|| ZString::new(b""), Value::string);
         // A function PHP code defines has no internal handler.
@@ -90,4 +92,26 @@ fn implicit_fn(call: &Call) {
         message.push(b"'");
         EXCEPTION.throw(message.as_cstr(), SW_ERROR_INVALID_PARAMS as i64);
     }
+}
+
+/// Dispatch a test job and let the calling coroutine wait for its completion.
+fn aio_task(call: &Call, arg: Option<&Value>) {
+    let delay = arg.and_then(|value| match value.array() {
+        Some(options) => options.get(b"sleep").or_else(|| options.get(b"time")),
+        None => Some(value),
+    });
+    let seconds = delay.map_or(0.0, Value::double);
+    if bailout::pending() {
+        return;
+    }
+    if let Err(bailed) = crate::coroutine_check() {
+        bailed.defer();
+        return;
+    }
+    let duration = std::time::Duration::try_from_secs_f64(seconds).unwrap_or_default();
+    call.set_bool(swoole_rs_corebase::offload::async_job(&mut || {
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+    }));
 }
