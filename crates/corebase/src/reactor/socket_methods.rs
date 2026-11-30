@@ -472,16 +472,23 @@ pub struct DisarmedTimer(pub(crate) Option<crate::timer_key::Held>);
 /// timer, and the framing loop's wait and skip.
 impl SocketFields {
     /// The bytes kept from the last readable event, out of the socket for this read;
-    /// none when it kept none.
+    /// none when it kept none, and the read makes a `fresh` one. Either way, the
+    /// buffer the read holds still counts in [`Self::held_bytes`] (#5704), for a send
+    /// its callbacks make too, until it [keeps](Self::keep_recv_buffer) or
+    /// [returns](Self::return_recv) it: the only way a read takes it.
     #[inline]
     #[must_use]
-    pub fn take_recv_buffer(&mut self) -> Option<Box<crate::buffer::string::OwnedString>> {
-        self.recv_buffer.take()
+    pub fn lend_recv_buffer(
+        &mut self,
+        fresh: usize,
+    ) -> Option<Box<crate::buffer::string::OwnedString>> {
+        let recv = self.recv_buffer.take();
+        self.lent_recv = recv.as_deref().map_or(fresh, |recv| recv.size());
+        recv
     }
 
-    /// A readable event holds `bytes` of receive buffer out of the socket, which
-    /// [`Self::held_bytes`] counts until it [keeps](Self::keep_recv_buffer) or
-    /// [returns](Self::return_recv) them.
+    /// The readable event's buffer grew to `bytes`, which [`Self::held_bytes`] counts
+    /// until it [keeps](Self::keep_recv_buffer) or [returns](Self::return_recv) it.
     #[inline]
     pub fn lend_recv(&mut self, bytes: usize) {
         self.lent_recv = bytes;
