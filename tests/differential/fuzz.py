@@ -423,6 +423,13 @@ def run_program(engines, workdir, keep, private, seed, index):
     return row
 
 
+def status(rows, sanitized):
+    """The exit status: 1 when any program diverged or any case failed. Under a
+    sanitizer a case's control may stop where the uninstrumented run checks it."""
+    passing = ('same', 'control-crash') if sanitized else ('same',)
+    return int(any(row['verdict'] == 'divergent' or 'case' in row and row['verdict'] not in passing for row in rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--engine', action='append', default=[], help='NAME=EXT; the first is the control')
@@ -471,9 +478,7 @@ def main():
     for row in report['findings']:
         print(f"{row['verdict']}: {row.get('case') or f'seed {args.seed} program {row['program']}'}", file=sys.stderr)
     print(json.dumps(counts))
-    # Under a sanitizer a case's control may stop where the uninstrumented run checks it.
-    passing = ('same', 'control-crash') if sanitized else ('same',)
-    return 1 if counts['divergent'] or any('case' in row and row['verdict'] not in passing for row in rows) else 0
+    return status(rows, sanitized)
 
 
 if __name__ == '__main__':
