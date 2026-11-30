@@ -580,6 +580,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no AF_UNIX sockets")]
     fn a_forwarder_sends_whole_datagrams_and_queues_in_order_once_its_peer_is_full() {
         let path = scratch("peer.sock");
         _ = std::fs::remove_file(&path);
@@ -618,6 +619,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no AF_UNIX sockets")]
     fn a_channel_keeps_results_in_order_within_its_limit_and_forgets_a_lost_peer() {
         let path = scratch("channel.sock");
         _ = std::fs::remove_file(&path);

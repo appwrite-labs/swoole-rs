@@ -674,6 +674,18 @@ impl<'a> Server<'a> {
         self.find_port(|config| port == 0 || config.port.get() == port)
     }
 
+    /// Look up a configured listener when a worker thread replays `Server::listen`.
+    #[must_use]
+    pub fn port_by_address(self, kind: c_int, host: &[u8], port: c_int) -> Option<Port<'a>> {
+        let ssl = swoole_rs_corebase::constants::SocketFlag::SW_SOCK_SSL.bits();
+        self.find_port(|config| {
+            config.r#type == kind & !ssl
+                && config.ssl == (kind & ssl != 0)
+                && config.port.get() == port
+                && config.host_bytes() == host
+        })
+    }
+
     /// The first of `serv->ports` whose settings `wanted` accepts.
     pub fn find_port(self, wanted: impl Fn(&PortConfig) -> bool) -> Option<Port<'a>> {
         self.ports().iter().find(|port| wanted(port.config()))

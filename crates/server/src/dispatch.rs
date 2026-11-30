@@ -754,6 +754,12 @@ mod tests {
         assert!(!serv.config().have_dgram_sock.get());
 
         let port = add_port(serv, SOCK_UDP | SOCK_SSL, c"127.0.0.1", 9501).unwrap();
+        assert_eq!(
+            serv.port_by_address(SOCK_UDP | SOCK_SSL, b"127.0.0.1", 9501)
+                .map(Port::raw),
+            Some(port.raw())
+        );
+        assert!(serv.port_by_address(SOCK_UDP, b"127.0.0.1", 9501).is_none());
         let config = port.config();
         assert_eq!(
             (config.r#type, config.ssl, config.port.get()),

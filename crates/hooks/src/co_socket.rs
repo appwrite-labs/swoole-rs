@@ -1512,6 +1512,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri can't get a socketpair's peer name")]
     fn reinit_swaps_the_socket_and_keeps_a_lent_one_until_the_loan_ends() {
         use std::io::{ErrorKind, Read};
         use std::os::{fd::IntoRawFd, unix::net::UnixStream};
