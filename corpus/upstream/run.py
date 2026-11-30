@@ -145,6 +145,12 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         'any engine (about 51 of the 58977 lengths: 0.9% of runs at 10 packets, 2.1% at 25; local '
         'loop at 25: upstream 3 of 300, cargo 6 of 198; with lengths forced to 1024-1060, 192 of 200 packets '
         'on upstream and 190 of 200 on cargo, #5649)',
+        'tests/swoole_http2_server/flow_control_invalid_updates.phpt':
+        "in SWOOLE_PROCESS mode its server wakes the client from WorkerStart, and a worker is "
+        'forked before the master listens on both engines (master.cc starts the factory, then '
+        "the reactor threads listen), so the client's first connect can be refused (same "
+        'instrumented loop under CPU load: upstream 31 of 300, cargo 11 of 80; 0 of 200 on cargo once '
+        'the client waits for the listener, #5880)',
         'tests/swoole_websocket_server/compression_incompressible.phpt':
         "disconnect() pushes the close frame, then closes the session; the client closes on "
         "receiving it, and when the reactor thread handles that first the session is gone and "
