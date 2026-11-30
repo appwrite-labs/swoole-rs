@@ -30,3 +30,25 @@ class PidMask(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ExitStatus(unittest.TestCase):
+    """A kept case must be compared; a generated program whose control stops is only counted."""
+
+    def test_a_case_whose_control_stops_fails_the_run(self):
+        self.assertEqual(fuzz.status([{'case': 'a.php', 'verdict': 'control-crash'}], sanitized=False), 1)
+
+    def test_under_a_sanitizer_it_passes(self):
+        self.assertEqual(fuzz.status([{'case': 'a.php', 'verdict': 'control-crash'}], sanitized=True), 0)
+
+    def test_a_program_whose_control_stops_is_only_counted(self):
+        self.assertEqual(fuzz.status([{'program': 3, 'verdict': 'control-crash'}], sanitized=False), 0)
+
+    def test_a_divergent_program_and_a_flaky_or_timed_out_case_fail(self):
+        for row in [{'program': 3, 'verdict': 'divergent'}, {'case': 'a.php', 'verdict': 'flaky'}, {'case': 'a.php', 'verdict': 'timeout'}]:
+            for sanitized in (False, True):
+                self.assertEqual(fuzz.status([row], sanitized), 1)
+
+    def test_same_rows_and_a_flaky_program_pass(self):
+        rows = [{'program': 1, 'verdict': 'same'}, {'case': 'a.php', 'verdict': 'same'}, {'program': 2, 'verdict': 'flaky'}]
+        self.assertEqual(fuzz.status(rows, sanitized=False), 0)

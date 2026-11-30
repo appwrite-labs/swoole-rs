@@ -129,6 +129,7 @@ static inline php_ssh2_channel_data *channel_data_create(
 /* Rust (crates/ssh2/src/php.rs): ssh2_connect's session, for the wrappers too. */
 extern "C" void swr_ssh2_forward_enter(LIBSSH2_SESSION *session);
 extern "C" void swr_ssh2_forward_leave(LIBSSH2_SESSION *session);
+extern "C" bool swr_ssh2_forward_closed(LIBSSH2_SESSION *session);
 extern "C" LIBSSH2_SESSION *php_ssh2_session_connect(const char *host, int port, zval *methods, zval *callbacks);
 /* Rust (crates/ssh2/src/php.rs): ssh2_shell's channel, for the ssh2.shell:// wrapper too. */
 extern "C" LIBSSH2_CHANNEL *swr_ssh2_shell_channel(

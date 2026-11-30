@@ -274,6 +274,9 @@ def plan(args, reports):
         if integrate:
             script('phphelpers-module', 'tests/modules/phphelpers/module.py', *php_for('curl'), *engines,
                    '--build-manifest', built, *report('phphelpers-module'))
+    if 'httpbindings' in modules:
+        pytest('httpbindings-coro-length-func', 'tests/modules/httpbindings/test_coro_length_func.py',
+               *php_for('curl'), '--engine', f'cargo={cargo}')
     if 'ports' in modules:
         # SNI resolves its port inside the callback; exercise the production wrapper,
         # not only the protocol-plan and scalar-setting mini gates.
@@ -281,6 +284,7 @@ def plan(args, reports):
         script('ports-sni-originals', 'corpus/upstream/run.py',
                '--manifest', 'tests/modules/ports/sni-originals.json', *php_for('curl', 'sockets'), *sni_engines,
                '--require-all', '--isolate-cases', *report('ports-sni-originals'))
+        pytest('ports-callback-reentry', 'tests/modules/ports/test_callback_reentry.py', *php, '--engine', f'cargo={cargo}')
         if integrate:
             script('ports-configuration', 'tests/modules/ports/configuration.py', *php_for('curl', 'sockets'), *engines,
                    '--build-manifest', built, *report('ports-configuration'))
