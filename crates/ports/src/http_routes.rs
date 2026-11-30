@@ -66,7 +66,9 @@ pub fn length_size(
 /// callback, from the protocol and socket it is called with.
 #[derive(Clone, Copy)]
 pub(crate) struct Session<'a> {
-    pub(crate) port: Option<&'a swoole_rs_server::port_config::PortConfig>,
+    /// The connection's own port: its settings, the memory budget among them. Every
+    /// session has one, so nothing falls back to a default.
+    pub(crate) port: &'a swoole_rs_server::port_config::PortConfig,
     pub(crate) server: swoole_rs_server::view::Server<'a>,
     pub(crate) conn: Connection<'a>,
     pub(crate) socket: swoole_rs_corebase::reactor::Socket<'a>,
@@ -78,8 +80,12 @@ impl Session<'_> {
     /// under TLS) is dropped, not a read error: that would abort the close and lose the
     /// output. A refused dispatch ran no callback, so the connection is still the one read.
     pub(crate) fn task(self, data: swoole_rs_server::SendData<'_>) -> bool {
-        swoole_rs_server::reactor_entry::dispatch_data(self.server, self.conn, data, self.port)
-            || self.conn.close_queued()
+        swoole_rs_server::reactor_entry::dispatch_data(
+            self.server,
+            self.conn,
+            data,
+            Some(self.port),
+        ) || self.conn.close_queued()
     }
 }
 
@@ -127,7 +133,7 @@ pub mod exports {
     /// connection's socket, which counts the message while it is held (#5704).
     #[derive(Clone, Copy)]
     pub(super) struct Message<'a> {
-        port: Option<&'a swoole_rs_server::port_config::PortConfig>,
+        port: &'a swoole_rs_server::port_config::PortConfig,
         session: libc::c_long,
         socket: Socket<'a>,
     }
@@ -138,7 +144,7 @@ pub mod exports {
         }
 
         pub(super) const fn new(
-            port: Option<&'a swoole_rs_server::port_config::PortConfig>,
+            port: &'a swoole_rs_server::port_config::PortConfig,
             session: libc::c_long,
             socket: Socket<'a>,
         ) -> Self {
@@ -195,10 +201,7 @@ pub mod exports {
         /// beside everything else the socket holds; a refusal is logged and answered.
         #[inline]
         fn admits(self, size: usize) -> bool {
-            let budget = self.port.map_or(
-                Budget::DEFAULT,
-                swoole_rs_server::port_config::PortConfig::budget,
-            );
+            let budget = self.port.budget();
             if self.socket.edit(|f| f.admit_fragment(budget, size)) {
                 return true;
             }
@@ -455,12 +458,16 @@ pub mod exports {
             let Some(conn) = server.at(socket.fd()) else {
                 return false;
             };
+            // The port the connection arrived on, as `send.rs` finds it.
+            let Some(port) = server.port_of_server_fd(conn.server_fd()) else {
+                return false;
+            };
             let info = DataHead {
                 len: u32::try_from(package.len()).unwrap_or(u32::MAX),
                 ..DataHead::default()
             };
             let s = Session {
-                port: None,
+                port,
                 server,
                 conn,
                 socket,
@@ -710,7 +717,7 @@ mod tests {
         let held = || socket.read(SocketFields::held_bytes);
         let port = swoole_rs_server::port_config::PortConfig::boxed(2 << 20);
         port.connection_max_memory.set(300);
-        let message = exports::Message::new(Some(&port), 7, socket);
+        let message = exports::Message::new(&port, 7, socket);
 
         let mut buffer = message.start(&[b'a'; 100]).expect("within the budget");
         assert_eq!(held(), buffer.size(), "a held message counts");
