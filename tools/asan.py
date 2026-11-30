@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swoole under AddressSanitizer and UndefinedBehaviorSanitizer (#1899).
+r"""Swoole under AddressSanitizer and UndefinedBehaviorSanitizer (#1899).
 
 PHP, the extension's C/C++ (upstream sources and the native/ shims, which the crates'
 build scripts compile with CC and CFLAGS) and the Rust crates are all instrumented:
@@ -44,7 +44,9 @@ SANITIZE = '-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-poin
 
 
 def compilers(shims):
-    """One runtime and locale-correct, instrumented case comparisons at every link."""
+    """One runtime and locale-correct, instrumented case comparisons at every link, and
+    libstdc++ loaded with every executable: the runtime looks up the __cxa_throw it
+    intercepts once, at startup, so a C program (PHP) that loads C++ later could not throw."""
     shims.mkdir(parents=True, exist_ok=True)
     case = shims / 'case.o'
     subprocess.run(['clang', *SANITIZE.split(), '-fPIC', '-fno-builtin', '-c',
@@ -57,7 +59,7 @@ case "$*" in --version|-v|-V|-dump*|-print*) exec {command};; esac
 for arg; do
     case "$arg" in -c|-E|-S|{shlex.quote(str(case))}) exec {command};; esac
 done
-exec {command} {shlex.quote(str(case))}
+exec {command} {shlex.quote(str(case))} -Wl,--push-state,--no-as-needed -lstdc++ -Wl,--pop-state
 ''')
         (shims / name).chmod(0o755)
     return {**os.environ, 'CC': str(shims / 'cc'), 'CXX': str(shims / 'c++'),
@@ -81,7 +83,9 @@ def main():
                    env=compiler_env, check=True)
     host = next(line.split()[1] for line in subprocess.check_output(['rustc', '-vV'], text=True).splitlines()
                 if line.startswith('host:'))
-    build = {**compiler_env, 'CFLAGS': SANITIZE, 'CXXFLAGS': SANITIZE, 'LDFLAGS': SANITIZE, 'RUSTC_BOOTSTRAP': '1',
+    # Line tables, so a C or C++ frame names its source file by path: origin() goes by paths.
+    build = {**compiler_env, 'CFLAGS': SANITIZE + ' -g1', 'CXXFLAGS': SANITIZE + ' -g1', 'LDFLAGS': SANITIZE,
+             'RUSTC_BOOTSTRAP': '1',
              'RUSTFLAGS': '-Zsanitizer=address -Zexternal-clangrt=yes -Cforce-frame-pointers=yes -Cllvm-args=-asan-globals=0',
              # As `cargo --target`: build scripts and proc macros, which rustc loads, stay uninstrumented.
              'CARGO_BUILD_TARGET': host}
@@ -94,9 +98,11 @@ def main():
         directory = reports / stage
         directory.mkdir()
         options = f'log_path={directory}/report:print_stacktrace=1'
+        # An ASan report that ends its process lists the modules it had loaded, so one whose stack
+        # names no repository code (ASan can't walk a coroutine stack it wasn't told of) has an origin.
         return {**build, 'PATH': f"{php / 'bin'}{os.pathsep}{build['PATH']}", 'USE_ZEND_ALLOC': '0',
-                'USE_TRACKED_ALLOC': '1', 'ASAN_OPTIONS': options, 'LSAN_OPTIONS': options + leaks,
-                'UBSAN_OPTIONS': options}
+                'USE_TRACKED_ALLOC': '1', 'ASAN_OPTIONS': options + ':print_module_map=1',
+                'LSAN_OPTIONS': options + leaks, 'UBSAN_OPTIONS': options}
 
     run = environment('gates')
     gates = [sys.executable, 'tools/dev.py', 'integrate', '--all-modules', '--php', str(php / 'bin/php')]
