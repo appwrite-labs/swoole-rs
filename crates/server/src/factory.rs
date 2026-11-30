@@ -429,6 +429,8 @@ impl crate::hybrid::Hybrid for Linked {
         if socket.is_some_and(|file| !listen_task_socket(serv, file)) {
             pool::destroy(crate::process_pool_native(), pool_ref);
             pool_ref.reset();
+            // Startup stops here, before the step that would remove it.
+            serv.state().destroy_task_result_dir();
             return false;
         }
         true

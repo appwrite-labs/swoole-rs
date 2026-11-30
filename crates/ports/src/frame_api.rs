@@ -35,11 +35,6 @@ pub struct Frame {
     pub payload: *mut c_char,
 }
 
-/// Upstream encoders fail a masked header-only frame after appending it.
-fn header_only_mask(flags: FrameFlags) -> bool {
-    flags.is_masked() && flags.is_header_only()
-}
-
 /// `encode`/`pack_close_frame`'s tail: reserve `size` bytes past the buffer's
 /// length, and append what `write` writes there: whether it wrote `size`.
 fn append_frame(
@@ -68,10 +63,10 @@ fn control_warning(origin: &CStr, opcode: u8, fin: u8, length: usize) {
 
 /// `decode`'s checks and warnings over `length` writable bytes; the payload is
 /// unmasked in place. `Err` carries the decoded header of a rejected frame and
-/// whether its lengths were filled in (a compressed control frame).
+/// whether its lengths were filled in (an invalid control frame).
 ///
 /// # Errors
-/// An incomplete frame or a compressed control frame, after upstream's warning.
+/// An incomplete frame or an invalid control frame, after upstream's warning.
 ///
 #[inline]
 pub fn decode_frame(data: &mut [u8]) -> Result<DecodedFrame, (DecodedFrame, bool)> {
@@ -82,12 +77,15 @@ pub fn decode_frame(data: &mut [u8]) -> Result<DecodedFrame, (DecodedFrame, bool
     };
     let decoded = error.frame;
     let expected = match error.kind {
-        DecodeErrorKind::CompressedControl => {
+        DecodeErrorKind::InvalidControl => {
             log::warning(
-                c"websocket::decode",
+                c"websocket::parse_frame",
                 format_args!(
-                    "invalid compressed websocket control frame received: opcode={}",
-                    decoded.opcode.code()
+                    "invalid websocket control frame received: opcode={}, rsv1={}, fin={}, payload_length={}",
+                    decoded.opcode.code(),
+                    u8::from(decoded.flags.is_compressed()),
+                    u8::from(decoded.flags.is_final()),
+                    decoded.payload_length
                 ),
             );
             return Err((decoded, true));
@@ -99,7 +97,7 @@ pub fn decode_frame(data: &mut [u8]) -> Result<DecodedFrame, (DecodedFrame, bool
     log::error_log(
         LOG_WARNING,
         INCOMPLETE_PACKET,
-        c"websocket::decode",
+        c"websocket::parse_frame",
         format_args!("incomplete packet, expected length is {expected}, actual length is {length}"),
     );
     Err((decoded, false))
@@ -126,16 +124,17 @@ pub fn encode(buffer: &mut StringBuffer, data: &[u8], opcode: u8, flags: u8) -> 
     let data = if flags.is_header_only() { &[] } else { data };
     append_frame(buffer, size, |out| {
         encode_frame(length, data, opcode, flags, out)
-    }) && !header_only_mask(flags)
+    })
 }
 
 /// `bool decode(Frame *frame, char *data, size_t length)`: `frame.payload` points
 /// into `data`.
 pub fn decode(frame: &mut Frame, data: &mut [u8]) -> bool {
-    let result = decode_frame(data);
-    let (decoded, ok, filled) = match result {
-        Ok(decoded) => (decoded, true, true),
-        Err((decoded, filled)) => (decoded, false, filled),
+    // An incomplete frame leaves `frame` as it was.
+    let (decoded, ok) = match decode_frame(data) {
+        Ok(decoded) => (decoded, true),
+        Err((decoded, true)) => (decoded, false),
+        Err((_, false)) => return false,
     };
     let flags = decoded.flags.bits();
     // Header's bitfields: FIN 1 -> bit 7, RSV1 4 -> 6, RSV2 8 -> 5, RSV3 16 -> 4.
@@ -145,11 +144,8 @@ pub fn decode(frame: &mut Frame, data: &mut [u8]) -> bool {
         | ((flags & 4) << 4)
         | ((flags & FIN) << 7);
     frame.header[1] = (decoded.length_code & 127) | ((flags & MASK) << 2);
-    if filled {
-        let header_length = decoded.header_length.c_cast::<u16>();
-        frame.header_length = header_length;
-        frame.payload_length = decoded.payload_length;
-    }
+    frame.header_length = decoded.header_length.c_cast::<u16>();
+    frame.payload_length = decoded.payload_length;
     if ok {
         frame.payload = if decoded.payload_length == 0 {
             std::ptr::null_mut()
@@ -187,7 +183,6 @@ pub fn pack_close_frame(buffer: &mut StringBuffer, code: c_int, reason: &[u8], f
         return false;
     };
     append_frame(buffer, size, |out| encode_close(code, reason, flags, out))
-        && !header_only_mask(flags)
 }
 
 /// `void print_frame(const Frame *frame)`, of a frame's `header` and its payload's bytes.
@@ -243,12 +238,12 @@ mod tests {
         buffer.dispose();
     }
 
-    /// A header-only masked frame is appended and then reported as a failure.
+    /// A header-only masked frame is its header and key.
     #[test]
-    fn masked_header_only_appends_but_fails() {
+    fn masked_header_only_appends_its_header() {
         const HEADER_ONLY: u8 = 64;
         let mut buffer = string();
-        assert!(!encode(&mut buffer, &[0; 10], 2, FIN | MASK | HEADER_ONLY));
+        assert!(encode(&mut buffer, &[0; 10], 2, FIN | MASK | HEADER_ONLY));
         assert_eq!(buffer.len(), 6);
         buffer.dispose();
     }
@@ -268,23 +263,21 @@ mod tests {
         buffer.dispose();
     }
 
-    /// An incomplete frame fails and leaves the lengths alone; a compressed
-    /// control frame fails with its lengths filled in.
+    /// An incomplete frame fails and leaves the frame alone; an invalid control
+    /// frame fails with its header and lengths filled in.
     #[test]
     fn rejected_frames_fill_what_upstream_fills() {
         let mut frame = Frame::default();
         let mut short = *b"\x81\x05he";
         assert!(!decode(&mut frame, &mut short));
-        assert_eq!(
-            (frame.header[0], frame.header[1], frame.payload_length),
-            (0x81, 5, 0)
-        );
-        let mut ping = *b"\xc9\x01x";
-        assert!(!decode(&mut frame, &mut ping));
-        assert_eq!(
-            (frame.header[0], frame.header_length, frame.payload_length),
-            (0xc9, 2, 1)
-        );
+        assert_eq!((frame.header, frame.payload_length), ([0, 0], 0));
+        for (mut ping, first) in [(*b"\xc9\x01x", 0xc9), (*b"\x09\x01x", 0x09)] {
+            assert!(!decode(&mut frame, &mut ping));
+            assert_eq!(
+                (frame.header[0], frame.header_length, frame.payload_length),
+                (first, 2, 1)
+            );
+        }
     }
 
     // core-tests/src/server/http_server.cpp: websocket_encode.

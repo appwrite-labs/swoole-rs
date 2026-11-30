@@ -32,13 +32,14 @@ def cases():
     tail = b'tail'
     values = [
         ('empty', [b'']), ('binary', [b'a\0b\r\nc']),
-        ('null', [None]), ('integer', [42, -1, 2147483648]),
+        ('null', [None]), ('integer', [42, -1, 2147483647, -2147483647]),
         ('mixed', [None, b'', -3, b'binary\0', None]),
         ('many', [str(i).encode() for i in range(97)]),
         ('large', [b'x\0' * 1048576]),
     ]
+    # A command is matched over all its bytes: one with an embedded NUL is not its prefix.
     commands = [(b'ECHO', 'ECHO'), (b'mIxEd', 'MiXeD'), (b'l' * 63, 'l' * 63),
-                (b'ECHO\0ignored', 'ECHO')]
+                (b'ECHO\0ignored', None)]
     for command, label in commands:
         for name, params in values:
             all_params = [*params, tail]
@@ -50,21 +51,26 @@ def cases():
                     typed.append(['null', None])
                 elif isinstance(value, int):
                     fields.append(b':' + str(value).encode() + b'\r\n')
-                    typed.append(['int', (value + 2**31) % 2**32 - 2**31])
+                    typed.append(['int', value])
                 else:
                     fields.append(bulk(value))
                     typed.append(['string', base64.b64encode(value).decode()])
             count = 1 + sum(isinstance(value, bytes) for value in all_params)
-            yield command.hex() + '-' + name, b'*' + str(count).encode() + b'\r\n' + b''.join(fields), [label, typed]
-    for prefix, expected in [(b':+17\r\n', ['int', 17]), (b'$-1\r\n', ['null', None])]:
+            wire = b'*' + str(count).encode() + b'\r\n' + b''.join(fields)
+            # The unknown-command reply prints the command up to its first NUL.
+            yield command.hex() + '-' + name, wire, [label, typed] if label else b"-ERR unknown command 'ECHO'\r\n"
+    for prefix, expected in [(b':17\r\n', ['int', 17]), (b'$-1\r\n', ['null', None])]:
         yield 'before-command-' + expected[0], b'*2\r\n' + prefix + bulk(b'ECHO') + bulk(tail), ['ECHO', [expected, ['string', base64.b64encode(tail).decode()]]]
     for index, (number, expected) in enumerate([
-        (b'  +00017', 17), (b'\t-0002', -2),
-        (b'9223372036854775808', -1), (b'-9223372036854775809', 0),
-        (b'999999999999999999999999999999999999', -1),
+        (b'00017', 17), (b'-0002', -2), (b'2147483647', 2147483647), (b'-2147483647', -2147483647),
+        # Not decimal digits after an optional minus, or a magnitude above INT32_MAX: the connection closes.
+        (b'  +00017', None), (b'+17', None), (b'\t-0002', None), (b'2147483648', None), (b'-2147483648', None),
+        (b'9223372036854775808', None), (b'-9223372036854775809', None),
+        (b'999999999999999999999999999999999999', None),
     ]):
         wire = b'*2\r\n' + bulk(b'ECHO') + b':' + number + b'\r\n' + bulk(tail)
-        yield 'number-' + str(index), wire, ['ECHO', [['int', expected], ['string', base64.b64encode(tail).decode()]]]
+        yield 'number-' + str(index), wire, expected is not None and [
+            'ECHO', [['int', expected], ['string', base64.b64encode(tail).decode()]]]
 
 
 def run(engine, mode, coroutines, output):
@@ -76,10 +82,18 @@ def run(engine, mode, coroutines, output):
             with socket.create_connection(('127.0.0.1', port), timeout=5) as peer:
                 peer.settimeout(5)
                 peer.sendall(wire)
+                if expected is False:
+                    assert peer.recv(1) == b'', name
+                    row.update(reply_sha256=hashlib.sha256(b'').hexdigest(), passed=True)
+                    continue
                 header = b''
                 while not header.endswith(b'\r\n'):
                     header += read(peer, 1)
                     assert len(header) < 32, (name, header)
+                if isinstance(expected, bytes):
+                    assert header == expected, (name, header)
+                    row.update(reply_sha256=hashlib.sha256(header).hexdigest(), passed=True)
+                    continue
                 assert header.startswith(b'$'), (name, header)
                 length = int(header[1:-2])
                 body = read(peer, length)
@@ -97,7 +111,7 @@ def main():
     parser.add_argument('--output', type=Path, default=ROOT / 'target/reports/protocols-request.json')
     args = parser.parse_args()
     report = {'created_utc': datetime.now(timezone.utc).isoformat(), 'engines': [], 'results': [],
-              'scope': 'Actual native PHP request dispatcher: null/int order, first string command, routing, binary/empty strings, overflow and 2MiB payloads; no optional clients.'}
+              'scope': 'Actual native PHP request dispatcher: null/int order, first string command, whole-command routing, binary/empty strings, rejected numbers and 2MiB payloads; no optional clients.'}
     for engine in parse_engines(args.engine, args.php, args.php_extension):
         report['engines'].append(engine.metadata())
         for mode, coroutines in [('base', False), ('base', True), ('process', False), ('process', True)]:

@@ -80,11 +80,15 @@ pub fn system_gethostbyname(name: &[u8], domain: c_int, deadline: Deadline) -> V
     result
 }
 /// `swoole_name_resolver_lookup(name, ctx)`: the registered resolvers, then the
-/// coroutine or blocking lookup; the answer goes to `out`.
+/// coroutine or blocking lookup; the answer goes to `out` (empty beforehand). A resolver
+/// that ends the lookup with no answer leaves `SW_ERROR_DNSLOOKUP_RESOLVE_FAILED`.
 ///
 /// A PHP resolver may bail out, so this frame holds nothing to drop across them.
 pub fn name_resolver_lookup(name: &[u8], ctx: &mut NameResolverContext, out: &mut Vec<u8>) {
     if swr_v1_core_name_resolver_resolve(name, ctx, out) {
+        if out.is_empty() {
+            log::set_last_error(swoole_rs_corebase::net_address::DNSLOOKUP_RESOLVE_FAILED);
+        }
         return;
     }
     *out = if swoole_rs_corebase::coroutine::current().is_null() {

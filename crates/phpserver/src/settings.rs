@@ -2,16 +2,14 @@
 //! order upstream reads them in, written straight into the Server's Rust
 //! records, including the build switches config.h would define.
 use crate::lifecycle::ServerObject;
-use crate::server::{display_errors, fatal, server, set_last_error};
+use crate::server::{display_errors, server, set_last_error};
 use std::{
     ffi::{CStr, CString, c_int},
     sync::atomic::Ordering,
 };
 use swoole_rs_corebase::CCast;
 use swoole_rs_server::{ServerText, server_methods, view};
-use swoole_rs_zend::{
-    Array, Call, E_ERROR, E_WARNING, Owned, Value, ZString, bailout, message, report,
-};
+use swoole_rs_zend::{Array, Call, E_WARNING, Owned, Value, ZString, bailout, message, report};
 
 /// `SW_ERROR_PHP_RUNTIME_NOTICE`, `SW_ERROR_SERVER_UNRELATED_THREAD`.
 const SW_ERROR_PHP_RUNTIME_NOTICE: c_int =
@@ -331,8 +329,8 @@ fn set(call: &Call) {
             "server is running, unable to execute {}->set",
             name.to_string_lossy()
         );
-        fatal(E_WARNING, text.as_cstr());
-        return call.set_bool(false);
+        invalid_setting(text.as_cstr());
+        return;
     }
     let Ok(vht) = call.arity(1, 1).and_then(|()| call.array(1)) else {
         return call.set_bool(false);
@@ -662,7 +660,7 @@ fn http(s: &Settings) -> Result<Option<ZString>, Stop> {
                     "Unable to create upload_tmp_dir[{}]",
                     String::from_utf8_lossy(shown)
                 );
-                fatal(E_ERROR, text.as_cstr());
+                invalid_setting(text.as_cstr());
             }
             created
         })?;
@@ -681,7 +679,7 @@ fn http(s: &Settings) -> Result<Option<ZString>, Stop> {
         let configured = Settings::string(value, |root| {
             if i64::try_from(root.len()).unwrap_or(i64::MAX) >= path_max {
                 let text = message!("The length of document_root must be less than {path_max}");
-                fatal(E_ERROR, text.as_cstr());
+                invalid_setting(text.as_cstr());
                 return false;
             }
             server_methods::set_document_root(s.serv, root)

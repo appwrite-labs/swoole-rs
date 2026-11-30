@@ -1,7 +1,8 @@
 // upstream/ holds unmodified Swoole files: src/protocol/http.cc is from v6.2.6
-// (13d2f336), swoole_version.h from v6.3.0, and the rest from v6.2.5 (76c657d8). candidate/
-// holds base.cc as the hybrid shipped it before Rust replaced the file outright: its
-// bodies call Rust, so its oracle runs Rust against upstream through the same C++.
+// (13d2f336), swoole_version.h and the WebSocket files from v6.3.0, and the rest from
+// v6.2.5 (76c657d8). candidate/ holds base.cc as the hybrid shipped it before Rust
+// replaced the file outright: its bodies call Rust, so its oracle runs Rust against
+// upstream through the same C++.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -582,13 +583,8 @@ fn websocket() {
         fs::read_to_string("upstream/src/protocol/websocket.cc").expect("vendored websocket.cc");
     let header =
         fs::read_to_string("upstream/include/swoole_websocket.h").expect("vendored header");
-    let constants: String = header
-        .lines()
-        .filter(|line| line.starts_with("#define SW_WEBSOCKET_"))
-        .flat_map(|line| [line, "\n"])
-        .collect();
     let text = [
-        constants,
+        slice(&header, "#define SW_WEBSOCKET_", "namespace swoole {"),
         slice(&header, "enum Flag {", "#define WEBSOCKET_VERSION"),
         slice(&header, "enum Opcode {", "enum CloseReason {"),
         slice(
@@ -598,7 +594,7 @@ fn websocket() {
         ),
         slice(
             &source,
-            "static ssize_t get_package_length_impl",
+            "static inline uint16_t load_uint16(",
             "void print_frame(",
         ),
     ]
@@ -616,11 +612,7 @@ fn websocket() {
     fs::write(out("websocket_bits.inc"), bits).unwrap();
     fs::write(
         out("websocket_pack.inc"),
-        slice(
-            &server,
-            "    bool need_compress =",
-            "    if (need_compress)",
-        ),
+        slice(&server, "    bool need_compress =", "#ifndef SW_HAVE_ZLIB"),
     )
     .unwrap();
     // The condition alone, without its `if (` and `) {`.

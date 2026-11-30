@@ -25,8 +25,8 @@ callback that can bail out runs beneath a Rust frame.
 - PHP request decoding shares the bounded Rust RESP cursor. Zend arrays keep
   nulls and integer ordering, even before the first string command.
 - Handler keys use one Rust normalizer for registration, property lookup and
-  dispatch: `_handler_` prefix, 63-byte truncation, embedded-NUL stop, ASCII
-  lowercase.
+  dispatch: `_handler_` prefix, every command byte (an embedded NUL included), ASCII
+  lowercase. A command of 64 bytes or more is refused.
 - PHP reply encoding: PHP NIL=1 differs from native codec NIL=7. Present-empty
   status/error differs from missing; empty bulk values in both formatters
   have a zero length and a trailing CRLF. Embedded-NUL status/key truncation, unsigned numeric

@@ -119,6 +119,11 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         'tests/swoole_coroutine/dnslookup_ipv6.phpt':
         "the verdict depends on the runner's resolver reply, and both engines fail on some "
         'replies (#428)',
+        'tests/swoole_process_pool/message_bus_sync_timer.phpt':
+        "a worker the master's SIGTERM reaches between its running check and its pipe poll "
+        'blocks in a poll with no timeout; the master waits for worker 0 only and exits, and '
+        'the orphan holds stdout to the deadline on both engines (local loop: upstream 14 of '
+        '100, Cargo 1 of 300; Cargo 2 of 10 scheduled runs, #5837)',
         'tests/swoole_runtime/nonblock.phpt':
         'it connects to live www.baidu.com:80 with a 1 s timeout, and every engine sometimes '
         'misses it with the same "Unable to connect" (16 merge-tier runs: upstream 3/32, hybrid '
@@ -471,7 +476,7 @@ def group_leftovers(group, members):
 RUNNER_ENV = frozenset("""
     PATH LANG LANGUAGE TZ SystemRoot SHELL CC LD_LIBRARY_PATH DYLD_LIBRARY_PATH
     SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE OPENSSL_CONF ODBCSYSINI ODBCINI TNS_ADMIN
-    ASAN_OPTIONS LSAN_OPTIONS UBSAN_OPTIONS TSAN_OPTIONS USE_ZEND_ALLOC
+    ASAN_OPTIONS LSAN_OPTIONS UBSAN_OPTIONS TSAN_OPTIONS USE_ZEND_ALLOC USE_TRACKED_ALLOC
     CI GITHUB_ACTIONS CI_NO_IPV6 MACOS_DEV HAS_NETSTAT SKIP_ASAN SKIP_ONLINE_TESTS SKIP_SLOW_TESTS
     FTP_HOST FTP_PORT FTP_USER FTP_PASS HTTPBIN_SERVER_HOST HTTPBIN_SERVER_PORT
     SWOOLE_CI_IN_MACOS SWOOLE_DEBUG SWOOLE_DIR SWOOLE_TRACE_FLAGS

@@ -838,18 +838,13 @@ fn get_client_list(call: &Call) {
             Some(conn) => conn.fd(),
         }
     };
-    let max_fd = bounds.max_fd();
-    if start_fd >= max_fd {
-        return call.set_bool(false);
-    }
+    // No session past the last descriptor: an empty list, not a failure.
     call.set_array();
-    for fd in start_fd + 1..=max_fd {
-        if let Some(conn) = serv.iterated(fd) {
-            let session_id = conn.session_id();
-            if session_id <= 0 {
-                continue;
-            }
-            call.add_next_index_long(session_id);
+    for fd in start_fd.saturating_add(1)..=bounds.max_fd() {
+        if let Some(conn) = serv.iterated(fd)
+            && conn.session_id() > 0
+        {
+            call.add_next_index_long(conn.session_id());
             find_count -= 1;
         }
         if find_count <= 0 {

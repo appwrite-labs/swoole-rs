@@ -139,6 +139,17 @@ class Differences(unittest.TestCase):
         self.assertEqual(only, {'upstream': [], 'cargo': sorted(gated)})
         self.assertEqual(unstable, sorted(empty))
 
+    def test_a_wait_another_childs_exit_interrupts_is_timing(self):
+        # A manager that waits for the child it signalled is interrupted when another child exits
+        # first. Both engines did it in most local runs of 10-task-workers; on a hosted runner every
+        # Cargo run did and no upstream run did.
+        interrupted = 'wait4(0) = ERESTARTSYS'
+        runs = {'upstream': [Counter(['wait4(0) = ok'])] * 2,
+                'cargo': [Counter(['wait4(0) = ok', interrupted, 'wait4(0) = ECHILD'])] * 2}
+        only, unstable = differences(runs)
+        self.assertEqual(only, {'upstream': [], 'cargo': ['wait4(0) = ECHILD']})
+        self.assertEqual(unstable, [interrupted])
+
     def test_allowlist_matches_engine_project_and_pattern(self):
         allowed = [{'engine': 'cargo', 'project': '0[12]-*', 'signature': 'prctl(PR_SET_NAME*', 'reason': 'thread names'}]
         self.assertEqual(explain('01-hello', 'cargo', 'prctl(PR_SET_NAME, ""...) = ok', allowed), allowed[0])

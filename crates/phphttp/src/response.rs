@@ -390,9 +390,13 @@ fn set_cookie(call: &Call, encode: bool) {
     else {
         return call.set_bool(false);
     };
-    // The Set-Cookie line (crates/httpbindings), or null after a warning. Upstream builds
-    // it before it uses the context, so a bad name warns on any response.
+    // The Set-Cookie line (crates/httpbindings), or null after a warning. Upstream checks
+    // the context before it builds the line, so a response that can't respond doesn't warn.
+    let usable = || checked(call).is_some();
     let cookie = if name.kind() == IS_STRING {
+        if !usable() {
+            return call.set_bool(false);
+        }
         // A string argument, so `Z_PARAM_STR` reads it as it is.
         let name = call.zstr(1).ok().flatten();
         header_line(
@@ -402,12 +406,10 @@ fn set_cookie(call: &Call, encode: bool) {
             (secure, http_only, partitioned),
         )
     } else {
-        object_header_line(name)
+        object_header_line(name, usable)
     };
-    let Some(cookie) = cookie else {
-        return call.set_bool(false);
-    };
-    let Some(mut ctx) = checked(call) else {
+    // The context that passed the check, whatever a warning's handler did to it since.
+    let (Some(cookie), Some(mut ctx)) = (cookie, this(call)) else {
         return call.set_bool(false);
     };
     crate::header::edit_response_property(ctx.state(), Property::Cookie, |cookies| {

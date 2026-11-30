@@ -39,8 +39,7 @@ Swoole\Coroutine\run(function () use (&$summary): void {
         $pair=stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,0);
         checkCustody(is_array($pair), 'hooked stream pair allocation');
         checkCustody(stream_set_blocking($pair[0],false), 'hooked stream nonblocking option');
-        // The pinned stream adapter reports blocked=true after this successful option.
-        checkCustody(stream_get_meta_data($pair[0])['blocked']===true, 'original hooked stream metadata after nonblocking option');
+        checkCustody(stream_get_meta_data($pair[0])['blocked']===false, 'hooked stream metadata after nonblocking option');
         checkCustody(stream_set_blocking($pair[0],true), 'restore blocking option');
         $payload="round:$round\0end";
         checkCustody(fwrite($pair[0],$payload)===strlen($payload), 'hooked stream binary write');

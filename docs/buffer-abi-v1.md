@@ -9,9 +9,10 @@ Feature value 2 is always enabled. Native socket headers forward-declare
 
 - `Buffer::new` creates an empty queue. A chunk size of zero selects `INT32_MAX`.
 - Append copies borrowed slices into stable Rust allocations.
-- Vector offset is an unsigned byte offset into the concatenated slices.
-  Empty slices are allowed. Offset equal to the total succeeds and inserts
-  nothing; beyond the total is `INVALID`. Overflowing sums are `OVERFLOW`.
+- Vector offset is an `off_t` into the concatenated slices. No slices, a negative
+  offset and one at or beyond the total succeed and insert nothing. An empty slice,
+  or an append of no bytes, is `INVALID`. Overflowing sums are `OVERFLOW`, and only
+  the bytes past the offset count toward the total length.
 - Queue length counts copied Rust bytes, including already-sent bytes until the
   chunk is popped. Pop subtracts the entry's copied length. Total length cannot
   exceed `UINT32_MAX`. Tokens count zero bytes.

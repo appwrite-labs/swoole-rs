@@ -390,7 +390,9 @@ fn construct(call: &Call) {
         if reuse_port {
             set_reuse_port(socket.sock_fd());
         }
-        if !socket.bind(host, port.c_cast::<c_int>()) {
+        // `convert_to_type` took the `unix:` scheme off the address it binds; the message keeps it.
+        let path = host.get(kind.erase..).unwrap_or_default();
+        if !socket.bind(path, port.c_cast::<c_int>()) {
             let code = set_error(props, socket);
             let port = port.c_cast::<i32>();
             exception(

@@ -44,7 +44,6 @@ case 'profile':
         helper(4);
     });
     show('prof_end bad', fn() => swoole_tracer_prof_end([]));
-    show('prof_end unwritable', fn() => swoole_tracer_prof_end('/nonexistent/dir/trace.json'));
     show('prof_end', fn() => swoole_tracer_prof_end($file));
     $trace = json_decode(file_get_contents($file), true);
     unlink($file);
@@ -54,6 +53,10 @@ case 'profile':
         echo $event['name'], ' ', $event['ph'], ' ', $event['cat'], ' tid=', $event['tid'], $ok ? '' : ' BAD', "\n";
     }
     show('prof_end after end', fn() => swoole_tracer_prof_end($file));
+    // A trace that cannot be written still ends its session.
+    show('prof_begin', fn() => swoole_tracer_prof_begin());
+    show('prof_end unwritable', fn() => swoole_tracer_prof_end('/nonexistent/dir/trace.json'));
+    show('prof_end after unwritable', fn() => swoole_tracer_prof_end($file));
     show('prof_begin root_path', fn() => swoole_tracer_prof_begin(['root_path' => __DIR__]));
     helper(5);
     show('prof_end', fn() => swoole_tracer_prof_end($file));

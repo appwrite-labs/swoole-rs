@@ -2,26 +2,31 @@
 
 Gates for the Rust `swoole::Buffer` queue (`crates/corebase/src/buffer`) and `swoole::String`
 (`crates/corebase/src/buffer/string.rs`, gates in [string/](string/)).
-The native reference gates compile pinned upstream
-`e0d606594e13cecd7790baafc5f1e1ead816b77c`, extracted into a disposable tree.
-The String gate runs only that oracle; the runtime's original assertions are
+The native String gate compiles pinned upstream, extracted into a disposable tree,
+and runs only that oracle; the runtime's original assertions are
 Rust tests in `string/originals.rs`. The `test_*.py` gates run under pytest with
 the shared options in `tests/conftest.py` and read `target/upstream/src`.
 `--sanitize` adds C++ ASan/UBSan to the reference build.
 
-## Native queue gates
-
-| Command | Checks |
-| --- | --- |
-| `baseline.py --sanitize` | Pinned upstream only: original `core-tests/src/memory/buffer.cpp` assertions (64 seeded runs) plus a scatter/gather matrix. |
+## Queue tests
 
 `swoole::Buffer`'s methods are Rust (`crates/corebase/src/buffer/cpp.rs`); no C++ calls them, so
-none has a symbol, and `src/core/buffer.cc` is not built. Upstream's
-`core-tests/src/memory/buffer.cpp` is ported there, one Rust test per `TEST`:
+none has a symbol, and `src/core/buffer.cc` is not built, here or in a gate. Upstream's
+`core-tests/src/memory/buffer.cpp` (v6.3.0) is ported there (`cargo test -p swoole-rs-corebase`),
+one Rust test per `TEST`. An append upstream's test catches a throw from returns the queue's
+error instead: `Invalid` for `std::invalid_argument`, `Overflow` for `std::length_error`.
 
 | Upstream `TEST` | Rust test |
 | --- | --- |
-| `buffer.append_iov` | `cpp::tests::append_iov` (64 seeded runs of the same lengths, offsets and checks) |
+| `buffer.append_iov_boundaries_and_chunk_sizes` | `cpp::tests::append_iov_boundaries_and_chunk_sizes` |
+| `buffer.empty_iov_append_preserves_existing_data` | `cpp::tests::empty_iov_append_preserves_existing_data` (`Buffer::empty(nullptr)` is a socket without a buffer) |
+| `buffer.append_binary_data_and_pop_tracks_remaining_length` | `cpp::tests::append_binary_data_and_pop_tracks_remaining_length` |
+| `buffer.pop_and_destruction_release_control_chunks_once` | `cpp::tests::pop_and_destruction_release_control_chunks_once` (the sendfile request's drop is its chunk's `destroy`; a CLOSE marker has no `destroy` to record) |
+| `buffer.zero_byte_append_throws_without_changing_buffer` | `cpp::tests::zero_byte_append_throws_without_changing_buffer` |
+| `buffer.zero_length_iov_entry_is_rejected_before_append` | `cpp::tests::zero_length_iov_entry_is_rejected_before_append` |
+| `buffer.length_overflow_is_rejected_before_reading_input` | `cpp::tests::length_overflow_is_rejected_before_reading_input` (the `UINT32_MAX` inputs are unreadable mappings; no slice is `SIZE_MAX` long, so that vector's lengths go to the check both appends start with) |
+| `buffer.large_offset_is_checked_before_narrowing` | `cpp::tests::large_offset_is_checked_before_narrowing` |
+| `buffer.skipped_prefix_does_not_count_toward_buffer_limit` | `cpp::tests::skipped_prefix_does_not_count_toward_buffer_limit` (the prefix is an unreadable mapping) |
 
 The project-written fixtures are ported there too, with the same inputs and checks:
 
@@ -101,8 +106,6 @@ checkout (`target/upstream/src`).
 
 ## Known failures and intentional differences
 
-- Rust handles empty `Buffer::append(iovec)` vectors and offsets at or beyond
-  the total length explicitly; those are not run against upstream.
 - `Buffer` has no `front()`, `alloc()` or `BufferChunk` objects: callers read the
   first entry with `typed_front()`, commit partial sends with `typed_consume()` and
   queue a close with `typed_close()`. Nothing in the build set a chunk's `destroy`.

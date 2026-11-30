@@ -305,7 +305,7 @@ impl SocketFields {
     /// Queues the bytes of `payload` past `offset` behind the output; the buffer must
     /// exist (`new Buffer` throwing is fatal upstream, which nothing catches).
     #[inline]
-    fn queue_payload(&self, payload: WritePayload<'_>, offset: u64) {
+    fn queue_payload(&self, payload: WritePayload<'_>, offset: i64) {
         let Some(buffer) = self.output.buffer() else {
             crate::fatal("a socket's output buffer can't be created");
         };
@@ -463,7 +463,8 @@ pub fn swr_v1_reactor_write(
         }
         ops.watch_writable();
     }
-    let offset = sent as u64;
+    // `ssize_t offset = send_bytes > 0 ? send_bytes : 0`.
+    let offset = i64::try_from(sent).unwrap_or(i64::MAX);
     socket.read(|record| record.queue_payload(payload, offset));
     Ok(length)
 }
