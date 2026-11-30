@@ -407,9 +407,21 @@ fn del(call: &Call) {
         call.set_bool(false);
         return;
     }
-    let Some(registered) = SOCKETS.with_taken(php, |sockets| sockets.remove(fd)) else {
-        call.set_bool(false);
-        return;
+    call.set_bool(remove_socket(php, fd, None));
+}
+
+/// Release the registration unless a callback already replaced it.
+fn remove_socket(php: Php, fd: i32, id: Option<u64>) -> bool {
+    let removed = SOCKETS.with_taken(php, |sockets| {
+        if let Some(id) = id
+            && sockets.get(fd)?.id != id
+        {
+            return None;
+        }
+        sockets.remove(fd)
+    });
+    let Some(registered) = removed else {
+        return false;
     };
     // Its object, freed once the loop is out of it.
     if let Some(object) = registered.object {
@@ -418,7 +430,7 @@ fn del(call: &Call) {
     let deleted = registered.socket.del();
     // The fd stays the user's.
     registered.socket.free(true);
-    call.set_bool(deleted);
+    deleted
 }
 
 /// `Swoole\Event::defer`'s callable: run, then released, even when it bails out.
@@ -630,18 +642,6 @@ pub(crate) fn errno_message(code: c_int) -> String {
     }
 }
 
-/// `apply` to `fd`'s registration `id`, unless PHP has since deleted or replaced it.
-fn registration<T>(
-    php: Php,
-    fd: i32,
-    id: u64,
-    apply: impl FnOnce(&mut Registered) -> T,
-) -> Option<T> {
-    SOCKETS.with_taken(php, |sockets| {
-        sockets.get_mut(fd).filter(|r| r.id == id).map(apply)
-    })
-}
-
 /// The read (`write` false) or write handler of a user fd: run its callback;
 /// on failure warn, detach and delete the fd.
 fn ready(php: Php, fd: i32, write: bool) -> Result<bool, Bailout> {
@@ -672,12 +672,7 @@ fn ready(php: Php, fd: i32, write: bool) -> Result<bool, Bailout> {
         )
         .as_cstr(),
     );
-    // The detached object, freed once the loop is out of it.
-    let object = registration(php, fd, id, |r| r.object.take()).flatten();
-    if let Some(object) = object {
-        later(object);
-    }
-    registration(php, fd, id, |r| r.socket.del());
+    remove_socket(php, fd, Some(id));
     if bailout::relay_to_c(Ok(())) {
         Err(Bailout)
     } else {
@@ -713,10 +708,12 @@ fn error_event(php: Php, fd: i32) -> Result<bool, Bailout> {
             native::system_error(code, E_WARNING, message.as_cstr())?;
         }
     }
-    drop(registration(php, fd, id, |r| r.object.take()));
-    bailout::outcome(())?;
-    registration(php, fd, id, |r| r.socket.del());
-    Ok(true)
+    let object = SOCKETS.with_taken(php, |sockets| {
+        sockets.get_mut(fd).filter(|r| r.id == id)?.object.take()
+    });
+    drop(object);
+    remove_socket(php, fd, Some(id));
+    bailout::outcome(true)
 }
 
 swoole_rs_zend::handlers! {
