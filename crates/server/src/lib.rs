@@ -80,7 +80,7 @@ pub use static_config::Collection as StaticCollection;
 
 pub use records::{
     Closing, Connection, ConnectionRecord, Handshaking, Open, Requested, ServerTables, Session,
-    SessionRecord, Slot, WebSocket,
+    SessionRecord, Slot, WebSocket, free_http_request,
 };
 
 pub use shared::{PortCounters, ServerCounters, swr_v1_server_shared_init};

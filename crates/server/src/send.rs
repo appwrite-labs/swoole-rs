@@ -978,6 +978,31 @@ mod tests {
         assert_eq!(held(), 4, "released, it no longer counts");
     }
 
+    /// A callback closed the connection during a read, and an accept gave its slot to
+    /// a successor: the first read's cleanup frees its request off its own socket, and
+    /// the successor's charge through the slot survives it.
+    #[test]
+    fn a_reads_cleanup_leaves_a_successors_request_charge() {
+        use swoole_rs_corebase::reactor::SocketRecord;
+        // The successor holds the slot, and its socket a charged request.
+        let a = Accepted::new();
+        let successor = swoole_rs_http::request_new();
+        let footprint = successor.footprint();
+        a.conn().hold_http_request(successor);
+        let held = || a.sock().read(SocketFields::held_bytes);
+        assert_eq!(held(), footprint);
+        // The first connection's socket, closed by the callback: out of the reactor.
+        let mut first = SocketRecord::new();
+        let own = Socket::new(&mut first);
+        own.edit(SocketFields::note_left_reactor);
+        a.conn()
+            .settle_http_request(own, swoole_rs_http::request_new());
+        assert_eq!(held(), footprint, "settling the first read leaves it");
+        crate::records::free_http_request(own, Some(swoole_rs_http::request_new()));
+        assert_eq!(held(), footprint, "and so does freeing its request");
+        swoole_rs_http::request_free(a.conn().take_http_request());
+    }
+
     /// Dispatching a payload grows what workers hold for the connection: the budget
     /// admits it beside the rest, and a refusal leaves nothing more pending.
     #[test]

@@ -144,11 +144,21 @@ mod tests {
         assert_eq!(held(), 900);
         conn.recv_queued_bytes().store(200, Relaxed);
         assert!(
+            !admits(Growth::Request(901)),
+            "growing past 900 with 200 pending is over 1000"
+        );
+        assert!(admits(Growth::Request(900)), "staying put is no growth");
+        assert!(
+            admits(Growth::Request(800)),
+            "a smaller footprint always fits"
+        );
+        assert_eq!(held(), 800, "and is what it holds");
+        assert!(
             !admits(Growth::Request(900)),
-            "900 held and 200 pending are over 1000"
+            "growing back to 900 with 200 pending is over again"
         );
         assert!(!admits(Growth::Recv(200)), "and leave no room to receive");
-        assert_eq!(held(), 900, "nothing past the budget is held");
+        assert_eq!(held(), 800, "nothing past the budget is held");
         conn.recv_queued_bytes().store(0, Relaxed);
         socket.edit(SocketFields::release_request);
         assert!(admits(Growth::Recv(1000)), "released, the room is back");

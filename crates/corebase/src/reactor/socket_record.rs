@@ -456,6 +456,7 @@ impl SocketFields {
     /// Whether the connection's HTTP request may grow to a `footprint` of bytes (its
     /// body or multipart state growing), beside everything else the socket holds and
     /// `pending`, under `budget`; an admitted footprint is what it holds from now on.
+    /// A smaller one (part of its state freed) is always admitted.
     #[inline]
     #[must_use]
     pub fn admit_request(
@@ -464,7 +465,9 @@ impl SocketFields {
         pending: usize,
         footprint: usize,
     ) -> bool {
-        if !budget.admits(self.held_bytes() - self.request + pending, footprint) {
+        if footprint > self.request
+            && !budget.admits(self.held_bytes() - self.request + pending, footprint)
+        {
             return false;
         }
         self.request = footprint;
