@@ -25,21 +25,16 @@ if ($mode === 'refused' || $mode === 'bailout') {
     $client->on('e', static function ($connection) use (&$client, &$trace, $mode): void {
         check($connection->errCode === SOCKET_ECONNREFUSED, 'refused error');
         check(!$connection->isConnected(), 'inactive error callback');
-        if ($mode === 'bailout') { $trace[] = 'error-before-exit'; echo "async-native-effect-bailout\n"; exit(43); }
+        if ($mode === 'bailout') { echo "async-native-effect-bailout\n"; exit(43); }
         $trace[] = 'error';
         $client = null;
         gc_collect_cycles();
     });
     check($client->connect('127.0.0.1', $port, 3), 'refused connect scheduled');
     Swoole\Event::wait();
-    if ($mode === 'bailout') {
-        $trace[] = 'wait-return';
-        check($trace === ['error-before-exit', 'wait-return'], 'native callback exit returns from Event::wait');
-        check(!$client->isConnected(), 'inactive after callback exit');
-        $client = null;
-    }
+    check($mode !== 'bailout', 'exit in a callback ends the script at Event::wait');
     gc_collect_cycles();
-    check($trace === ($mode === 'bailout' ? ['error-before-exit', 'wait-return'] : ['error']) && $weak->get() === null, 'error cleanup/GC');
+    check($trace === ['error'] && $weak->get() === null, 'error cleanup/GC');
     check($warnings === [], 'no warnings');
     echo json_encode(['mode' => $mode, 'trace' => $trace, 'collected' => true, 'warnings' => $warnings]), "\n";
     exit;

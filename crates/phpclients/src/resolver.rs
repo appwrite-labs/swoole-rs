@@ -51,6 +51,10 @@ mod native {
         let Some(object) = resolver.object() else {
             return;
         };
+        // An object registered again keeps its one entry.
+        if name_resolvers(|kept| position(kept, object.cast()).is_some()) {
+            return;
+        }
         name_resolvers(|kept| kept.push(resolver));
         swoole_rs_corebase::swr_v1_core_name_resolver_add(
             super::lookup_php,
@@ -297,12 +301,17 @@ fn resolve(
             IS_STRING => {
                 let host = found.bytes().unwrap_or_default();
                 if host.is_empty() || family_of(host) == Some(options.0) {
+                    context.exhausted = !host.is_empty();
                     return Ok(Some(host.to_vec()));
                 }
                 swoole_rs_zend::value_error(c"NameResolver::lookup() returned an invalid IP address for the requested family");
                 return Ok(None);
             }
-            IS_ARRAY => return Ok(node_address(&found, options)),
+            IS_ARRAY => {
+                let address = node_address(&found, options);
+                context.exhausted = address.is_some();
+                return Ok(address);
+            }
             IS_FALSE | IS_NULL => {
                 context.is_final = false;
                 return Ok(None);
@@ -327,7 +336,11 @@ fn resolve(
     };
     loop {
         let node = cluster.call_method(None, b"pop", &[])?;
-        if !swoole_rs_zend::host::exception().is_null() || node.kind() == IS_FALSE {
+        if !swoole_rs_zend::host::exception().is_null() {
+            return Ok(None);
+        }
+        if node.kind() == IS_FALSE {
+            context.exhausted = true;
             return Ok(None);
         }
         let address = node_address(&node, options);
