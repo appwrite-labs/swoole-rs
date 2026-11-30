@@ -44,11 +44,14 @@ Coroutine\run(function () {
         $ids[] = Timer::after(1, tagged('after c'));
     }));
     // 'after d' is added first (clearing tick b runs this argument's destructor), then
-    // 'after c': d's delay stays ahead of the time between the two, even under ASan.
-    $ids[] = Timer::tick(60000, tagged('tick b'), new Guard('tick b argument', fn () => Timer::after(10, tagged('after d'))));
+    // 'after c' in the next statement: d's delay is far longer than that takes on any
+    // build, so c fires first, and the wait below ends when both have, not after a time.
+    $ids[] = Timer::tick(60000, tagged('tick b'), new Guard('tick b argument', fn () => Timer::after(300, tagged('after d'))));
     Timer::clear($ids[0]);
     $ids[] = Timer::tick(60000, tagged('tick e', fn () => Timer::clearAll()));
-    Coroutine::sleep(0.05);
+    while (count(iterator_to_array(Timer::list())) > 1) {
+        Coroutine::sleep(0.005);
+    }
     echo "  clearAll\n";
     Timer::clearAll();
     echo '  timers left: ', count(iterator_to_array(Timer::list())), "\n";
