@@ -70,7 +70,7 @@ class CaseComparisons(unittest.TestCase):
                                    check=True, capture_output=True)
                     self.assertEqual(subprocess.check_output([binary], env=env, text=True), expected)
                     # Libtool records the helper in its compiler dependencies and passes it back.
-                    subprocess.run([env[compiler], obj, out / 'bin/case.o', '-o', binary],
+                    subprocess.run([env[compiler], obj, Path(env['CC']).parent / 'case.o', '-o', binary],
                                    env=env, check=True, capture_output=True)
                     self.assertEqual(subprocess.check_output([binary], env=env, text=True), expected)
                     for comparison in ['n', 'unbounded']:

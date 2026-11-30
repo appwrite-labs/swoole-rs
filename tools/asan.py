@@ -28,6 +28,7 @@ it. PCRE's JIT is off, its SIMD scans read past the subject.
     python3 tools/dev.py docker -- tools/asan.py
 """
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -47,6 +48,11 @@ def compilers(shims):
     """One runtime and locale-correct, instrumented case comparisons at every link, and
     libstdc++ loaded with every executable: the runtime looks up the __cxa_throw it
     intercepts once, at startup, so a C program (PHP) that loads C++ later could not throw."""
+    # The directory is named for the recipe: php.sh's stamp holds CC's path, so a PHP
+    # linked by an earlier recipe is rebuilt.
+    recipe = '-Wl,--push-state,--no-as-needed -lstdc++ -Wl,--pop-state'
+    source = (ROOT / 'tools/asan_case.c').read_bytes()
+    shims = shims / hashlib.sha256(f'{SANITIZE} {recipe}'.encode() + source).hexdigest()[:12]
     shims.mkdir(parents=True, exist_ok=True)
     case = shims / 'case.o'
     subprocess.run(['clang', *SANITIZE.split(), '-fPIC', '-fno-builtin', '-c',
@@ -59,7 +65,7 @@ case "$*" in --version|-v|-V|-dump*|-print*) exec {command};; esac
 for arg; do
     case "$arg" in -c|-E|-S|{shlex.quote(str(case))}) exec {command};; esac
 done
-exec {command} {shlex.quote(str(case))} -Wl,--push-state,--no-as-needed -lstdc++ -Wl,--pop-state
+exec {command} {shlex.quote(str(case))} {recipe}
 ''')
         (shims / name).chmod(0o755)
     return {**os.environ, 'CC': str(shims / 'cc'), 'CXX': str(shims / 'c++'),
