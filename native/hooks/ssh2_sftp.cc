@@ -106,9 +106,12 @@ static inline int php_ssh2_sftp_attr2ssb(php_stream_statbuf *ssb, LIBSSH2_SFTP_A
     return 0;
 }
 
+/* libssh2 frees a handle only when it is closed, so an open one keeps its session's
+ * native half (swr_ssh2_forward_enter) until its stream closes. */
 typedef struct _php_ssh2_sftp_handle_data {
     LIBSSH2_SFTP_HANDLE *handle;
     zend_resource *sftp_rsrc;
+    LIBSSH2_SESSION *session;
 } php_ssh2_sftp_handle_data;
 
 static LIBSSH2_SESSION *stream_session(const php_ssh2_sftp_handle_data *data) {
@@ -141,9 +144,21 @@ static ssize_t php_ssh2_sftp_stream_read(php_stream *stream, char *buf, size_t c
  */
 static int php_ssh2_sftp_stream_close(php_stream *stream, int close_handle) {
     php_ssh2_sftp_handle_data *data = (php_ssh2_sftp_handle_data *) stream->abstract;
+    bool closed = false;
     if (auto *sftp = static_cast<php_ssh2_sftp_data *>(data->sftp_rsrc->ptr); sftp && sftp->session_rsrc) {
-        release_ssh_resource(sftp->session_rsrc, 0, [&] { return libssh2_sftp_close_handle(data->handle); });
+        release_ssh_resource(sftp->session_rsrc, 0, [&] {
+            int status = libssh2_sftp_close_handle(data->handle);
+            closed = status != LIBSSH2_ERROR_EAGAIN;
+            return status;
+        });
     }
+    if (!closed && swr_ssh2_forward_closed(data->session)) {
+        // The transport is shut down: the close fails at once, and frees the handle.
+        libssh2_session_set_timeout(data->session, 1000);
+        libssh2_session_set_blocking(data->session, 1);
+        libssh2_sftp_close_handle(data->handle);
+    }
+    swr_ssh2_forward_leave(data->session);
     zend_list_delete(data->sftp_rsrc);
     efree(data);
 
@@ -261,13 +276,15 @@ static php_stream *php_ssh2_sftp_stream_opener(php_stream_wrapper *wrapper,
     }
 
     data = (php_ssh2_sftp_handle_data *) emalloc(sizeof(php_ssh2_sftp_handle_data));
-    *data = {handle, sftp_rsrc};
+    *data = {handle, sftp_rsrc, session};
 
     stream = php_stream_alloc(&php_ssh2_sftp_stream_ops, data, 0, mode);
     if (!stream) {
         libssh2_sftp_close(handle);
         zend_list_delete(sftp_rsrc);
         efree(data);
+    } else {
+        swr_ssh2_forward_enter(session);
     }
     php_url_free(resource);
 
@@ -350,13 +367,15 @@ static php_stream *php_ssh2_sftp_dirstream_opener(php_stream_wrapper *wrapper,
     }
 
     data = (php_ssh2_sftp_handle_data *) emalloc(sizeof(php_ssh2_sftp_handle_data));
-    *data = {handle, sftp_rsrc};
+    *data = {handle, sftp_rsrc, session};
 
     stream = php_stream_alloc(&php_ssh2_sftp_dirstream_ops, data, 0, mode);
     if (!stream) {
         libssh2_sftp_close(handle);
         zend_list_delete(sftp_rsrc);
         efree(data);
+    } else {
+        swr_ssh2_forward_enter(session);
     }
     php_url_free(resource);
 
