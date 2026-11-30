@@ -181,13 +181,6 @@ impl FlushEffects for Flush<'_> {
             crate::reactor::Events::NONE,
         );
     }
-
-    fn wait_writable(&self) -> bool {
-        let timeout = SOCKET_DEFAULTS.write.get();
-        let timeout = (timeout * 1000.0).c_cast::<c_int>();
-        self.socket
-            .wait_event(timeout, crate::reactor::Events::WRITE)
-    }
 }
 
 /// `int Reactor::_writable_callback(Reactor *reactor, Event *ev)`: a reactor handler.
@@ -209,6 +202,17 @@ pub fn reactor_writable_callback(reactor: Running<'_>, event: &mut Event) -> boo
 /// `void Reactor::drain_write_buffer(Socket *socket)`. The event names `record` as
 /// the registry does, for this call.
 pub fn reactor_drain_write_buffer(reactor: Running<'_>, record: Heap<'_>) {
+    reactor_drain_write_buffer_until(reactor, record, || {
+        Some((SOCKET_DEFAULTS.write.get() * 1000.0).c_cast())
+    });
+}
+
+/// Recompute the available milliseconds before each wait. None ends the drain.
+pub fn reactor_drain_write_buffer_until(
+    reactor: Running<'_>,
+    record: Heap<'_>,
+    mut timeout: impl FnMut() -> Option<c_int>,
+) {
     let record = record.named();
     let event = Cell::new(Event::of(record.fd(), 0, 0, Some(record)));
     let flush = Flush {
@@ -216,7 +220,9 @@ pub fn reactor_drain_write_buffer(reactor: Running<'_>, record: Heap<'_>) {
         socket: record,
         event: &event,
     };
-    crate::reactor::swr_v1_reactor_drain(*record, &flush);
+    crate::reactor::swr_v1_reactor_drain(*record, &flush, || {
+        timeout().is_some_and(|ms| record.wait_event(ms, crate::reactor::Events::WRITE))
+    });
 }
 
 /// `int Reactor::_close(Reactor *reactor, Socket *socket)`: frees the socket.

@@ -64,10 +64,17 @@ word!(AtomicI64, std::convert::identity);
 pub(crate) trait Holder: Custom {
     type Word: Word;
     fn word(&self) -> Option<&Self::Word>;
+    /// A method reached an object no constructor set up: nothing by default, the
+    /// thread classes' fatal error.
+    fn unconstructed() {}
 }
 
 fn word<'c, H: Holder>(call: &'c Call<'_>) -> Option<&'c H::Word> {
-    call.custom::<H>()?.word()
+    let word = call.custom::<H>()?.word();
+    if word.is_none() {
+        H::unconstructed();
+    }
+    word
 }
 
 /// `__construct(int $value = 0)`: store the initial value; false when the

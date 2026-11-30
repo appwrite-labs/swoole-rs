@@ -3,7 +3,9 @@ from pathlib import Path
 import hashlib
 import json
 import socket
+import ssl
 import struct
+import subprocess
 import time
 
 from tools.harness import run_isolated, server
@@ -102,6 +104,30 @@ def test_a_peer_that_never_opens_the_window_loses_the_connection(engine):
     assert 0 not in kinds, kinds
     assert payload[4:] == struct.pack('!I', 0) + b'flow control or write timeout', payload.hex()
     assert 0.4 < waited < 5, waited
+
+
+def test_goaway_over_tls_survives_a_frame_after_the_error(engine, tmp_path):
+    """RFC 9113 6.9.1 (h2spec 6.9.1/2): a WINDOW_UPDATE past 2^31-1 gets GOAWAY
+    FLOW_CONTROL_ERROR. Over TLS the GOAWAY waits in the output queue behind the
+    graceful close; a frame already read after the error must not abort that close."""
+    tls = tmp_path / 'server'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+                    '-keyout', f'{tls}.key', '-out', f'{tls}.crt'], check=True, capture_output=True)
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    context.set_alpn_protocols(['h2'])
+    with server(engine, Path(__file__).with_name('h2spec.php'), {'TEST_TLS': str(tls)}) as (port, _):
+        with context.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=10),
+                                 server_hostname='localhost') as conn:
+            # One write, so the PING is buffered when the overflow is handled.
+            conn.sendall(PREFACE + frame(4, 0, 0) + frame(8, 0, 0, struct.pack('!I', 2 ** 31 - 1)) +
+                         frame(6, 0, 0, b'12345678'))
+            while True:
+                head = read(conn, 9)
+                payload = read(conn, int.from_bytes(head[:3], 'big'))
+                if head[3] == 7:
+                    break
+    assert payload[4:8] == struct.pack('!I', 3), payload.hex()
 
 
 def test_a_command_whose_reply_never_comes_fails_at_the_read_timeout(engine):

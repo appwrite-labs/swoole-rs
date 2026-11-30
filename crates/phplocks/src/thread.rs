@@ -122,6 +122,8 @@ pub fn shared_object(class: Shareable, resource: Option<&Arc<Resource>>) -> Owne
 
 // Thread\Atomic and Thread\Atomic\Long.
 
+// v6.3.0's `atomic_get_ptr` and its Long twin: a method before the constructor is
+// fatal.
 impl Holder for ThreadAtomic {
     type Word = AtomicU32;
     fn word(&self) -> Option<&AtomicU32> {
@@ -129,6 +131,9 @@ impl Holder for ThreadAtomic {
             Resource::Atomic(word) => Some(word),
             _ => None,
         }
+    }
+    fn unconstructed() {
+        unconstructed();
     }
 }
 
@@ -139,6 +144,9 @@ impl Holder for ThreadLong {
             Resource::Long(word) => Some(word),
             _ => None,
         }
+    }
+    fn unconstructed() {
+        unconstructed();
     }
 }
 
@@ -233,6 +241,14 @@ fn construct_long(call: &Call) {
     construct::<ThreadLong>(call, true, || Resource::Long(AtomicI64::new(0)));
 }
 
+/// `php_swoole_fatal_error(E_ERROR, "must call constructor first")`, for a method
+/// called on a thread lock or atomic before its constructor.
+#[cold]
+fn unconstructed() {
+    set_last_error(PHP_FATAL_ERROR);
+    bailout::defer(report(E_ERROR, c"must call constructor first"));
+}
+
 // Thread\Lock.
 
 /// The constructed lock, or the fatal error upstream intends for a method
@@ -240,8 +256,7 @@ fn construct_long(call: &Call) {
 fn constructed<'c>(call: &'c Call<'_>) -> Option<&'c Lock> {
     let resource = call.custom::<ThreadLock>()?.0.get();
     let Some(resource) = resource else {
-        set_last_error(PHP_FATAL_ERROR);
-        bailout::defer(report(E_ERROR, c"must call constructor first"));
+        unconstructed();
         return None;
     };
     match resource.as_ref() {

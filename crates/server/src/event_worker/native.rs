@@ -626,17 +626,39 @@ pub(crate) fn signal(serv: view::Server<'_>, signo: c_int) {
 
 /// `Server::drain_worker_pipe()`: each worker's pipes, when this thread has a reactor.
 pub fn drain_worker_pipe(serv: view::Server<'_>) {
+    let config = serv.config();
+    match worker_type() {
+        // A reload hands queued writes to the successor. On shutdown the thread
+        // drains its own bus after PHP request teardown.
+        Some(WorkerType::Event) if config.mode_ == Mode::Thread => return,
+        Some(WorkerType::Event | WorkerType::Task | WorkerType::User) => {}
+        _ => return,
+    }
     if swoole_rs_corebase::reactor::thread_reactor().is_null() {
         return;
     }
-    for id in 0..all_core_workers(serv.config()) {
+    let reactor = Reactor::thread();
+    let remaining = || {
+        let ms = exit_timeout(config.max_wait_time.get());
+        (ms > 0).then_some(ms)
+    };
+    for id in 0..all_core_workers(config) {
         let Some(worker) = other(serv, id) else {
             continue;
         };
         for master in [false, true] {
-            if let Some(pipe) = worker_pipe(worker, master) {
-                Reactor::thread().drain(pipe);
-            }
+            crate::objects::in_worker_bus(
+                serv.state(),
+                config,
+                worker_pipe(worker, master),
+                |pipe| {
+                    swoole_rs_corebase::tls::reactor_write::reactor_drain_write_buffer_until(
+                        reactor.handle(),
+                        pipe,
+                        remaining,
+                    );
+                },
+            );
         }
     }
 }

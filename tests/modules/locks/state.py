@@ -22,6 +22,23 @@ def main():
             if result.returncode or result.stderr:continue
             row['values']=json.loads(result.stdout)
             row['zts_exercised']='thread_counts' in row['values']
+            if row['zts_exercised']:
+                # A method before the constructor (v6.3.0's atomic_get_ptr): fatal, so the
+                # handler that called it never goes on.
+                for kind in ('Swoole\\Thread\\Atomic','Swoole\\Thread\\Atomic\\Long'):
+                    early=run_isolated(engine.command(witness,'unconstructed',kind),timeout=30)
+                    text=early.stdout+early.stderr
+                    row['values'].setdefault('unconstructed',{})[kind]=[early.returncode!=0,'must call constructor first' in text,'survived' in text]
+                # Sharing one through a container (v6.3.0's php_swoole_thread_*_cast): fatal too.
+                for kind in ('Swoole\\Thread\\Lock','Swoole\\Thread\\Atomic','Swoole\\Thread\\Atomic\\Long','Swoole\\Thread\\Barrier'):
+                    early=run_isolated(engine.command(witness,'unconstructed',kind,'store'),timeout=30)
+                    text=early.stdout+early.stderr
+                    row['values'].setdefault('unconstructed_store',{})[kind]=[early.returncode!=0,'must call constructor first' in text,'survived' in text]
+                # A queue push stops at the failed cast: nothing enqueued or notified.
+                for kind in ('Swoole\\Thread\\Atomic','Swoole\\Thread\\Barrier'):
+                    early=run_isolated(engine.command(witness,'unconstructed',kind,'queue'),timeout=30)
+                    text=early.stdout+early.stderr
+                    row['values'].setdefault('unconstructed_queue',{})[kind]=[early.returncode!=0,'must call constructor first' in text,'survived' in text,'queued=0' in text]
             if a.require_zts and not row['zts_exercised']:row['detail']='Required actual ZTS workers unavailable';continue
             row['status']='passed'
         rows=report['results'];values=[r.get('values') for r in rows]

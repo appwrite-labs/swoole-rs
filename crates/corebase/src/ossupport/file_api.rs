@@ -18,7 +18,9 @@ const FILE_EMPTY: c_int = swoole_rs_error::ErrorCode::SW_ERROR_FILE_EMPTY as c_i
 /// `File::read_all`/`write_all`'s warning on an IO error.
 fn warn_io(origin: &CStr, call: &str, fd: c_int, data: *const u8, total: usize, io: FileIo) {
     if io.failed {
-        log::sys_warning(
+        let error = sys::errno();
+        log::sys_warning_errno(
+            error,
             origin,
             format_args!(
                 "{call}({fd}, {data:p}, {}, {}) failed",
@@ -26,6 +28,7 @@ fn warn_io(origin: &CStr, call: &str, fd: c_int, data: *const u8, total: usize, 
                 io.done
             ),
         );
+        sys::set_errno(error);
     }
 }
 

@@ -10,6 +10,36 @@ if (PHP_ZTS && class_exists('Swoole\Thread')) {
         exit(0);
     }
 }
+if (PHP_ZTS && class_exists('Swoole\Thread\Atomic') && ($argv[1] ?? '') === 'unconstructed') {
+    // An object whose constructor has not set it up yet: the float's deprecation runs
+    // this handler while the constructor parses its argument. `call` calls a method on
+    // it, `store` shares it through a Thread\Map, `queue` pushes it to a Thread\Queue.
+    $action = $argv[3] ?? 'call';
+    set_error_handler(function () use ($action) {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT) as $frame) {
+            if (($frame['function'] ?? '') === '__construct' && isset($frame['object'])) {
+                if ($action === 'store') {
+                    $map = new Swoole\Thread\Map();
+                    $map['shared'] = $frame['object'];
+                } elseif ($action === 'queue') {
+                    // Nothing is enqueued (or notified) once the cast failed: the count
+                    // is read after the fatal error, at shutdown.
+                    $queue = new Swoole\Thread\Queue();
+                    register_shutdown_function(function () use ($queue) {
+                        echo 'queued=', $queue->count(), "\n";
+                    });
+                    $queue->push($frame['object'], Swoole\Thread\Queue::NOTIFY_ONE);
+                } else {
+                    $frame['object']->get();
+                }
+                echo "survived\n";
+            }
+        }
+        return true;
+    });
+    new ($argv[2])(1.5);
+    exit(0);
+}
 function atomic_values($class): array {
     $a = new $class(-1);
     $values = [$a->get(), $a->add(), $a->sub(), $a->cmpset(-1, 123), $a->get()];

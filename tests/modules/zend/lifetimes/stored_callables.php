@@ -43,10 +43,12 @@ Coroutine\run(function () {
         echo '  clear in destructor: ', json_encode(Timer::clear($ids[1])), "\n";
         $ids[] = Timer::after(1, tagged('after c'));
     }));
-    $ids[] = Timer::tick(60000, tagged('tick b'), new Guard('tick b argument', fn () => Timer::after(2, tagged('after d'))));
+    // 'after d' is added first (clearing tick b runs this argument's destructor), then
+    // 'after c': d's delay stays ahead of the time between the two, even under ASan.
+    $ids[] = Timer::tick(60000, tagged('tick b'), new Guard('tick b argument', fn () => Timer::after(10, tagged('after d'))));
     Timer::clear($ids[0]);
     $ids[] = Timer::tick(60000, tagged('tick e', fn () => Timer::clearAll()));
-    Coroutine::sleep(0.02);
+    Coroutine::sleep(0.05);
     echo "  clearAll\n";
     Timer::clearAll();
     echo '  timers left: ', count(iterator_to_array(Timer::list())), "\n";

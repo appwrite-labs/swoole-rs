@@ -19,8 +19,8 @@ pub struct PoolHooks {
     pub thread_clean: extern "C" fn(),
     /// Runs a popped event's handler and sends it to its completion pipe.
     pub execute: extern "C" fn(event: usize),
-    /// Sends the main thread a notice to join idle worker `key`.
-    pub retire: extern "C" fn(key: usize),
+    /// Whether the main thread was sent a notice to join idle worker `key`.
+    pub retire: extern "C" fn(key: usize) -> bool,
     /// Thread creation failed (upstream's `std::system_error` notice).
     pub spawn_failed: extern "C" fn(),
 }
@@ -73,10 +73,9 @@ fn expand(
     wanted.min(workers - threads)
 }
 
-/// Upstream waits `static_cast<long>(max_idle_time) * 1000 * 1000` microseconds:
-/// whole seconds, so an idle time under one second retires immediately.
+/// Non-core workers wait at least one microsecond before retiring.
 fn idle_timeout(idle: f64) -> Duration {
-    Duration::from_secs(idle.c_cast::<u64>())
+    Duration::from_micros((idle * 1_000_000.0).c_cast::<u64>().max(1))
 }
 
 struct State {
@@ -140,6 +139,7 @@ impl Pool {
         for (_, thread) in threads {
             drop(thread.join());
         }
+        self.closing.store(0, Ordering::Release);
     }
 
     /// A new worker counts as idle from here, not from its first wait: it takes the
@@ -224,10 +224,15 @@ impl Pool {
             drop(state);
             if let Some((event, _)) = event {
                 (self.hooks.execute)(event);
-            } else if timeout && self.closing.load(Ordering::SeqCst) == 0 {
-                self.closing.fetch_add(1, Ordering::SeqCst);
-                (self.hooks.retire)(key);
-                self.closing.fetch_sub(1, Ordering::SeqCst);
+            } else if timeout
+                && self
+                    .closing
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if !(self.hooks.retire)(key) {
+                    self.closing.store(0, Ordering::Release);
+                }
                 break;
             }
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -238,7 +243,10 @@ impl Pool {
     /// Joins a retired worker; false if it is not (or no longer) registered.
     pub fn join(&self, key: usize) -> bool {
         let thread = lock(&self.threads).remove(&key);
-        thread.is_some_and(|thread| thread.join().is_ok())
+        let Some(thread) = thread else { return false };
+        let joined = thread.join().is_ok();
+        self.closing.store(0, Ordering::Release);
+        joined
     }
 }
 
@@ -291,6 +299,11 @@ impl Pool {
     #[must_use]
     pub(crate) fn idle_worker_num(&self) -> usize {
         self.waiting.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn pending_release_worker_num(&self) -> usize {
+        self.closing.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -384,9 +397,10 @@ mod tests {
     }
 
     #[test]
-    fn idle_timeout_truncates_to_whole_seconds() {
-        assert_eq!(idle_timeout(0.5), Duration::ZERO);
-        assert_eq!(idle_timeout(1.9), Duration::from_secs(1));
+    fn idle_timeout_truncates_to_microseconds() {
+        assert_eq!(idle_timeout(0.000_000_5), Duration::from_micros(1));
+        assert_eq!(idle_timeout(0.5), Duration::from_millis(500));
+        assert_eq!(idle_timeout(1.900_000_5), Duration::from_millis(1900));
     }
 
     static EXECUTED: AtomicUsize = AtomicUsize::new(0);
@@ -400,8 +414,9 @@ mod tests {
         }
         EXECUTED.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn retire(key: usize) {
+    extern "C" fn retire(key: usize) -> bool {
         lock(&RETIRED).push(key);
+        true
     }
     const HOOKS: PoolHooks = PoolHooks {
         thread_init: nothing,
@@ -422,7 +437,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
     fn grows_to_the_cap_retires_idle_workers_and_restarts() {
-        // One core worker, at most four; idle 0.5s truncates to an immediate retirement.
         // Exercise backlog growth independently of the first task's age.
         let pool = Pool::acquire(HOOKS, 2, 1, 4, -1.0, 0.5);
         assert_eq!(pool.worker_num(), 1, "core workers start eagerly");
@@ -447,10 +461,12 @@ mod tests {
         until(|| {
             let retired = std::mem::take(&mut *lock(&RETIRED));
             for key in retired {
+                assert_eq!(pool.pending_release_worker_num(), 1);
                 assert!(pool.join(key), "a retired worker is registered");
             }
             pool.worker_num() == 1
         });
+        assert_eq!(pool.pending_release_worker_num(), 0);
         assert!(!pool.join(usize::MAX), "unknown workers are reported");
         assert_eq!(pool.queue_size(), 0, "the queue drains");
 
@@ -531,7 +547,9 @@ mod tests {
     extern "C" fn ran(_event: usize) {
         RAN.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn kept(_key: usize) {}
+    extern "C" fn kept(_key: usize) -> bool {
+        false
+    }
 
     /// core-tests/src/os/async.cpp `TEST(async, thread_starts_with_signals_blocked)`, each
     /// case in a new thread rather than a forked child (the mask and the flag are per

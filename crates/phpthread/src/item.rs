@@ -172,6 +172,12 @@ impl Item {
                 Shareable::Atomic => Kind::Atomic,
                 Shareable::Long => Kind::AtomicLong,
             };
+            // v6.3.0's php_swoole_thread_{lock,atomic,atomic_long}_cast: an object no
+            // constructor set up is PHP's fatal error, not a shared empty resource.
+            if resource.is_none() {
+                crate::host::defer(crate::host::Pending::Unconstructed { list: false });
+                return bare(Kind::Undef);
+            }
             return Self {
                 kind,
                 value: Value::Resource(resource),
