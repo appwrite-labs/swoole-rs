@@ -32,6 +32,11 @@ pub trait Source: Copy {
     fn protocol(self) -> Protocol;
     fn address(self) -> *const Protocol;
     fn length_owner(self) -> Option<std::rc::Rc<dyn core::any::Any>>;
+    /// Whether the receive buffer of `socket` may grow to `size` bytes: a server
+    /// connection's memory budget, which logs a refusal. A client's has none.
+    fn admits_growth(self, _socket: Socket<'_>, _size: usize) -> bool {
+        true
+    }
 }
 
 /// How a length receive measures and hands on each package.
@@ -139,6 +144,10 @@ fn proto_error(socket: Socket<'_>, code: ErrorCode, origin: &CStr, message: &str
 }
 
 impl<S: Source, K: Packages> Effects for With<'_, S, K> {
+    #[inline(always)]
+    fn admits(&mut self, size: usize) -> bool {
+        self.0.owner.admits_growth(self.0.socket, size)
+    }
     #[inline(always)]
     fn effect(&mut self, op: Op, arg: usize, flags: &mut u32) {
         self.around(flags, |r| rare(r.0, r.3, op, arg));

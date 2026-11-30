@@ -108,6 +108,9 @@ pub struct SocketFields {
     pub dont_restart: bool,
     pub close_notified: bool,
     pub chunk_size: u32,
+    /// The bytes a readable event holds out of the socket: its receive buffer, which it
+    /// took from [`Self::recv_buffer`] and puts back at its end (#5704).
+    lent_recv: usize,
     pub output: SocketOutput,
     /// The native owner (`network::Socket::object`) the readiness handlers reach:
     /// a client, port, connection, query or wait, null without one.
@@ -251,6 +254,7 @@ impl SocketRecord {
                 dont_restart: false,
                 close_notified: false,
                 chunk_size: 0,
+                lent_recv: 0,
                 output: SocketOutput {
                     out_buffer: None,
                     send_timer: None,
@@ -379,6 +383,70 @@ impl SocketRecord {
             return None;
         };
         Self::opened(socket_type, fd_type, domain, kind, 0, flags)
+    }
+}
+
+/// The receive buffer a readable event holds out of the socket, and what the socket's
+/// connection is charged for it (#5704): only these operations see `lent_recv`.
+impl SocketFields {
+    /// The bytes kept from the last readable event, out of the socket for this read;
+    /// none when it kept none, and the read makes a `fresh` one. Either way, the
+    /// buffer the read holds still counts in [`Self::held_bytes`], for a send its
+    /// callbacks make too, until it [keeps](Self::keep_recv_buffer) or
+    /// [returns](Self::return_recv) it: the only way a read takes it.
+    #[inline]
+    #[must_use]
+    pub fn lend_recv_buffer(
+        &mut self,
+        fresh: usize,
+    ) -> Option<Box<crate::buffer::string::OwnedString>> {
+        let recv = self.recv_buffer.take();
+        self.lent_recv = recv.as_deref().map_or(fresh, |recv| recv.size());
+        recv
+    }
+
+    /// Whether the readable event's buffer may grow to `size` bytes, beside `beside`
+    /// more the read holds and the socket's output, under `budget`; an admitted size is
+    /// what the read holds from now on, counted once.
+    #[inline]
+    #[must_use]
+    pub fn admit_recv_growth(
+        &mut self,
+        budget: crate::buffer::Budget,
+        beside: usize,
+        size: usize,
+    ) -> bool {
+        if !budget.admits(self.held_output() + beside, size) {
+            return false;
+        }
+        self.lent_recv = beside + size;
+        true
+    }
+
+    /// The readable event's buffer is gone (freed, or handed to a worker with its
+    /// payload): it holds nothing out of the socket any more.
+    #[inline]
+    pub fn return_recv(&mut self) {
+        self.lent_recv = 0;
+    }
+
+    /// Keeps `recv`'s bytes for the next readable event, unless the socket kept a buffer
+    /// meanwhile, which stays.
+    #[inline]
+    pub fn keep_recv_buffer(&mut self, recv: Box<crate::buffer::string::OwnedString>) {
+        self.lent_recv = 0;
+        self.recv_buffer.get_or_insert(recv);
+    }
+
+    /// The bytes the socket holds for its peer, which its connection's
+    /// [`Budget`](crate::buffer::Budget) is charged: its kept receive buffer's
+    /// allocation, or what a readable event holds of it out of the socket meanwhile,
+    /// and its queued output, sendfile requests included.
+    #[inline]
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let recv = self.recv_buffer.as_deref().map_or(0, |recv| recv.size());
+        recv + self.lent_recv + self.held_output()
     }
 }
 
@@ -850,6 +918,7 @@ impl SocketFields {
                 output,
                 ssl: None,
                 recv_buffer: None,
+                lent_recv: 0,
                 owner: None,
                 shared_owner: None,
                 ..*self

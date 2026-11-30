@@ -110,8 +110,9 @@ pub(crate) trait Connection {
     fn buffer(&mut self) -> &mut Buffer;
     /// `buffer->reduce(offset)`.
     fn reduce(&mut self, offset: u64);
-    /// `buffer->extend(size)`.
-    fn extend(&mut self, size: u64);
+    /// `buffer->extend(size)`, unless the connection's memory budget refuses it (and
+    /// logs why): whether it grew.
+    fn extend(&mut self, size: u64) -> bool;
     /// Creates the request when missing and makes it current, and with it the buffer
     /// it receives into: its multipart body's, if any, else the receive buffer.
     fn init_request(&mut self);
@@ -123,6 +124,9 @@ pub(crate) trait Connection {
     fn parse<R>(&mut self, parse: impl FnOnce(&mut Request, &mut Buffer) -> R) -> R;
     /// `init_multipart_parser(serv)`, then its body buffer becomes current. Whether it succeeded.
     fn init_multipart(&mut self) -> bool;
+    /// `parse_multipart_data` of the body buffer into the receive buffer, whose
+    /// growth the connection's memory budget admits (a refusal is too large).
+    fn parse_multipart(&mut self) -> bool;
     /// The client a log names: `conn->session_id`, `port->host`, `port->port`.
     fn client(&mut self) -> (i64, String, i64);
 }
@@ -420,7 +424,7 @@ fn preface(n: &mut impl Connection) -> Step {
 
 /// A multipart upload streamed to disk.
 fn form(n: &mut impl Connection) -> Option<Step> {
-    if !n.parse(Request::parse_multipart_data) {
+    if !n.parse_multipart() {
         return Some(Step::Reply(Reply::BadRequest));
     }
     let request = n.request();
@@ -500,7 +504,10 @@ fn body(n: &mut impl Connection, uploads: Option<Vec<TempFile<()>>>) -> Step {
             if buffer.len() == buffer.size() {
                 // The limit check above makes the new size larger.
                 let size = (buffer.size() as u64 + BUFFER_SIZE_BIG).min(max);
-                n.extend(size);
+                // Past the connection's memory budget: 413, as past the package limit.
+                if !n.extend(size) {
+                    return Step::Reply(Reply::TooLarge);
+                }
             }
             return Step::Receive;
         }
@@ -515,8 +522,8 @@ fn body(n: &mut impl Connection, uploads: Option<Vec<TempFile<()>>>) -> Step {
             return Step::Reply(Reply::TooLarge);
         }
         request_length = header_length + content_length;
-        if request_length > n.buffer().size() as u64 {
-            n.extend(request_length);
+        if request_length > n.buffer().size() as u64 && !n.extend(request_length) {
+            return Step::Reply(Reply::TooLarge);
         }
         if (n.buffer().len() as u64) < request_length {
             if continues(n) {
@@ -583,6 +590,8 @@ pub(crate) mod tests {
         incoming: Vec<Vec<u8>>,
         request: bool,
         max: u64,
+        /// The most the connection's memory budget lets the buffer grow to.
+        budget: u64,
         /// `upload_max_filesize`.
         uploads: u64,
         http2: bool,
@@ -607,6 +616,7 @@ pub(crate) mod tests {
             incoming: chunks.iter().rev().map(|c| c.to_vec()).collect(),
             request: false,
             max: 1024,
+            budget: u64::MAX,
             uploads: 0,
             http2: false,
             dispatched: Vec::new(),
@@ -710,8 +720,12 @@ pub(crate) mod tests {
         fn reduce(&mut self, offset: u64) {
             self.buf.reduce(offset.cast_signed());
         }
-        fn extend(&mut self, size: u64) {
+        fn extend(&mut self, size: u64) -> bool {
+            if size > self.budget {
+                return false;
+            }
             self.buf.extend(usize::try_from(size).unwrap());
+            true
         }
         fn init_request(&mut self) {
             self.request = true;
@@ -727,6 +741,14 @@ pub(crate) mod tests {
         fn parse<R>(&mut self, parse: impl FnOnce(&mut Request, &mut Buffer) -> R) -> R {
             assert!(self.request, "a current request");
             parse(&mut self.req, &mut self.buf)
+        }
+        fn parse_multipart(&mut self) -> bool {
+            assert!(self.request, "a current request");
+            let budget = self.budget;
+            self.req
+                .parse_multipart_data(&mut self.buf, |beside, size| {
+                    (beside + size) as u64 <= budget
+                })
         }
         fn init_multipart(&mut self) -> bool {
             let upload_max = usize::try_from(self.uploads).unwrap();
@@ -854,6 +876,69 @@ pub(crate) mod tests {
         assert!(
             f.dispatched.len() == 1 && !f.effects.contains(&Effect::Upload),
             "a plain body is not flagged"
+        );
+    }
+
+    /// A multipart body rewritten into the receive buffer grows it beside the body
+    /// buffer, and the budget counts both.
+    #[test]
+    fn a_multipart_rewrite_past_the_connection_budget_is_413() {
+        let head = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 300\r\n\r\n";
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n";
+        let upload = |budget| {
+            let mut f = fake(&[&[&head[..], body].concat()]);
+            // Room for the head, not for the rewritten part behind it.
+            f.buf.extend(128);
+            (f.max, f.uploads, f.budget) = (200, 1024, budget);
+            // The head fills the buffer; the body arrives in the next read.
+            for _ in 0..2 {
+                run(Readable::Http, &mut f);
+            }
+            f
+        };
+        let f = upload(u64::MAX);
+        assert_eq!(f.dispatched.len(), 1, "within the budget: dispatched");
+        assert_eq!(f.buf.size(), 200, "the rewrite grew the receive buffer");
+        // The body buffer (`SW_BUFFER_SIZE_BIG`) is held beside the growth to 200.
+        let f = upload(65536 + 199);
+        assert_eq!(f.sent, [Reply::TooLarge], "past the budget: 413");
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
+        assert_eq!(f.buf.size(), 128, "and the receive buffer didn't grow");
+    }
+
+    #[test]
+    fn a_body_past_the_connection_budget_is_413() {
+        let post = b"POST / HTTP/1.1\r\nContent-Length: 200\r\n\r\n";
+        let mut f = fake(&[post]);
+        f.budget = 200;
+        run(Readable::Http, &mut f);
+        assert_eq!(
+            f.sent,
+            [Reply::TooLarge],
+            "under package_max_length, past the budget"
+        );
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
+
+        let chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut f = fake(&[chunked, &[b'1'; 40]]);
+        f.budget = 64;
+        for _ in 0..2 {
+            run(Readable::Http, &mut f);
+        }
+        assert_eq!(
+            f.sent,
+            [Reply::TooLarge],
+            "a chunked body can't grow either"
+        );
+
+        let mut f = fake(&[post, &[b'x'; 200]]);
+        f.budget = 1024;
+        for _ in 0..2 {
+            run(Readable::Http, &mut f);
+        }
+        assert!(
+            f.sent.is_empty() && f.dispatched.len() == 1,
+            "within it: served"
         );
     }
 

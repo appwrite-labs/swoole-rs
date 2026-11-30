@@ -8,15 +8,17 @@ use swoole_rs_server::SendData;
 
 /// The connection's socket, receive buffer and request state, and where a whole
 /// command goes. The read owns the buffer throughout dispatch.
-struct Connection<'a, D> {
+struct Connection<'a, D, A> {
     socket: Socket<'a>,
     buffer: &'a mut StringBuffer,
     maximum: usize,
     request: RespRequest,
     dispatch: D,
+    /// Whether the connection's memory budget lets the buffer grow to a size.
+    admits: A,
 }
 
-impl<D: FnMut(SendData<'_>) -> bool> RespConnection for Connection<'_, D> {
+impl<D: FnMut(SendData<'_>) -> bool, A: Fn(usize) -> bool> RespConnection for Connection<'_, D, A> {
     fn recv(&mut self) -> Received {
         let socket = self.socket;
         let remaining = self.maximum.saturating_sub(self.buffer.len());
@@ -54,8 +56,12 @@ impl<D: FnMut(SendData<'_>) -> bool> RespConnection for Connection<'_, D> {
         self.buffer.set_offset(offset);
     }
 
-    fn extend(&mut self, size: usize) {
+    fn extend(&mut self, size: usize) -> bool {
+        if !(self.admits)(size) {
+            return false;
+        }
         self.buffer.extend(size);
+        true
     }
 
     fn dispatch(&mut self) -> Dispatched {
@@ -77,12 +83,14 @@ impl<D: FnMut(SendData<'_>) -> bool> RespConnection for Connection<'_, D> {
 /// `int redis::recv_packet(Protocol *, Connection *, String *)` over the connection's
 /// `socket`, up to the protocol's `max_length`, each whole command to
 /// `dispatch` (the port's `onPackage`, which `init_protocol` set to
-/// `Server::dispatch_task`'s): whether the connection stays open.
+/// `Server::dispatch_task`'s), the buffer growing only as far as `admits` lets it:
+/// whether the connection stays open.
 pub(crate) fn recv_packet<'a>(
     max_length: u32,
     socket: Socket<'a>,
     buffer: &'a mut StringBuffer,
     dispatch: impl FnMut(SendData<'_>) -> bool,
+    admits: impl Fn(usize) -> bool,
 ) -> bool {
     let mut connection = Connection {
         socket,
@@ -90,6 +98,7 @@ pub(crate) fn recv_packet<'a>(
         maximum: max_length as usize,
         request: RespRequest::default(),
         dispatch,
+        admits,
     };
     let page = swoole_rs_corebase::swr_v1_core_pagesize() as usize;
     swoole_rs_clients::resp_recv::recv_packet(&mut connection, max_length, page)
@@ -128,6 +137,7 @@ mod tests {
                     packages += 1;
                     true
                 },
+                |_| true,
             ));
         }
         buffer.dispose();
@@ -153,10 +163,77 @@ mod tests {
 
         let max_length = protocol.package_max_length;
         let dispatch = |_: SendData<'_>| unreachable!("a partial command");
-        assert!(!recv_packet(max_length, handle, &mut buffer, dispatch));
+        assert!(!recv_packet(
+            max_length,
+            handle,
+            &mut buffer,
+            dispatch,
+            |_| true
+        ));
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.size(), buffer_size);
 
         buffer.dispose();
+    }
+
+    #[test]
+    fn growth_past_the_connection_budget_closes() {
+        let command = [&b"*1\r\n$300\r\n"[..], &[b'v'; 300], b"\r\n"].concat();
+        let attempt = |queued: usize| {
+            let (mut peer, reader) = UnixStream::pair().unwrap();
+            peer.write_all(&command).unwrap();
+            let mut record = SocketRecord::new();
+            record.fd = reader.as_raw_fd();
+            record.socket_type = 5;
+            let socket = Socket::new(&mut record);
+            socket.edit(|s| s.open_output_queue(0));
+            if queued > 0 {
+                socket.read(|s| s.queue_output(&vec![b'o'; queued]));
+            }
+            let port = swoole_rs_server::port_config::PortConfig::boxed(2 << 20);
+            // Room for the buffer grown to the 512-byte package limit and 100 bytes of output.
+            port.connection_max_memory.set(512 + 100);
+            let mut buffer = StringBuffer::EMPTY;
+            buffer.alloc(16, None);
+            let mut packages = 0;
+            let admits = |size| {
+                crate::framing_recv::admits_growth(&port, 1, socket, 0, size, c"redis::recv_packet")
+            };
+            let open = recv_packet(
+                512,
+                socket,
+                &mut buffer,
+                |_| {
+                    packages += 1;
+                    true
+                },
+                admits,
+            );
+            // What the read holds out of the socket is its buffer as last grown.
+            let held = socket.read(SocketFields::held_bytes) - queued;
+            buffer.dispose();
+            socket.edit(|s| drop(s.take_output_queue()));
+            (open, packages, held)
+        };
+        assert_eq!(
+            attempt(0),
+            (true, 1, 512),
+            "the buffer grows within the budget, which counts it"
+        );
+        log::capture::install();
+        // How far it grew before the refusal depends on the page size.
+        let (open, packages, _) = attempt(101);
+        assert_eq!(
+            (open, packages),
+            (false, 0),
+            "each under its own limit, over the budget together: closed"
+        );
+        let logged = log::capture::logged();
+        assert!(
+            logged.iter().any(|(.., message)| message.contains(
+                "(session#1) receive buffer of 512 bytes exceeds connection_max_memory(612)"
+            )),
+            "logged with the connection: {logged:?}"
+        );
     }
 }

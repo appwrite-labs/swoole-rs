@@ -933,6 +933,44 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_send_counts_the_read_buffer_once() {
+        // A read's buffer is out of the socket while its callbacks run, and counts all
+        // the same: an inline send during the read sees it, once. A read takes the
+        // buffer as `on_read` does, through `lend_recv_buffer`, the only way to.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        a.live.port().connection_max_memory.set(20);
+        let held = || a.sock().read(SocketFields::held_bytes);
+        let fresh = a.sock().edit(|s| s.lend_recv_buffer(16));
+        assert!(
+            fresh.is_none(),
+            "nothing kept: the read makes a fresh buffer"
+        );
+        let mut recv = Box::<swoole_rs_corebase::buffer::string::OwnedString>::default();
+        recv.alloc(16, None);
+        assert_eq!(held(), 16, "which counts while the read holds it");
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK);
+        assert_eq!(held(), 4 + 16, "queued output and the read's buffer");
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "the read's buffer and the output together are over"
+        );
+        assert!(a.conn().close_force(), "closing");
+        a.sock().edit(|s| s.keep_recv_buffer(recv));
+        assert_eq!(held(), 4 + 16, "kept, it counts once");
+        let recv = a.sock().edit(|s| s.lend_recv_buffer(1 << 16));
+        assert_eq!(
+            held(),
+            4 + 16,
+            "the next read takes the kept one, still once"
+        );
+        a.sock().edit(SocketFields::return_recv);
+        assert_eq!(held(), 4, "and nothing once the read is done with it");
+        drop(recv);
+    }
+
+    #[test]
     fn close_closes_now_or_queues_behind_the_output() {
         let a = Accepted::new();
         let fd = a.conn().fd();
