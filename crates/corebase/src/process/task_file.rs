@@ -263,13 +263,6 @@ impl TaskBuffer {
         self.pack_event(data, ServerEvent::Task, id)
     }
 
-    /// Release a locally packed spill when its waiter has already left.
-    pub fn discard(&self) {
-        if let Some(path) = self.packed().spill_path() {
-            _ = crate::sys::unlink(path);
-        }
-    }
-
     /// Finish a task, retaining the originating worker's PID on asynchronous replies.
     pub fn pack_result(&mut self, data: &[u8], task: &DataHead) -> bool {
         let packed = self.pack_event(data, ServerEvent::Finish, task.fd);
@@ -316,12 +309,13 @@ pub struct Packed<'a> {
 }
 
 impl<'a> Packed<'a> {
-    /// The file named by a complete spilled payload descriptor.
-    pub(super) fn spill_path(self) -> Option<&'a CStr> {
-        if !TaskFlag::from_bits(self.head().ext_flags).contains(TaskFlag::SW_TASK_TMPFILE) {
-            return None;
+    /// Remove the file of a spilled result whose waiter has already left.
+    pub fn discard(self) {
+        if TaskFlag::from_bits(self.head().ext_flags).contains(TaskFlag::SW_TASK_TMPFILE)
+            && let Ok((_, path)) = PacketTask::read(self.payload())
+        {
+            _ = crate::sys::unlink(path);
         }
-        PacketTask::read(self.payload()).ok().map(|(_, path)| path)
     }
 
     /// `Server::task_dump`: the header, and the temporary file's name if it has one.

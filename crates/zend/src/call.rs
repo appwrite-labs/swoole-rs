@@ -303,7 +303,7 @@ impl<'f> Call<'f> {
     #[must_use]
     #[inline]
     pub fn custom<T: crate::Custom>(&self) -> Option<&T> {
-        self.this_slot().custom()
+        self.this_slot().object_ref()?.custom()
     }
 
     /// `ZEND_THIS` holding an object, borrowed for the call, or None without

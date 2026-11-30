@@ -148,6 +148,7 @@ fn lifecycle_step(serv: crate::view::Server<'_>, step: crate::hybrid::Step) -> b
         Step::DestroyProcessFactory => crate::process_factory::native::destroy(serv),
         Step::DestroyTaskPool => {
             process::methods::destroy(crate::process_pool_native(), serv.task_pool_ref());
+            state.destroy_task_result_dir();
         }
         Step::DeleteFactory => delete(state),
         Step::Listen(index) | Step::ClosePortSocket(index) | Step::CreatePortSocket(index) => {
@@ -402,7 +403,14 @@ impl crate::hybrid::Hybrid for Linked {
         } else {
             pool::create(native, pool_ref, workers, 0, ipc.code().into())
         };
-        if !created {
+        // Process mode forwards a replaced worker's task results through sockets the
+        // workers' user binds.
+        let result_dir = || {
+            let owner = task_worker_owner(serv);
+            let owner = (owner != effective_owner()).then_some(owner);
+            serv.state().create_task_result_dir(owner)
+        };
+        if !created || (config.mode_ == crate::Mode::Process && !result_dir()) {
             pool::destroy(native, pool_ref);
             pool_ref.reset();
             return false;

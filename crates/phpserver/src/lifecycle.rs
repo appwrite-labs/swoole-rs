@@ -233,37 +233,39 @@ const fn no_callbacks() -> Callbacks {
     [const { Cell::new(None) }; CALLBACKS]
 }
 
-/// What upstream's `ServerProperty` held, but for the callbacks.
-pub(crate) struct Property {
-    /// The identity of each Port object published in the PHP ports array.
-    ports: Vec<crate::port::PortRef>,
-    /// `addCommand`'s callables.
-    commands: Vec<Callable>,
-    send_waiters: SendWaiters,
-    /// `addProcess`'s processes, copies holding a reference. User worker `id`
-    /// runs the one at `id - worker_num - task_worker_num`: the server numbers
-    /// the workers it adds in order and refuses every add once it is created,
-    /// so a failed add's copy comes after all of theirs.
-    user_processes: Vec<Owned>,
-    /// Pending tasks' callbacks and waiting coroutines.
-    tasks: crate::task::Pending,
+/// What the cycle collector is told the object holds (`server_get_gc`): the
+/// server-level callbacks; the Port objects, each held by a reference of its own;
+/// `addProcess`'s processes, copies holding a reference; and `addCommand`'s
+/// callables. User worker `id` runs the process at `id - worker_num -
+/// task_worker_num`: the server numbers the workers it adds in order and refuses
+/// every add once it is created, so a failed add's copy comes after all of theirs.
+/// The `dispatch_func` callable stays unreported, which only keeps a cycle through it.
+type Holds = (
+    Callbacks,
+    Cell<Vec<Owned>>,
+    Cell<Vec<Owned>>,
+    Cell<Vec<Callable>>,
+);
+
+/// Nothing held: a constant, so that no step of building it can unwind and drop
+/// the rest, which would link Zend's destructors into tests that have no PHP.
+const fn holds_nothing() -> Holds {
+    const {
+        (
+            no_callbacks(),
+            Cell::new(Vec::new()),
+            Cell::new(Vec::new()),
+            Cell::new(Vec::new()),
+        )
+    }
 }
 
-impl Default for Property {
-    /// The fields whose drops reach Zend are constants, built after every call
-    /// that could unwind: nothing drops them on the way, which would link Zend's
-    /// destructors into tests that have no PHP.
-    fn default() -> Self {
-        Self {
-            send_waiters: SendWaiters::default(),
-            // Before the constants: its maps' hashers may unwind, and nothing whose
-            // drop reaches Zend is built yet.
-            tasks: crate::task::Pending::default(),
-            ports: const { Vec::new() },
-            commands: const { Vec::new() },
-            user_processes: const { Vec::new() },
-        }
-    }
+/// What else upstream's `ServerProperty` held.
+#[derive(Default)]
+pub(crate) struct Property {
+    send_waiters: SendWaiters,
+    /// Pending tasks' callbacks and waiting coroutines.
+    tasks: crate::task::Pending,
 }
 
 /// Fact `id` of `serv`: from its records, or the PHP layer's for what only it knows.
@@ -313,9 +315,9 @@ pub(crate) struct ServerData {
     /// Boxed, so a take moves a pointer and leaves `None`, not a default
     /// `Property`.
     property: Cell<Option<Box<Property>>>,
-    /// Server-level callbacks by type, out of the property so that every
-    /// event's lookup moves one slot.
-    callbacks: Callbacks,
+    /// Each callback in a slot of its own, so that every event's lookup moves
+    /// one; each list taken out and put back as the property is.
+    held: Holds,
     init_arguments: Cell<Owned>,
     /// What `instance::set_server_object` marked the object with when it became
     /// its thread's running one; 0 for an object that never was.
@@ -323,6 +325,9 @@ pub(crate) struct ServerData {
 }
 
 impl Custom for ServerData {
+    /// `server_get_gc`.
+    const HELD: Option<fn(&Self) -> &dyn swoole_rs_zend::Held> = Some(|data| &data.held);
+
     fn class() -> &'static CustomClass<Self> {
         &SERVER
     }
@@ -332,7 +337,7 @@ impl Custom for ServerData {
         Self {
             serv: OnceCell::new(),
             property: Cell::new(Some(Box::default())),
-            callbacks: no_callbacks(),
+            held: holds_nothing(),
             init_arguments: Cell::new(Owned::null()),
             mark: Cell::new(0),
         }
@@ -348,6 +353,15 @@ impl Custom for ServerData {
         if last {
             self.release();
         }
+    }
+
+    /// `php_swoole_server_free_object`'s releases, when [`Custom::destruct`] left
+    /// them (it is skipped for an object PHP never destructs), before Zend
+    /// releases the object's properties. The object is no longer the running one,
+    /// so the callbacks this runs find none.
+    fn free(&self, _: swoole_rs_zend::FreeProperties<'_>) {
+        crate::instance::forget(self.mark.get());
+        self.release();
     }
 }
 
@@ -451,14 +465,14 @@ impl<'a> ServerObject<'a> {
 
     /// `get_callback(kind)`: the callable, a reference the call holds, or none.
     fn callback(self, kind: ServerCallback) -> Option<Callable> {
-        let slot = self.data.callbacks.get(kind as usize)?;
+        let slot = self.data.callbacks().get(kind as usize)?;
         slot.with_taken(|callable| callable.clone())
     }
 
     /// `on()`'s server-level callback: replace callback `kind` with `callable`;
     /// false if it is not callable, or once the old one's destructor bails out.
     pub(crate) fn set_callback(self, kind: ServerCallback, callable: &Value) -> bool {
-        let Some(slot) = self.data.callbacks.get(kind as usize) else {
+        let Some(slot) = self.data.callbacks().get(kind as usize) else {
             return false;
         };
         // Each callable drops out of its slot: its destructor may call on() again.
@@ -469,30 +483,27 @@ impl<'a> ServerObject<'a> {
         let Some(callable) = crate::callable::create(callable) else {
             return false;
         };
-        crate::callable::install(slot, callable);
+        crate::callable::install(|callable| slot.replace(callable), callable);
         true
     }
 
     /// The Port object at `index` (`property->ports.at(index)`), with a
     /// reference of its own; undefined for none.
     pub(crate) fn port(self, index: usize) -> Owned {
-        self.property(|p| p.ports.get(index).and_then(crate::port::PortRef::get))
-            .unwrap_or_default()
+        let port = |ports: &mut Vec<Owned>| ports.get(index).map(|port| port.copy());
+        self.data.ports().with_taken(port).unwrap_or_default()
     }
 
     /// The Port objects, each with a reference of its own.
     fn ports(self) -> Vec<Owned> {
-        self.property(|p| {
-            p.ports
-                .iter()
-                .map(|port| port.get().unwrap_or_default())
-                .collect()
-        })
+        let copies = |ports: &mut Vec<Owned>| ports.iter().map(|port| port.copy()).collect();
+        self.data.ports().with_taken(copies)
     }
 
     /// The user process at `index`, with a reference of its own.
     pub(crate) fn user_process(self, index: usize) -> Option<Owned> {
-        self.property(|p| p.user_processes.get(index).map(|process| process.copy()))
+        let process = |all: &mut Vec<Owned>| all.get(index).map(|process| process.copy());
+        self.data.processes().with_taken(process)
     }
 }
 
@@ -510,6 +521,21 @@ pub(crate) fn owns_shared() -> bool {
 }
 
 impl ServerData {
+    /// The server-level callbacks' slots.
+    fn callbacks(&self) -> &Callbacks {
+        &self.held.0
+    }
+
+    /// The Port objects, taken out and put back around each access.
+    fn ports(&self) -> &Cell<Vec<Owned>> {
+        &self.held.1
+    }
+
+    /// `addProcess`'s processes, taken out and put back around each access.
+    fn processes(&self) -> &Cell<Vec<Owned>> {
+        &self.held.2
+    }
+
     /// `f` over the property, taken out and put back: `f` neither yields nor
     /// runs PHP code, and what it removes is released after it is put back.
     fn property<R>(&self, f: impl FnOnce(&mut Property) -> R) -> R {
@@ -531,28 +557,22 @@ impl ServerData {
             let dispatch = server.config().private_data_3.replace(None);
             bailout::defer(crate::dispatch::release_dispatch_func(dispatch));
         }
-        let callbacks = self.callbacks.each_ref().map(Cell::take);
-        drop(callbacks);
+        let (callbacks, ports, processes, commands) = &self.held;
+        drop(callbacks.each_ref().map(Cell::take));
         // `sw_zval_free`: each copy's reference goes.
-        let processes = self.property(|p| std::mem::take(&mut p.user_processes));
-        drop(processes);
-        let ports = self.property(|p| std::mem::take(&mut p.ports));
-        for port in ports.iter().filter_map(crate::port::PortRef::get) {
+        drop(processes.take());
+        for port in ports.take() {
             crate::port::release(&port);
         }
-        let commands = self.property(|p| std::mem::take(&mut p.commands));
-        drop(commands);
+        drop(commands.take());
     }
 }
 
 impl Drop for ServerData {
-    /// The rest of `php_swoole_server_free_object`, before Zend releases the
-    /// object's properties: what [`Custom::destruct`] left (it is skipped for an
-    /// object PHP never destructs), then the object's share in its server. The
-    /// object is no longer the running one, so the callbacks this runs find none.
+    /// The rest of `php_swoole_server_free_object`, after [`Custom::free`] and
+    /// before Zend releases the object's properties: the object's share in its
+    /// server.
     fn drop(&mut self) {
-        crate::instance::forget(self.mark.get());
-        self.release();
         let Some(share) = self.serv.take() else {
             return;
         };
@@ -714,10 +734,8 @@ pub(crate) fn add_port(object: ServerObject<'_>, port: view::Port<'_>) -> Owned 
         return Owned::default();
     }
     let zport = crate::port::new_object(serv.clone(), port);
-    let Some(reference) = crate::port::PortRef::of(&zport) else {
-        return zport;
-    };
-    object.property(|p| p.ports.push(reference));
+    let kept = zport.copy();
+    object.data.ports().with_taken(|ports| ports.push(kept));
     let info = PortInfo::of(port);
     if let Some(props) = Props::of_value(&zport) {
         props.port_info(&info, Some(info.fd));
@@ -872,7 +890,8 @@ fn add_process(call: &Call) {
     put(serv, Install::UserWorkerStart);
     // A copy holding its own reference, as upstream.
     let copy = process.copy();
-    ServerObject::this(call).property(|p| p.user_processes.push(copy));
+    let processes = ServerObject::this(call).data.processes();
+    processes.with_taken(|processes| processes.push(copy));
     match add_worker(serv, process) {
         Err(AddFailed::Bailed) => bailout::defer(Err(bailout::Bailout)),
         Err(AddFailed::UnrelatedThread) => {
@@ -930,7 +949,8 @@ fn add_command(call: &Call) {
         drop(callable);
         return call.set_bool(false);
     }
-    ServerObject::this(call).property(|p| p.commands.push(callable));
+    let commands = &ServerObject::this(call).data.held.3;
+    commands.with_taken(|commands| commands.push(callable));
     call.set_bool(true);
 }
 
@@ -1511,10 +1531,12 @@ mod tests {
     #[test]
     fn property_starts_empty() {
         // Not dropped: its drop would link `Owned`'s Zend destructor, which the test
-        // binary has no PHP to resolve; an empty property owns nothing to free.
-        let property = std::mem::ManuallyDrop::new(Property::default());
-        assert!(property.ports.is_empty() && property.user_processes.is_empty());
-        let callbacks = std::mem::ManuallyDrop::new(no_callbacks());
+        // binary has no PHP to resolve; nothing held owns nothing to free.
+        let held = std::mem::ManuallyDrop::new(holds_nothing());
+        let (callbacks, ports, processes, commands) = &*held;
+        let empty = |list: &Cell<Vec<Owned>>| std::mem::ManuallyDrop::new(list.take()).is_empty();
+        assert!(empty(ports) && empty(processes));
+        assert!(std::mem::ManuallyDrop::new(commands.take()).is_empty());
         assert!(
             callbacks
                 .iter()

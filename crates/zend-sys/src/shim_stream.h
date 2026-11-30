@@ -48,6 +48,15 @@ php_stream *swr_zend_stream_factory(const char *proto, size_t protolen, const ch
 /* The "socket/coroutine" operations: C entries that type each argument for
  * crates/phpruntime's. */
 extern const php_stream_ops swoole_runtime_socket_ops;
+/* A marked standard stream becomes Rust's: PHP's record is freed and the operations are
+ * Rust's, whose NetStream (crates/phpruntime), which starts with a copy of the record, is
+ * the abstract next. */
+void swr_zend_stdio_adopt(php_stream *stream);
+/* Mark each open stream of the "php" wrapper that has PHP's socket operations. */
+void swr_zend_stdio_mark_all(void);
+/* MINIT (true): "php" opens through an opener that marks such a stream while HOOK_STDIO
+ * is on. MSHUTDOWN (false): PHP's own wrapper again. */
+void swr_zend_stdio_wrap(bool wrap);
 /* php_stream_alloc of those operations, with no abstract yet, inside zend_try:
  * 1 if it bailed out. */
 int swr_zend_try_socket_stream_alloc(const char *persistent, bool unix_stream, php_stream **stream);

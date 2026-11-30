@@ -3,7 +3,11 @@
 //! port's Rust-owned settings (crates/server's `PortConfig`), TLS owner and SNI
 //! contexts (crates/ports).
 use crate::settings::{Settings, Step, Stop, checked, invalid_setting};
-use std::ffi::{CStr, c_char, c_int};
+use std::{
+    cell::Cell,
+    ffi::{CStr, c_char, c_int},
+    rc::Rc,
+};
 use swoole_rs_clients::protocol::{GetPackageLength, Protocol};
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::constants::{SW_IPC_BUFFER_SIZE, SocketType};
@@ -14,15 +18,26 @@ use swoole_rs_ports::lifecycle::{context_dup, sni_add};
 use swoole_rs_server::port_config::{LengthOwner, PortConfig};
 use swoole_rs_server::view;
 use swoole_rs_zend::Message;
+use swoole_rs_zend::host::callable::Callable;
+
+/// Has the Port object own a `package_length_func`: what this thread's registry
+/// finds the callable by, and the one it replaced, to drop once that is registered,
+/// since its destructor may run PHP that reaches the port.
+pub(crate) type OwnLength<'a> = &'a dyn Fn(Rc<Callable>) -> (LengthOwner, Option<Rc<Callable>>);
 
 /// In a worker, `set()` installs only its VM's packet length callback.
-pub(crate) fn worker_length(port: view::Port<'_>, settings: &swoole_rs_zend::Value) -> Step {
+pub(crate) fn worker_length(
+    port: view::Port<'_>,
+    own: OwnLength<'_>,
+    settings: &swoole_rs_zend::Value,
+) -> Step {
     if let Some(value) = settings
         .array()
         .and_then(|array| array.get(b"package_length_func"))
     {
-        let owner = swoole_rs_phpswoole::setting_callable(value).ok_or(Stop)?;
+        let (owner, replaced) = own(swoole_rs_phpswoole::setting_callable(value).ok_or(Stop)?);
         drop(port.config().replace_local_length_owner(Some(owner)));
+        drop(replaced);
         checked()?;
     }
     Ok(())
@@ -43,11 +58,12 @@ pub(crate) trait Source {
     fn bytes(&self, key: &CStr) -> Result<Option<Vec<u8>>, Stop>;
     /// `php_swoole_throw_setting_exception(message)`; `set()` stops after it.
     fn invalid(&self, message: &CStr) -> Stop;
-    /// `sw_callable_create` of the setting, when it is callable: the pointer
-    /// the protocol names, and its owner.
+    /// `sw_callable_create` of the setting, when it is callable: what a measure
+    /// finds the callable by.
     fn callable(&self, key: &CStr) -> Result<Option<LengthOwner>, Stop>;
-    /// `sw_callable_free` of the owner a new one replaced.
-    fn release(&self, owner: LengthOwner);
+    /// `sw_callable_free` of what a new callable replaced, `owner` if anything was
+    /// registered, once the new one is.
+    fn release(&self, owner: Option<LengthOwner>);
     /// `serv->single_thread = true`.
     fn single_thread(&self);
     /// `php_swoole_server_length_func`, the `Protocol::LengthFunc` that runs the callable.
@@ -261,9 +277,7 @@ fn framing(s: &impl Source) -> Step {
                 .update(|p| p.get_package_length = Some(length_func));
             c.replace_length_owner(Some(owner))
         });
-        if let Some(previous) = previous {
-            s.release(previous);
-        }
+        s.release(previous);
         protocol(s, |p| {
             p.package_length_size = 0;
             p.package_length_type = 0;
@@ -377,8 +391,22 @@ pub(crate) fn tls(s: &impl Source, owner: &OwnedTlsContext, dgram: bool) -> Step
 
 /// The settings array of a PHP `set()` call, for a bound port.
 pub(crate) struct Zend<'a> {
-    pub(crate) settings: Settings<'a>,
-    pub(crate) port: view::Port<'a>,
+    settings: Settings<'a>,
+    port: view::Port<'a>,
+    own: OwnLength<'a>,
+    /// The callable a new `package_length_func` replaced, until `release`.
+    replaced: Cell<Option<Rc<Callable>>>,
+}
+
+impl<'a> Zend<'a> {
+    pub(crate) fn new(settings: Settings<'a>, port: view::Port<'a>, own: OwnLength<'a>) -> Self {
+        Self {
+            settings,
+            port,
+            own,
+            replaced: Cell::new(None),
+        }
+    }
 }
 
 impl Source for Zend<'_> {
@@ -418,12 +446,16 @@ impl Source for Zend<'_> {
             return Ok(None);
         };
         let callable = swoole_rs_phpswoole::setting_callable(value).ok_or(Stop)?;
-        Ok(Some(callable))
+        let (owner, replaced) = (self.own)(callable);
+        // Kept until `release`, after the new one is registered.
+        drop(self.replaced.replace(replaced));
+        Ok(Some(owner))
     }
 
-    fn release(&self, owner: LengthOwner) {
-        // This thread's own: a measure running its callable holds its own reference.
+    fn release(&self, owner: Option<LengthOwner>) {
         drop(owner);
+        // This thread's own: a measure running its callable holds its own reference.
+        drop(self.replaced.take());
     }
 
     fn single_thread(&self) {
@@ -454,13 +486,11 @@ impl Source for Zend<'_> {
                 return Err(invalid_setting(c"invalid SNI_cert setting"));
             };
             let context = self.config(context_dup);
-            let item = Zend {
-                settings: Settings {
-                    serv: self.settings.serv,
-                    vht: Some(vht),
-                },
-                port: self.port,
+            let settings = Settings {
+                serv: self.settings.serv,
+                vht: Some(vht),
             };
+            let item = Zend::new(settings, self.port, self.own);
             files(&item, &mut context.borrow_configuration())?;
             let added = self.config(|c| sni_add(c, name, context));
             if !added {
@@ -594,7 +624,8 @@ mod tests {
                 owner
             }))
         }
-        fn release(&self, owner: LengthOwner) {
+        fn release(&self, owner: Option<LengthOwner>) {
+            let Some(owner) = owner else { return };
             let n = owner.downcast_ref::<usize>().unwrap();
             self.trace.borrow_mut().push(format!("release:{n}"));
         }

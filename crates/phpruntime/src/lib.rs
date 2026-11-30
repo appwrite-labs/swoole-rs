@@ -156,17 +156,12 @@ method_table! {
 mod registration {
     use std::ffi::c_int;
     use swoole_rs_corebase::sys::Text;
-    use swoole_rs_zend::Minit;
-
-    /// A `php_stream_wrapper`, which is only passed on by address.
-    // `repr(C)`: PHP's opaque `php_stream_wrapper`.
-    #[repr(C)]
-    pub(super) struct Wrapper([u8; 0]);
+    use swoole_rs_zend::{Minit, sys::php_stream_wrapper};
 
     unsafe extern "C" {
         /// `native/hooks/plain_wrapper.c`'s copy of PHP's plain-files
         /// wrapper, which nothing writes.
-        safe static sw_php_plain_files_wrapper: Wrapper;
+        safe static sw_php_plain_files_wrapper: php_stream_wrapper;
         /// `native/hooks/proc_open.cc`: `proc_open`'s resource type,
         /// a list destructor registered under the module's number.
         safe fn swoole_proc_open_init(module_number: c_int);
@@ -174,8 +169,12 @@ mod registration {
         /// `protocol`; a malformed or taken name is refused (`FAILURE`).
         safe fn php_register_url_stream_wrapper(
             protocol: Text<'_>,
-            wrapper: &'static Wrapper,
+            wrapper: &'static php_stream_wrapper,
         ) -> c_int;
+        /// zend-sys's "php" wrapper, whose opener marks a standard stream over a
+        /// socket while `HOOK_STDIO` is on, replaces PHP's (true) or PHP's is
+        /// back (false). It opens nothing.
+        safe fn swr_zend_stdio_wrap(wrap: bool);
         /// zend-sys's coroutine transport factory runs `body` from now on.
         safe fn swr_zend_stream_factory_set(body: crate::stream::FactoryBody);
     }
@@ -183,6 +182,16 @@ mod registration {
     /// The coroutine transport factory's body, [`crate::stream::transport_factory_body`].
     pub(super) fn transport_factory(_minit: &Minit) {
         swr_zend_stream_factory_set(crate::stream::transport_factory_body);
+    }
+
+    /// `php://stdin`, `stdout`, `stderr` and `fd/N` open through zend-sys's wrapper.
+    pub(super) fn standard_streams(_minit: &Minit) {
+        swr_zend_stdio_wrap(true);
+    }
+
+    /// PHP's own "php" wrapper again; only MSHUTDOWN, after that MINIT, calls it.
+    pub(super) fn restore_standard_streams() {
+        swr_zend_stdio_wrap(false);
     }
 
     /// `proc_open`'s resource type.
@@ -215,6 +224,12 @@ pub fn php_swoole_runtime_minit(minit: &Minit, #[cfg(feature = "curl")] init_cur
     init_curl(minit);
     registration::proc_open(minit);
     registration::async_file(minit);
+    registration::standard_streams(minit);
+}
+
+/// `php_swoole_runtime_mshutdown`: PHP's own "php" wrapper again.
+pub extern "C" fn mshutdown() {
+    registration::restore_standard_streams();
 }
 
 swoole_rs_zend::handlers! {
@@ -447,8 +462,14 @@ impl Host for Php {
         // PHP's originals; it has no preconditions.
         unsafe extern "C" {
             safe fn php_swoole_runtime_stream_ops(stdio: u8, hook: u8);
+            /// zend-sys marks each open standard stream that PHP runs over a
+            /// socket; it runs none of their operations.
+            safe fn swr_zend_stdio_mark_all();
         }
         php_swoole_runtime_stream_ops(stdio, hook);
+        if (stdio, hook) == (1, 1) {
+            swr_zend_stdio_mark_all();
+        }
     }
 
     fn built_with(&self, driver: Switch) -> bool {
@@ -488,6 +509,11 @@ fn log_warning(message: &CStr) {
     if let Some(logger) = swoole_rs_corebase::utilities::process_logger() {
         logger.put(SW_LOG_WARNING, message.to_bytes());
     }
+}
+
+/// Whether the hook families of `bits` are all on (`runtime_hook_flags`).
+fn hooked(bits: u32) -> bool {
+    HOOKED.load(Ordering::Relaxed) & bits == bits
 }
 
 fn in_coroutine() -> bool {

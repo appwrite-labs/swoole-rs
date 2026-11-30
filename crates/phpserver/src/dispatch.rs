@@ -1052,6 +1052,10 @@ fn on_dispatch(
 pub(crate) struct Length;
 
 impl swoole_rs_phpswoole::length::PackageLength for Length {
+    fn callable(owner: std::rc::Rc<dyn Any>) -> Option<Callable> {
+        crate::port::length_callable(&*owner)
+    }
+
     fn length(callable: &callable::Callable, bytes: &[u8]) -> Option<usize> {
         let data = Owned::string(ZString::new(bytes));
         let retval = Owned::default();

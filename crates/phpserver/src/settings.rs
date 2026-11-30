@@ -318,9 +318,8 @@ fn set(call: &Call) {
         let Ok(settings) = call.arity(1, 1).and_then(|()| call.array(1)) else {
             return;
         };
-        if let Some(port) = serv.port_at(0)
-            && crate::port_settings::worker_length(port, settings).is_err()
-        {
+        let primary = ServerObject::this(call).port(0);
+        if crate::port::worker_length(&primary, settings).is_err() {
             return;
         }
         set_last_error(SW_ERROR_SERVER_UNRELATED_THREAD);

@@ -23,6 +23,7 @@ mod descriptor;
 mod error;
 mod frame;
 mod function;
+mod gc;
 mod helpers;
 pub mod host;
 pub mod local;
@@ -54,16 +55,14 @@ pub use error::{
     type_name, value_error, zend_error,
 };
 pub use function::{Fcc, Function};
+pub use gc::{GcRoots, GcTrace, Held, Refs};
 pub use helpers::{
     EMPTY_FCC, EMPTY_FCI, Record, is_main_thread, long_zval, lookup_ipv4, mkdir_recursive,
     module_loaded, numeric, time, zeroed,
 };
 pub use local::{EnvLock, Fatal, Php};
 pub use minit::{Lifecycle, Minfo, Minit, Mshutdown, Parent, Request, Shutdown, Startup};
-pub use object::{
-    Custom, CustomClass, FreeProperties, GcRoots, GcTrace, Object, ObjectRef, Props, Weak,
-    new_object,
-};
+pub use object::{Custom, CustomClass, FreeProperties, Object, ObjectRef, Props, Weak, new_object};
 pub use swoole_rs_zend_sys as sys;
 
 /// Whether PHP is thread-safe (ZTS).
