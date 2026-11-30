@@ -309,6 +309,36 @@ fn coroutine_channel_push_pop() {
     });
 }
 
+/// The two halves of `push` (`wait_push`, then `push_data`): whatever runs in
+/// between and fills the channel makes `push_data` hand its item back rather than
+/// queue past the capacity.
+#[test]
+fn push_data_refuses_a_channel_filled_since_wait_push() {
+    rt::run1(|| {
+        let chan = Chan::new(1);
+        assert!(wait_push(chan.cell(), &mut Rt, Deadline::never()));
+        assert!(
+            push_data(chan.cell(), &mut Rt, int(1)).is_ok(),
+            "pushed in between"
+        );
+        let refused = push_data(chan.cell(), &mut Rt, int(2)).expect_err("full");
+        assert_eq!(take(refused), 2);
+        // SAFETY: the channel this test made, still live.
+        assert_eq!(
+            unsafe { (*chan.ptr()).length() },
+            1,
+            "never past its capacity"
+        );
+        assert_eq!(take(chan.pop()), 1);
+        chan.close();
+        assert_eq!(
+            take(push_data(chan.cell(), &mut Rt, int(3)).expect_err("closed")),
+            3
+        );
+        chan.delete();
+    });
+}
+
 #[test]
 fn coroutine_channel_push_yield() {
     let chan = Chan::new(1);
