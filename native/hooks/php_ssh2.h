@@ -24,7 +24,6 @@
 #ifdef SW_HAVE_SSH2LIB
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 
 #include "ext/standard/url.h"
@@ -224,15 +223,9 @@ static void ssh2_release_call(LIBSSH2_SESSION *session, double timeout, Operatio
         libssh2_session_set_timeout(session, previous_timeout);
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
-    while (operation() == LIBSSH2_ERROR_EAGAIN && !swr_v1_ssh2_is_bound(session)) {
-        double remaining = timeout - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        bool timed_out = false;
-        bool outbound = libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND;
-        if (remaining <= 0 || !swr_v1_ssh2_channel_wait(session, outbound, remaining, &timed_out) ||
-            swr_v1_ssh2_is_bound(session)) {
-            break;
-        }
+    // Rust (crates/hooks/src/ssh2.rs) says when libssh2 may be called, or gives up.
+    bool started = false, shared = false;
+    while (swr_v1_ssh2_release_turn(session, &timeout, &started, &shared) && operation() == LIBSSH2_ERROR_EAGAIN) {
     }
 }
 
