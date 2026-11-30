@@ -226,35 +226,18 @@ pub fn push<T, F: Effects>(
     data: T,
     deadline: Deadline,
 ) -> Result<(), T> {
-    if !reserve(ch, fx, deadline) {
+    if !wait_push(ch, fx, deadline) {
         return Err(data);
     }
-    deliver(ch, fx, data);
-    Ok(())
+    push_data(ch, fx, data)
 }
 
-/// [`push`] of the item `make` returns once there is room (`wait_push`, then
-/// `push_data`): nothing is made before the wait, and nothing on failure. False,
-/// with the error set, when the channel is closed or the wait timed out or was
-/// canceled.
+/// `Channel::wait_push`, the first half of [`push`]: whether a producer may push
+/// now, waiting until `deadline` for room. False with the error set when the
+/// channel is closed or the wait timed out or was canceled. The caller then makes
+/// its item and hands it to [`push_data`].
 #[inline]
-pub fn push_with<T, F: Effects>(
-    ch: &UnsafeCell<Channel<T, F::Waiter>>,
-    fx: &mut F,
-    make: impl FnOnce() -> T,
-    deadline: Deadline,
-) -> bool {
-    if !reserve(ch, fx, deadline) {
-        return false;
-    }
-    deliver(ch, fx, make());
-    true
-}
-
-/// `wait_push`: whether a producer may push now, waiting until `deadline` for room;
-/// false with the error set when the channel is closed or the wait failed.
-#[inline]
-fn reserve<T, F: Effects>(
+pub fn wait_push<T, F: Effects>(
     ch: &UnsafeCell<Channel<T, F::Waiter>>,
     fx: &mut F,
     deadline: Deadline,
@@ -267,16 +250,29 @@ fn reserve<T, F: Effects>(
     !(wait_first && wait(ch, fx, Role::Producer, deadline).is_err())
 }
 
-/// `push_data`: queue `data` and wake the first waiting consumer.
+/// `Channel::push_data`, the second half of [`push`]: queue `data` and wake the
+/// first waiting consumer. `data` back, nothing queued, if the channel closed or
+/// filled since [`wait_push`] (anything that ran in between and pushed), so it
+/// never exceeds its capacity.
+/// # Errors
+/// `data`, not queued: the channel is closed or full.
 #[inline]
-fn deliver<T, F: Effects>(ch: &UnsafeCell<Channel<T, F::Waiter>>, fx: &mut F, data: T) {
-    let consumer = with(ch, |c| {
+pub fn push_data<T, F: Effects>(
+    ch: &UnsafeCell<Channel<T, F::Waiter>>,
+    fx: &mut F,
+    data: T,
+) -> Result<(), T> {
+    let queued = with(ch, |c| {
+        if c.closed || c.is_full() {
+            return Err(data);
+        }
         c.data.push_back(data);
-        c.consumers.pop_front()
-    });
-    if let Some(co) = consumer {
+        Ok(c.consumers.pop_front())
+    })?;
+    if let Some(co) = queued {
         fx.resume(co);
     }
+    Ok(())
 }
 
 /// `Channel::close`: wakes producers, then consumers.
