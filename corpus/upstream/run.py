@@ -140,6 +140,11 @@ RACY = {'tests/swoole_http_server/compression_content_type_release.phpt':
         'worker 0 gives the pool a fixed 100 ms to restart the SIGTERMed worker 1 before '
         'getProcess(1); on a loaded runner both engines miss it (upstream failed re-runs in 3 '
         'merge-tier runs, #703)',
+        'tests/swoole_process_pool/message_bus_sync_timer.phpt':
+        "a worker the master's SIGTERM reaches between its running check and its pipe poll "
+        'blocks in a poll with no timeout; the master waits for worker 0 only and exits, and '
+        'the orphan holds stdout to the deadline on both engines (local loop: upstream 14 of '
+        '100, Cargo 1 of 300; Cargo 2 of 10 scheduled runs, #5837)',
         'tests/swoole_curl/multi/bug4393.phpt':
         'it asserts two concurrent requests to live www.qq.com and www.baidu.com finish within '
         "3.0 s; that's the runner's WAN latency, and upstream misses it too (9.23 s, 3.26 s, "
