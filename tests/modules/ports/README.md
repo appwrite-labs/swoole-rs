@@ -90,6 +90,10 @@ python3 tests/modules/ports/php.py --engine ... --output REPORT
 - `test_callback_reentry.py` (`ports-callback-reentry`, Cargo build only) runs `callback_reentry.php` against its
   stored output: `set()`'s option warning reaches an error handler that calls `set()` and `on()` on the same port, and
   `on()` replaces a callback from that callback's own destructor.
+- `test_dispatch_after_close.py` (`ports-dispatch-after-close`, Cargo build only) runs `dispatch_after_close.php`
+  against its stored output: a process-mode reactor reads two packages in one receive, and a dispatch function holds
+  the second until the worker has answered the first and closed the session. The client still reads that answer before
+  the end of the stream, and the worker's receive callback runs once.
 - Upstream PHPTs for this module run in the merge tier's PHPT gate (the `phpt-*` jobs), which runs every pinned PHPT on upstream and the Cargo build. To attribute a gate regression to this module, see *Attributing a regression* in [corpus/upstream/README.md](../../../corpus/upstream/README.md).
 
 ## Known failures
