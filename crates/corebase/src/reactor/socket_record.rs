@@ -111,6 +111,9 @@ pub struct SocketFields {
     /// The bytes a readable event holds out of the socket: its receive buffer, which it
     /// took from [`Self::recv_buffer`] and puts back at its end (#5704).
     lent_recv: usize,
+    /// The WebSocket message its connection reassembles between reads: that buffer's
+    /// allocation (#5704).
+    fragment: usize,
     pub output: SocketOutput,
     /// The native owner (`network::Socket::object`) the readiness handlers reach:
     /// a client, port, connection, query or wait, null without one.
@@ -255,6 +258,7 @@ impl SocketRecord {
                 close_notified: false,
                 chunk_size: 0,
                 lent_recv: 0,
+                fragment: 0,
                 output: SocketOutput {
                     out_buffer: None,
                     send_timer: None,
@@ -386,8 +390,9 @@ impl SocketRecord {
     }
 }
 
-/// The receive buffer a readable event holds out of the socket, and what the socket's
-/// connection is charged for it (#5704): only these operations see `lent_recv`.
+/// The receive buffer a readable event holds out of the socket, the WebSocket message
+/// its connection reassembles, and what the connection is charged for them (#5704):
+/// only these operations see `lent_recv` and `fragment`.
 impl SocketFields {
     /// The bytes kept from the last readable event, out of the socket for this read;
     /// none when it kept none, and the read makes a `fresh` one. Either way, the
@@ -406,8 +411,8 @@ impl SocketFields {
     }
 
     /// Whether the readable event's buffer may grow to `size` bytes, beside `beside`
-    /// more the read holds and the socket's output, under `budget`; an admitted size is
-    /// what the read holds from now on, counted once.
+    /// more the read holds and everything else the socket holds, under `budget`; an
+    /// admitted size is what the read holds from now on, counted once.
     #[inline]
     #[must_use]
     pub fn admit_recv_growth(
@@ -416,11 +421,31 @@ impl SocketFields {
         beside: usize,
         size: usize,
     ) -> bool {
-        if !budget.admits(self.held_output() + beside, size) {
+        if !budget.admits(self.held_bytes() - self.lent_recv + beside, size) {
             return false;
         }
         self.lent_recv = beside + size;
         true
+    }
+
+    /// Whether the connection's reassembled WebSocket message may grow to an
+    /// allocation of `size` bytes, beside everything else the socket holds, under
+    /// `budget`; an admitted size is what it holds from now on, until it is
+    /// [dropped](Self::drop_fragment).
+    #[inline]
+    #[must_use]
+    pub fn admit_fragment(&mut self, budget: crate::buffer::Budget, size: usize) -> bool {
+        if !budget.admits(self.held_bytes() - self.fragment, size) {
+            return false;
+        }
+        self.fragment = size;
+        true
+    }
+
+    /// The reassembled message is gone: dispatched, or freed with its connection.
+    #[inline]
+    pub fn drop_fragment(&mut self) {
+        self.fragment = 0;
     }
 
     /// The readable event's buffer is gone (freed, or handed to a worker with its
@@ -441,12 +466,13 @@ impl SocketFields {
     /// The bytes the socket holds for its peer, which its connection's
     /// [`Budget`](crate::buffer::Budget) is charged: its kept receive buffer's
     /// allocation, or what a readable event holds of it out of the socket meanwhile,
-    /// and its queued output, sendfile requests included.
+    /// the WebSocket message its connection reassembles, and its queued output,
+    /// sendfile requests included.
     #[inline]
     #[must_use]
     pub fn held_bytes(&self) -> usize {
         let recv = self.recv_buffer.as_deref().map_or(0, |recv| recv.size());
-        recv + self.lent_recv + self.held_output()
+        recv + self.lent_recv + self.fragment + self.held_output()
     }
 }
 
@@ -919,6 +945,7 @@ impl SocketFields {
                 ssl: None,
                 recv_buffer: None,
                 lent_recv: 0,
+                fragment: 0,
                 owner: None,
                 shared_owner: None,
                 ..*self

@@ -572,6 +572,7 @@ pub(crate) fn close_connection(
     }
     if let Some(mut websocket) = conn.take_websocket_buffer() {
         websocket.dispose();
+        sock.edit(SocketFields::drop_fragment);
     }
     if !removed && !reactor.del(*sock) {
         return false;
