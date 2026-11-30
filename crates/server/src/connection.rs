@@ -395,7 +395,8 @@ pub(crate) fn idle_timeout(serv: view::Server<'_>, reactor: Reactor, conn: Conne
     }
 }
 
-/// Detach an expired stream and signal EOF before dispatching its close notification.
+/// Detach an expired (or over-budget) stream and signal EOF before dispatching its close
+/// notification.
 pub(crate) fn begin_idle_close(
     serv: view::Server<'_>,
     reactor: Reactor,

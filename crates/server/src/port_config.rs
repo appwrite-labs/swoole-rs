@@ -132,6 +132,9 @@ pub struct PortConfig {
     pub tcp_user_timeout: Setting<c_int>,
     pub max_idle_time: Setting<f64>,
     pub socket_buffer_size: Setting<c_int>,
+    /// `connection_max_memory` (ours, #5704): the bytes one connection's buffers may
+    /// hold together, as a [`Budget`](swoole_rs_corebase::buffer::Budget)'s limit.
+    pub connection_max_memory: Setting<u32>,
     pub buffer_high_watermark: Setting<u32>,
     pub buffer_low_watermark: Setting<u32>,
     pub r#type: c_int,
@@ -229,6 +232,13 @@ fn with_length_owners<R>(
 }
 
 impl PortConfig {
+    /// The memory budget of each connection on the port (`connection_max_memory`).
+    #[inline]
+    #[must_use]
+    pub fn budget(&self) -> swoole_rs_corebase::buffer::Budget {
+        swoole_rs_corebase::buffer::Budget::new(self.connection_max_memory.get())
+    }
+
     /// This thread's `package_length_func` owner for the port, replaced by `owner`; the
     /// caller drops the previous one, whose destructor may reach the port.
     #[must_use]
@@ -408,6 +418,9 @@ impl PortConfig {
             tcp_user_timeout: Setting::new(0),
             max_idle_time: Setting::new(0.0),
             socket_buffer_size: Setting::new(buffer_size),
+            connection_max_memory: Setting::new(
+                swoole_rs_corebase::buffer::Budget::DEFAULT.limit(),
+            ),
             buffer_high_watermark: Setting::new(0),
             buffer_low_watermark: Setting::new(0),
             r#type: 1,

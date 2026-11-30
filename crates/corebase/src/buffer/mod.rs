@@ -79,6 +79,37 @@ impl BoundedBytes {
     }
 }
 
+/// A connection's memory budget (#5704): the most bytes the buffers its peer can
+/// grow hold together, each under its own limit too. A buffer that counts its own
+/// bytes is charged by reading that count when it grows, so it is refunded when it
+/// drains or is freed, and no path can leak a charge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget(u32);
+
+impl Budget {
+    /// `connection_max_memory`'s default, 1 GiB: past the most any upstream PHPT has
+    /// one connection hold, a 300 MiB `package_max_length` with a 256 MiB
+    /// `socket_buffer_size`.
+    pub const DEFAULT: Self = Self(1 << 30);
+
+    #[must_use]
+    pub const fn new(limit: u32) -> Self {
+        Self(limit)
+    }
+
+    #[must_use]
+    pub const fn limit(self) -> u32 {
+        self.0
+    }
+
+    /// Whether `more` bytes fit beside the `held` ones.
+    #[inline]
+    #[must_use]
+    pub const fn admits(self, held: usize, more: usize) -> bool {
+        more <= (self.0 as usize).saturating_sub(held)
+    }
+}
+
 impl AsRef<[u8]> for BoundedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes

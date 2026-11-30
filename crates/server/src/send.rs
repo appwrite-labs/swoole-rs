@@ -10,6 +10,7 @@ use crate::{Connection, Mode, ServerState};
 use core::ffi::{CStr, c_int};
 use std::io::IoSlice;
 use swoole_rs_corebase::ServerEvent;
+use swoole_rs_corebase::buffer::Budget;
 use swoole_rs_corebase::constants::SW_SEND_BUFFER_SIZE;
 use swoole_rs_corebase::log::LogLevel::{
     SW_LOG_NOTICE as LOG_NOTICE, SW_LOG_TRACE as LOG_TRACE, SW_LOG_WARNING as LOG_WARNING,
@@ -355,6 +356,10 @@ fn to_connection(
             return false;
         }
     } else {
+        let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
+        if !sock.read(|s| budget.admits(s.held_bytes(), data.len())) {
+            return over_budget(serv, reactor, conn, budget);
+        }
         let callback = |index| state.callbacks.slot(index).is_set();
         let (on_full, on_empty) = (callback(BufferFull), callback(BufferEmpty));
         if sock.read(SocketFields::output_full) {
@@ -387,6 +392,23 @@ fn to_connection(
         reactor.interest(sock, Interest::AddWrite);
     }
     true
+}
+
+/// Output past the connection's memory budget: the peer has stopped reading, so the
+/// send fails and the connection closes as an idle one does, its output discarded.
+#[cold]
+#[inline(never)]
+fn over_budget(serv: Server<'_>, reactor: Reactor, conn: Connection<'_>, budget: Budget) -> bool {
+    let (fd, session, limit) = (conn.fd(), conn.session_id(), budget.limit());
+    let m = format_args!(
+        "connection#{fd} (session#{session}) output exceeds connection_max_memory({limit}), closing"
+    );
+    error(LOG_WARNING, E::SW_ERROR_OUTPUT_BUFFER_OVERFLOW, m);
+    conn.set_overflow(true);
+    if crate::connection::begin_idle_close(serv, reactor, conn) {
+        reactor.trigger_close(&mut conn.event(0, 0));
+    }
+    false
 }
 
 /// A graceful close stops receiving while its remaining output drains.
@@ -770,6 +792,43 @@ mod tests {
         );
         assert!(a.conn().overflow(), "the buffer was full");
         assert_eq!(a.queued(), 6);
+    }
+
+    #[test]
+    fn output_past_the_connection_budget_closes_it() {
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        a.live.port().connection_max_memory.set(8);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"hello"), SW_OK);
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"abc"),
+            SW_OK,
+            "exactly fits"
+        );
+        assert!(!a.conn().overflow());
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"x"),
+            SW_ERR,
+            "one byte over"
+        );
+        assert_eq!(a.queued(), 8, "nothing past the budget is queued");
+        assert!(a.conn().overflow() && a.conn().close_force(), "closing");
+
+        // The kept receive buffer draws from the same budget.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        let mut recv = Box::<swoole_rs_corebase::buffer::string::OwnedString>::default();
+        recv.alloc(16, None);
+        a.sock().edit(|s| s.keep_recv_buffer(recv));
+        a.live.port().connection_max_memory.set(20);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK);
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "each buffer under its own limit, but not both together"
+        );
+        assert_eq!(a.queued(), 4);
+        assert!(a.conn().close_force(), "closing");
     }
 
     #[test]
