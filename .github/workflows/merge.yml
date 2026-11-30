@@ -440,26 +440,26 @@ jobs:
             --output target/reports/alpine-phpt.json || [ $? -eq 1 ]
           python3 corpus/upstream/gate.py target/reports/alpine-phpt.json --output target/reports/alpine-gate.json >> "$GITHUB_STEP_SUMMARY"
       # What the Ubuntu shards' PHP 8.3 can't show (#1993, #2000): the swoole_ftp PHPTs' PHP 8.4+
-      # getaddrinfo wording and the PHPTs that skip below PHP 8.4.
+      # getaddrinfo wording and the PHPTs whose SKIPIF turns PHP 8.3 away (inventory.py --php-above).
+      # Of those, the ones that also need a database service or ZTS skip here too; the cURL and
+      # SQLite hooks are built in for the rest.
       - name: Run and gate PHP 8.4+ PHPTs
         if: always()
         shell: bash
         run: |
-          python3 tools/build_upstream.py --php-sockets --configure=--enable-swoole-curl
-          python3 tools/build_ext.py --php-sockets --configure=--enable-swoole-curl
+          python3 tools/build_upstream.py --php-sockets --configure=--enable-swoole-curl --configure=--enable-swoole-sqlite
+          python3 tools/build_ext.py --php-sockets --configure=--enable-swoole-curl --configure=--enable-swoole-sqlite
           mkdir -p target/php85/engines target/php85/results
           cp target/upstream-builds/php-sockets/src/modules/swoole.so target/php85/engines/upstream.so
           cp target/ext/swoole.so target/php85/engines/cargo.so
           python3 corpus/upstream/inventory.py --output target/php85/manifest.json
+          python3 corpus/upstream/inventory.py --php-above 8.3 --output target/php85/php84.json
           set -- --manifest target/php85/manifest.json --timeout 30 $PHP_EXTENSIONS
-          php84=$(for t in swoole_coroutine/exit_84 swoole_coroutine/exit_exception_backtrace_84 swoole_curl/native_handle_destructor \
-            swoole_runtime/unsafe/http_get_last_response_headers; do
-            echo --case tests/$t.phpt; done)
           for engine in upstream cargo; do
             python3 corpus/upstream/run.py "$@" --module swoole_ftp --engine $engine=target/php85/engines/$engine.so \
               --output target/php85/results/$engine.json || [ $? -eq 1 ]
-            # shellcheck disable=SC2086 # one --case per word
-            python3 corpus/upstream/run.py "$@" $php84 --engine $engine=target/php85/engines/$engine.so \
+            # The later --manifest wins; recheck.sh names its cases from the whole one.
+            python3 corpus/upstream/run.py "$@" --manifest target/php85/php84.json --engine $engine=target/php85/engines/$engine.so \
               --output target/php85/results/$engine-php84.json || [ $? -eq 1 ]
           done
           corpus/upstream/recheck.sh target/php85/results target/php85/engines target/php85/recheck "$@"
