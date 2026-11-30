@@ -993,10 +993,13 @@ static bool callable_slot(php_curl *ch, int option, bool create, zval **name, ze
 extern "C" void swoole_curl_copy_callback(php_curl *ch, php_curl *source, int option, int data_option) {
 #if PHP_VERSION_ID >= 80400
     auto *from = callable_slot(source, option);
-    if (!from || !ZEND_FCC_INITIALIZED(*from)) {
+    if (!from) {
         return;
     }
-    zend_fcc_dup(callable_slot(ch, option), from);
+    /* The callback's data stays with a callable reset to null, so it follows the copy too. */
+    if (ZEND_FCC_INITIALIZED(*from)) {
+        zend_fcc_dup(callable_slot(ch, option), from);
+    }
 #else
     zval *from, *to;
     zend_fcall_info_cache *cache;
@@ -1160,35 +1163,34 @@ extern "C" bool swoole_curl_has_clone_storage(php_curl *ch) {
     return ch->clone != nullptr;
 }
 
-/* libcurl's callback for a callable option it has one for, with the handle as its data; with
- * `installed` false, libcurl's own default for the option. */
-extern "C" void swoole_curl_install_callback(php_curl *ch, int option, bool installed) {
+/* libcurl's callback for a callable option it has one for, with the handle as its data. */
+extern "C" void swoole_curl_install_callback(php_curl *ch, int option) {
     switch (option) {
     case CURLOPT_PROGRESSFUNCTION:
-        curl_easy_setopt(ch->cp, CURLOPT_PROGRESSFUNCTION, installed ? swoole_curl_on_progress : nullptr);
+        curl_easy_setopt(ch->cp, CURLOPT_PROGRESSFUNCTION, swoole_curl_on_progress);
         curl_easy_setopt(ch->cp, CURLOPT_PROGRESSDATA, ch);
         break;
     case CURLOPT_XFERINFOFUNCTION:
-        curl_easy_setopt(ch->cp, CURLOPT_XFERINFOFUNCTION, installed ? swoole_curl_on_xferinfo : nullptr);
+        curl_easy_setopt(ch->cp, CURLOPT_XFERINFOFUNCTION, swoole_curl_on_xferinfo);
         curl_easy_setopt(ch->cp, CURLOPT_XFERINFODATA, ch);
         break;
     case CURLOPT_FNMATCH_FUNCTION:
-        curl_easy_setopt(ch->cp, CURLOPT_FNMATCH_FUNCTION, installed ? swoole_curl_on_fnmatch : nullptr);
+        curl_easy_setopt(ch->cp, CURLOPT_FNMATCH_FUNCTION, swoole_curl_on_fnmatch);
         curl_easy_setopt(ch->cp, CURLOPT_FNMATCH_DATA, ch);
         break;
     case CURLOPT_DEBUGFUNCTION:
-        curl_easy_setopt(ch->cp, CURLOPT_DEBUGFUNCTION, installed ? swoole_curl_on_debug : nullptr);
+        curl_easy_setopt(ch->cp, CURLOPT_DEBUGFUNCTION, swoole_curl_on_debug);
         curl_easy_setopt(ch->cp, CURLOPT_DEBUGDATA, ch);
         break;
 #if LIBCURL_VERSION_NUM >= 0x075000 /* Available since 7.80.0 */
     case CURLOPT_PREREQFUNCTION:
-        curl_easy_setopt(ch->cp, CURLOPT_PREREQFUNCTION, installed ? swoole_curl_on_prereq : nullptr);
+        curl_easy_setopt(ch->cp, CURLOPT_PREREQFUNCTION, swoole_curl_on_prereq);
         curl_easy_setopt(ch->cp, CURLOPT_PREREQDATA, ch);
         break;
 #endif
 #if LIBCURL_VERSION_NUM >= 0x075400 /* Available since 7.84.0 */
     case CURLOPT_SSH_HOSTKEYFUNCTION:
-        curl_easy_setopt(ch->cp, CURLOPT_SSH_HOSTKEYFUNCTION, installed ? swoole_curl_on_ssh_hostkey : nullptr);
+        curl_easy_setopt(ch->cp, CURLOPT_SSH_HOSTKEYFUNCTION, swoole_curl_on_ssh_hostkey);
         curl_easy_setopt(ch->cp, CURLOPT_SSH_HOSTKEYDATA, ch);
         break;
 #endif
