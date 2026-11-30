@@ -378,12 +378,14 @@ Path(sys.argv[1]).write_text('PASSED ' + sys.argv[2] + '\n')
             def fail(command, *, env, **kwargs):
                 self.assertNotIn('UNRELATED_SETTING', env)
                 self.assertEqual(env['TEST_SSH2_HOSTNAME'], 'fixture')
+                self.assertEqual(env['USE_TRACKED_ALLOC'], '1')
                 self.assertNotIn('S', env['TEST_PHP_LOG_FORMAT'])
                 (sandbox / 'one.sh').write_text('rerun')
                 (sandbox / 'one.diff').write_text('mismatch')
                 (artifacts / 'status.txt').write_text(f'FAILED {sandbox}/one.phpt\n')
                 return subprocess.CompletedProcess(command, 1, '', '')
-            with patch.dict(os.environ, UNRELATED_SETTING='marker', TEST_SSH2_HOSTNAME='fixture'), \
+            with patch.dict(os.environ, UNRELATED_SETTING='marker', TEST_SSH2_HOSTNAME='fixture',
+                            USE_TRACKED_ALLOC='1'), \
                  patch.object(phpt, 'run_isolated', fail):
                 rows, _ = phpt.run_cases(Engine('unused', sandbox / 'unused.so'), [{'path': 'one.phpt'}],
                                          sandbox, artifacts, 1, 1)
