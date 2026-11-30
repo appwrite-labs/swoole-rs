@@ -82,10 +82,15 @@ static void pdo_sqlite_fetch_error_func(pdo_dbh_t *dbh, pdo_stmt_t *stmt, zval *
 #define sqlite_name_release(name) efree((char *)(name))
 #endif
 
+/* The slot is empty before the callable goes: its last reference can run PHP code that
+ * sets the slot again. */
 static void sqlite_release_callable(zend_fcall_info_cache *fcc)
 {
-	if (ZEND_FCC_INITIALIZED(*fcc)) {
-		zend_fcc_dtor(fcc);
+	zend_fcall_info_cache previous = *fcc;
+
+	*fcc = empty_fcall_info_cache;
+	if (ZEND_FCC_INITIALIZED(previous)) {
+		zend_fcc_dtor(&previous);
 	}
 }
 

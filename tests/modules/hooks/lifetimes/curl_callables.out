@@ -37,10 +37,10 @@ easy options
   destruct write g
   write j wrote ok
   write k wrote ok
+  destruct read c
 free
   destruct write j
   destruct write k
-  destruct read c
   destruct header h
   destruct progress c
   destruct xferinfo c

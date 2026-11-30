@@ -73,6 +73,10 @@ Coroutine\run(function () {
     curl_setopt($handle, CURLOPT_WRITEFUNCTION, tagged('write k'));
     curl_exec($copy);
     curl_exec($handle);
+    // A freed handle drops its read function before its header function up to PHP 8.3 and
+    // after it from 8.4, so the read function goes first here.
+    curl_setopt($handle, CURLOPT_READFUNCTION, null);
+    curl_setopt($copy, CURLOPT_READFUNCTION, null);
     echo "free\n";
     unset($handle, $copy, $set);
     gc_collect_cycles();
