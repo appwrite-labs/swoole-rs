@@ -29,7 +29,7 @@ impl Array {
     pub(crate) fn from(source: &ZArray) -> Arc<Self> {
         let mut table = Table::default();
         source.for_each(|key, value| {
-            if bailout::pending() {
+            if crate::host::stopped() {
                 return;
             }
             let key = match key {
@@ -37,7 +37,7 @@ impl Array {
                 ZKey::Name(name) => Key::Str(name.into()),
             };
             let item = Item::store(value);
-            if !bailout::pending() {
+            if !crate::host::stopped() {
                 table.add(key, item);
             }
         });
@@ -53,10 +53,7 @@ impl Array {
         } else {
             Item::store(value)
         };
-        if bailout::pending()
-            || crate::host::deferred()
-            || !swoole_rs_zend::host::exception().is_null()
-        {
+        if crate::host::stopped() || !swoole_rs_zend::host::exception().is_null() {
             return false;
         }
         self.write().push(item);
@@ -89,7 +86,7 @@ impl Array {
     /// `offsetSet`: the item is made before the lock is taken.
     pub(crate) fn set(&self, key: Key, value: &ZValue) {
         let item = Item::store(value);
-        if bailout::pending() {
+        if crate::host::stopped() {
             return;
         }
         self.write().update(key, item);
@@ -102,7 +99,7 @@ impl Array {
             return false;
         }
         let item = Item::store(value);
-        if bailout::pending() {
+        if crate::host::stopped() {
             return false;
         }
         table.add(key, item)
@@ -115,7 +112,7 @@ impl Array {
             return false;
         }
         let item = Item::store(value);
-        if bailout::pending() {
+        if crate::host::stopped() {
             return false;
         }
         table.update(key, item);
@@ -132,14 +129,14 @@ impl Array {
             return;
         }
         let counter = Item::counter(delta, call);
-        if bailout::pending() {
+        if crate::host::stopped() {
             return;
         }
         let item = match key {
             Key::Int(_) => Item::store(delta),
             Key::Str(_) => counter,
         };
-        if !bailout::pending() {
+        if !crate::host::stopped() {
             table.update(key, item);
         }
     }
@@ -164,7 +161,7 @@ impl Array {
     /// `index_offsetSet`: -1 or the count appends; past the count fails.
     pub(crate) fn index_set(&self, index: i64, value: &ZValue) -> bool {
         let item = Item::store(value);
-        if bailout::pending() {
+        if crate::host::stopped() {
             return false;
         }
         let mut table = self.write();
@@ -191,7 +188,7 @@ impl Array {
         }
         if index == -1 || index == count {
             let item = Item::counter(delta, call);
-            if bailout::pending() {
+            if crate::host::stopped() {
                 return false;
             }
             table.push(item);
@@ -298,6 +295,9 @@ impl Arguments {
     /// A bailout PHP code raised while copying, pending for the caller to raise.
     pub fn copy(array: &ZArray) -> Result<Self, bailout::Bailout> {
         let shared = Array::from(array);
+        // Raise a deferred fatal error here: this runs outside the thread classes'
+        // handlers, whose `finish` would.
+        crate::host::finish();
         if bailout::pending() {
             return Err(bailout::Bailout);
         }

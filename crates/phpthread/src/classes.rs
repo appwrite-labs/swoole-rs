@@ -14,7 +14,7 @@ use swoole_rs_phpstubs::thread_arraylist;
 use swoole_rs_phpstubs::thread_map;
 use swoole_rs_phpstubs::thread_queue;
 use swoole_rs_zend::{
-    Call, Custom, CustomClass, Invalid, Minit, Owned, Value as ZValue, bailout, new_object,
+    Call, Custom, CustomClass, Invalid, Minit, Owned, Value as ZValue, new_object,
     sys::{
         IS_DOUBLE, IS_FALSE, IS_LONG, IS_NULL, IS_RESOURCE, IS_STRING, IS_TRUE, ZEND_ACC_FINAL,
         ZEND_ACC_PUBLIC, ZEND_ACC_READONLY,
@@ -235,7 +235,7 @@ fn construct_array<T: Shared<Target = Array>>(call: &Call, list: bool) {
         Some(array) => Array::from(array),
         None => Arc::default(),
     };
-    if bailout::pending() {
+    if crate::host::stopped() {
         return;
     }
     _ = cell.set(shared);
@@ -568,7 +568,7 @@ fn queue_push(call: &Call) {
         return;
     };
     let item = Item::store(value);
-    if bailout::pending() {
+    if crate::host::stopped() {
         return;
     }
     if notify > 0 {

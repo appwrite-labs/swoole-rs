@@ -124,6 +124,12 @@ pub(crate) fn deferred() -> bool {
     PENDING.with(|cell| cell.get().is_some())
 }
 
+/// Whether a store must stop: a bailout is pending, or a fatal error waits for
+/// [`finish`] (upstream raised it at the cast, so nothing after it ran).
+pub(crate) fn stopped() -> bool {
+    bailout::pending() || deferred()
+}
+
 /// The fatal "must call constructor first": Swoole's for an `ArrayList` (or a
 /// Barrier), PHP's for a Map or Queue. Neither returns.
 pub(crate) fn unconstructed(list: bool) {
