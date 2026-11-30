@@ -114,6 +114,9 @@ pub struct SocketFields {
     /// The WebSocket message its connection reassembles between reads: that buffer's
     /// allocation (#5704).
     fragment: usize,
+    /// The HTTP request its connection holds between reads, and while a read has it
+    /// out: the request's footprint, its body and multipart state included (#5704).
+    request: usize,
     pub output: SocketOutput,
     /// The native owner (`network::Socket::object`) the readiness handlers reach:
     /// a client, port, connection, query or wait, null without one.
@@ -259,6 +262,7 @@ impl SocketRecord {
                 chunk_size: 0,
                 lent_recv: 0,
                 fragment: 0,
+                request: 0,
                 output: SocketOutput {
                     out_buffer: None,
                     send_timer: None,
@@ -391,8 +395,10 @@ impl SocketRecord {
 }
 
 /// The receive buffer a readable event holds out of the socket, the WebSocket message
-/// its connection reassembles, and what the connection is charged for them (#5704):
-/// only these operations see `lent_recv` and `fragment`.
+/// and HTTP request its connection holds, and what the connection is charged for them
+/// (#5704): only these operations see `lent_recv`, `fragment` and `request`. Each
+/// admission counts `pending` too: what the connection holds outside the socket,
+/// the bytes dispatched to workers and not yet consumed.
 impl SocketFields {
     /// The bytes kept from the last readable event, out of the socket for this read;
     /// none when it kept none, and the read makes a `fresh` one. Either way, the
@@ -410,36 +416,74 @@ impl SocketFields {
         recv
     }
 
-    /// Whether the readable event's buffer may grow to `size` bytes, beside `beside`
-    /// more the read holds and everything else the socket holds, under `budget`; an
-    /// admitted size is what the read holds from now on, counted once.
+    /// Whether the readable event's buffer may grow to `size` bytes, beside
+    /// everything else the socket holds and `pending`, under `budget`; an admitted
+    /// size is what the read holds from now on, counted once.
     #[inline]
     #[must_use]
     pub fn admit_recv_growth(
         &mut self,
         budget: crate::buffer::Budget,
-        beside: usize,
+        pending: usize,
         size: usize,
     ) -> bool {
-        if !budget.admits(self.held_bytes() - self.lent_recv + beside, size) {
+        if !budget.admits(self.held_bytes() - self.lent_recv + pending, size) {
             return false;
         }
-        self.lent_recv = beside + size;
+        self.lent_recv = size;
         true
     }
 
     /// Whether the connection's reassembled WebSocket message may grow to an
-    /// allocation of `size` bytes, beside everything else the socket holds, under
-    /// `budget`; an admitted size is what it holds from now on, until it is
-    /// [dropped](Self::drop_fragment).
+    /// allocation of `size` bytes, beside everything else the socket holds and
+    /// `pending`, under `budget`; an admitted size is what it holds from now on, until
+    /// it is [dropped](Self::drop_fragment).
     #[inline]
     #[must_use]
-    pub fn admit_fragment(&mut self, budget: crate::buffer::Budget, size: usize) -> bool {
-        if !budget.admits(self.held_bytes() - self.fragment, size) {
+    pub fn admit_fragment(
+        &mut self,
+        budget: crate::buffer::Budget,
+        pending: usize,
+        size: usize,
+    ) -> bool {
+        if !budget.admits(self.held_bytes() - self.fragment + pending, size) {
             return false;
         }
         self.fragment = size;
         true
+    }
+
+    /// Whether the connection's HTTP request may grow to a `footprint` of bytes (its
+    /// body or multipart state growing), beside everything else the socket holds and
+    /// `pending`, under `budget`; an admitted footprint is what it holds from now on.
+    #[inline]
+    #[must_use]
+    pub fn admit_request(
+        &mut self,
+        budget: crate::buffer::Budget,
+        pending: usize,
+        footprint: usize,
+    ) -> bool {
+        if !budget.admits(self.held_bytes() - self.request + pending, footprint) {
+            return false;
+        }
+        self.request = footprint;
+        true
+    }
+
+    /// The connection holds an HTTP request of `footprint` bytes between reads: what a
+    /// read's admitted growth left, which counts until it is
+    /// [released](Self::release_request).
+    #[inline]
+    pub fn count_request(&mut self, footprint: usize) {
+        self.request = footprint;
+    }
+
+    /// The connection's HTTP request is gone: dispatched and freed, or freed with its
+    /// connection.
+    #[inline]
+    pub fn release_request(&mut self) {
+        self.request = 0;
     }
 
     /// The reassembled message is gone: dispatched, or freed with its connection.
@@ -466,13 +510,14 @@ impl SocketFields {
     /// The bytes the socket holds for its peer, which its connection's
     /// [`Budget`](crate::buffer::Budget) is charged: its kept receive buffer's
     /// allocation, or what a readable event holds of it out of the socket meanwhile,
-    /// the WebSocket message its connection reassembles, and its queued output,
-    /// sendfile requests included.
+    /// the WebSocket message and HTTP request its connection holds, and its queued
+    /// output, sendfile requests included. What a connection holds outside the socket
+    /// (its dispatched, unconsumed bytes) its owner adds.
     #[inline]
     #[must_use]
     pub fn held_bytes(&self) -> usize {
         let recv = self.recv_buffer.as_deref().map_or(0, |recv| recv.size());
-        recv + self.lent_recv + self.fragment + self.held_output()
+        recv + self.lent_recv + self.fragment + self.request + self.held_output()
     }
 }
 
@@ -946,6 +991,7 @@ impl SocketFields {
                 recv_buffer: None,
                 lent_recv: 0,
                 fragment: 0,
+                request: 0,
                 owner: None,
                 shared_owner: None,
                 ..*self

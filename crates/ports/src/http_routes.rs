@@ -134,25 +134,21 @@ pub mod exports {
     #[derive(Clone, Copy)]
     pub(super) struct Message<'a> {
         port: &'a swoole_rs_server::port_config::PortConfig,
-        session: libc::c_long,
+        conn: Connection<'a>,
         socket: Socket<'a>,
     }
 
     impl<'a> Message<'a> {
         fn of(s: &Session<'a>) -> Self {
-            Self::new(s.port, s.conn.session_id(), s.socket)
+            Self::new(s.port, s.conn, s.socket)
         }
 
         pub(super) const fn new(
             port: &'a swoole_rs_server::port_config::PortConfig,
-            session: libc::c_long,
+            conn: Connection<'a>,
             socket: Socket<'a>,
         ) -> Self {
-            Self {
-                port,
-                session,
-                socket,
-            }
+            Self { port, conn, socket }
         }
 
         /// A message started with `payload`, as far as the budget admits it; else
@@ -202,7 +198,11 @@ pub mod exports {
         #[inline]
         fn admits(self, size: usize) -> bool {
             let budget = self.port.budget();
-            if self.socket.edit(|f| f.admit_fragment(budget, size)) {
+            let pending = self.conn.pending_bytes();
+            if self
+                .socket
+                .edit(|f| f.admit_fragment(budget, pending, size))
+            {
                 return true;
             }
             self.too_big(budget, size);
@@ -212,7 +212,7 @@ pub mod exports {
         #[cold]
         #[inline(never)]
         fn too_big(self, budget: Budget, size: usize) {
-            let (fd, session, limit) = (self.socket.fd(), self.session, budget.limit());
+            let (fd, session, limit) = (self.socket.fd(), self.conn.session_id(), budget.limit());
             log::error_log(
                 swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
                 swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as std::ffi::c_int,
@@ -717,7 +717,10 @@ mod tests {
         let held = || socket.read(SocketFields::held_bytes);
         let port = swoole_rs_server::port_config::PortConfig::boxed(2 << 20);
         port.connection_max_memory.set(300);
-        let message = exports::Message::new(&port, 7, socket);
+        let record = ConnectionRecord::default();
+        let conn = Connection::from(&record);
+        conn.set_session_id(7);
+        let message = exports::Message::new(&port, conn, socket);
 
         let mut buffer = message.start(&[b'a'; 100]).expect("within the budget");
         assert_eq!(held(), buffer.size(), "a held message counts");

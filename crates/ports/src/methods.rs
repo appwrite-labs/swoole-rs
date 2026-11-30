@@ -416,6 +416,7 @@ pub fn set_stream_protocol(config: &mut PortConfig) {
 /// `ListenPort::destroy_http_request(conn)`: frees the connection's request, if any.
 pub(crate) fn destroy_http_request(conn: swoole_rs_server::Connection<'_>) {
     request_free(conn.take_http_request());
+    conn.release_http_request();
 }
 
 use crate::read_native::on_read;

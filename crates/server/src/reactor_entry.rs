@@ -210,6 +210,47 @@ pub fn dispatch_buffer(
     dispatch_input(server, conn, SendData::empty(head), Some(buffer), None)
 }
 
+/// Whether the connection's budget admits `len` more bytes dispatched to workers,
+/// beside what its socket holds and its bytes already pending (#5704). A refusal is
+/// logged, and the dispatch fails: the reader closes the connection.
+#[inline]
+fn admits_pending(
+    conn: crate::Connection<'_>,
+    port: Option<&crate::port_config::PortConfig>,
+    len: u32,
+) -> bool {
+    // Only a session's connection, with its port and socket, holds dispatched bytes.
+    let (Some(port), Some(socket)) = (port, conn.socket()) else {
+        return true;
+    };
+    let budget = port.budget();
+    let held = socket.read(swoole_rs_corebase::reactor::SocketFields::held_bytes);
+    if budget.admits(held + conn.pending_bytes(), len as usize) {
+        return true;
+    }
+    pending_over_budget(conn, budget, len);
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn pending_over_budget(
+    conn: crate::Connection<'_>,
+    budget: swoole_rs_corebase::buffer::Budget,
+    len: u32,
+) {
+    let (fd, session, limit) = (conn.fd(), conn.session_id(), budget.limit());
+    swoole_rs_corebase::log::error_log(
+        swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
+        swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as core::ffi::c_int,
+        c"Server::dispatch_task",
+        format_args!(
+            "connection#{fd} (session#{session}) {len} bytes to dispatch exceed \
+             connection_max_memory({limit}) with what it holds"
+        ),
+    );
+}
+
 #[inline(always)]
 fn dispatch_input(
     server: view::Server<'_>,
@@ -226,6 +267,12 @@ fn dispatch_input(
     // run the callback inline, and a close there hands the slot to the accept that reuses
     // the fd (`close_connection`'s Release of `closed`), which no later read is ordered before.
     // Only the atomic count of queued bytes, which is shared by reference, is kept past it.
+    let port = port.or_else(|| server.port_of_server_fd(conn.server_fd()));
+    // A payload copied for the workers is held until one consumes it: the
+    // connection's budget admits it first. A whole buffer handed over is not a copy.
+    if buffer.is_none() && len > 0 && !admits_pending(conn, port, len) {
+        return false;
+    }
     let queued = conn.recv_queued_bytes();
     if len > 0 {
         queued.fetch_add(len, SeqCst);
@@ -240,7 +287,6 @@ fn dispatch_input(
         fd: fd.into(),
         ..swoole_rs_corebase::DataHead::default()
     });
-    let port = port.or_else(|| server.port_of_server_fd(conn.server_fd()));
     let mode = state.config_ref().mode_;
     let dispatched = if mode == crate::Mode::Process {
         crate::factory::dispatch(server, &mut task)

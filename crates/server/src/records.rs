@@ -578,17 +578,40 @@ impl<'a> Connection<'a> {
     }
 
     /// The session's socket holds `request` until [`Self::take_http_request`]; without
-    /// a socket, it is freed.
+    /// a socket, it is freed. Its footprint counts against the connection's budget
+    /// until it is [released](Self::release_http_request), a read having it out too.
     #[inline]
     pub fn hold_http_request(self, request: Box<swoole_rs_http::HttpRequest>) {
         let Some(socket) = self.socket() else {
             return swoole_rs_http::request_free(Some(request));
         };
+        let footprint = request.footprint();
         // A session socket holds nothing else.
-        let replaced = socket.edit(|socket| socket.hold_owner(request));
+        let replaced = socket.edit(|socket| {
+            socket.count_request(footprint);
+            socket.hold_owner(request)
+        });
         if let Some(Ok(old)) = replaced.map(Box::<dyn core::any::Any>::downcast) {
             swoole_rs_http::request_free(Some(old));
         }
+    }
+
+    /// The connection's HTTP request is gone (dispatched and freed, or freed with the
+    /// connection): its budget no longer counts it.
+    #[inline]
+    pub fn release_http_request(self) {
+        if let Some(socket) = self.socket() {
+            socket.edit(swoole_rs_corebase::reactor::SocketFields::release_request);
+        }
+    }
+
+    /// The bytes dispatched to workers and not yet consumed (`recv_queued_bytes`),
+    /// which the connection holds outside its socket: what each admission against its
+    /// budget counts beside the socket's own (#5704).
+    #[inline]
+    #[must_use]
+    pub fn pending_bytes(self) -> usize {
+        self.record.recv_queued_bytes.load(Relaxed) as usize
     }
 
     /// `Server::store_pipe_fd`: a pipe end's slot names its pipe, which nothing reads

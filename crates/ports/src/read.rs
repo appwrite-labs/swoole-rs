@@ -391,7 +391,13 @@ fn head(n: &mut impl Connection) -> Option<Step> {
             } {
                 let send_continue = continues(n);
                 if !n.init_multipart() {
-                    return Some(Step::Reply(Reply::BadRequest));
+                    // Past the connection's budget, the form is too large.
+                    let reply = if n.request().too_large {
+                        Reply::TooLarge
+                    } else {
+                        Reply::BadRequest
+                    };
+                    return Some(Step::Reply(reply));
                 }
                 if send_continue {
                     n.send(Reply::Continue);
@@ -592,6 +598,8 @@ pub(crate) mod tests {
         max: u64,
         /// The most the connection's memory budget lets the buffer grow to.
         budget: u64,
+        /// The most it lets the request's footprint grow to.
+        request_budget: usize,
         /// `upload_max_filesize`.
         uploads: u64,
         http2: bool,
@@ -617,6 +625,7 @@ pub(crate) mod tests {
             request: false,
             max: 1024,
             budget: u64::MAX,
+            request_budget: usize::MAX,
             uploads: 0,
             http2: false,
             dispatched: Vec::new(),
@@ -746,14 +755,21 @@ pub(crate) mod tests {
             assert!(self.request, "a current request");
             let budget = self.budget;
             self.req
-                .parse_multipart_data(&mut self.buf, |beside, size| {
-                    (beside + size) as u64 <= budget
-                })
+                .parse_multipart_data(&mut self.buf, |size| size as u64 <= budget)
         }
         fn init_multipart(&mut self) -> bool {
             let upload_max = usize::try_from(self.uploads).unwrap();
-            self.req
+            if !self
+                .req
                 .init_multipart_parser(&mut self.buf, b"/tmp", upload_max)
+            {
+                return false;
+            }
+            if self.req.footprint() > self.request_budget {
+                self.req.too_large = true;
+                return false;
+            }
+            true
         }
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)
@@ -899,11 +915,24 @@ pub(crate) mod tests {
         let f = upload(u64::MAX);
         assert_eq!(f.dispatched.len(), 1, "within the budget: dispatched");
         assert_eq!(f.buf.size(), 200, "the rewrite grew the receive buffer");
-        // The body buffer (`SW_BUFFER_SIZE_BIG`) is held beside the growth to 200.
-        let f = upload(65536 + 199);
+        // One byte short of the growth to 200.
+        let f = upload(199);
         assert_eq!(f.sent, [Reply::TooLarge], "past the budget: 413");
         assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
         assert_eq!(f.buf.size(), 128, "and the receive buffer didn't grow");
+    }
+
+    /// A form whose state and body buffer would grow the held request past the
+    /// connection's budget is too large: 413, not a bad request.
+    #[test]
+    fn a_form_past_the_connection_budget_is_413() {
+        let head = b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 300\r\n\r\n";
+        let mut f = fake(&[head]);
+        f.buf.extend(128);
+        (f.max, f.uploads, f.request_budget) = (200, 1024, 1024);
+        run(Readable::Http, &mut f);
+        assert_eq!(f.sent, [Reply::TooLarge], "413");
+        assert_eq!(f.dispatched, Vec::<Vec<u8>>::new(), "nothing dispatched");
     }
 
     #[test]

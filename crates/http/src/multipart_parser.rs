@@ -20,6 +20,12 @@ impl MultipartHeader {
         }
     }
 
+    /// The most the header's bytes grow to.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.bytes.limit()
+    }
+
     pub fn append_name(&mut self, data: &[u8]) -> Flow {
         let flow = self.append_value(data);
         self.name_len = self.bytes.as_ref().len();

@@ -73,6 +73,22 @@ impl HttpForm {
     pub fn boundary(&self) -> &HttpSpan {
         &self.boundary
     }
+
+    /// The memory the form holds: itself, its parser, the part header's room, the open
+    /// upload's write buffer, the completed uploads' list, the template, and the body
+    /// buffer (with a body of `body` bytes, when given).
+    fn footprint(&self, body: Option<usize>) -> usize {
+        // `BufWriter::new`'s buffer.
+        const WRITE_BUFFER: usize = 8 * 1024;
+        let held = self.body.as_deref().map_or(0, StringBuffer::size);
+        size_of::<Self>()
+            + self.header.limit()
+            + self.fp.as_ref().map_or(0, |_| WRITE_BUFFER)
+            + self.uploads.capacity() * size_of::<TempFile<()>>()
+            + self.template.capacity()
+            + self.body.as_ref().map_or(0, |_| size_of::<StringBuffer>())
+            + body.unwrap_or(held)
+    }
 }
 
 /// `http_server::Request`'s fields.
@@ -136,6 +152,23 @@ impl Default for HttpRequest {
 /// The parse calls take the receive buffer the request is read into (upstream's
 /// `buffer_`), which the connection owns; the readers take its bytes.
 impl HttpRequest {
+    /// The memory the request holds, which its connection's budget counts while the
+    /// connection holds it (#5704): itself and its form's state and body buffer.
+    #[must_use]
+    pub fn footprint(&self) -> usize {
+        size_of::<Self>() + self.form.as_deref().map_or(0, |form| form.footprint(None))
+    }
+
+    /// [`Self::footprint`] once its form's body buffer has grown to `body` bytes.
+    #[must_use]
+    pub fn footprint_with_body(&self, body: usize) -> usize {
+        size_of::<Self>()
+            + self
+                .form
+                .as_deref()
+                .map_or(0, |form| form.footprint(Some(body)))
+    }
+
     /// `memset(&method, 0, offsetof(HttpRequest, form_data_))`: the form stays.
     pub fn clean(&mut self) {
         let form = self.form.take();
@@ -375,13 +408,13 @@ impl HttpRequest {
 
     /// `Request::parse_multipart_data(buffer_)`: feeds the body received since
     /// `init_multipart_parser` to the parser, whose callbacks rewrite it into `saved`,
-    /// the receive buffer. Each growth of `saved` first asks `admits(beside, size)`,
-    /// the connection's memory budget, with the body buffer's size beside it; a refusal
-    /// rejects the request as too large. False rejects the request.
+    /// the receive buffer. Each growth of `saved` first asks `admits(size)`, the
+    /// connection's memory budget (which counts the body buffer with the request); a
+    /// refusal rejects the request as too large. False rejects the request.
     pub fn parse_multipart_data(
         &mut self,
         saved: &mut StringBuffer,
-        admits: impl FnMut(usize, usize) -> bool,
+        admits: impl FnMut(usize) -> bool,
     ) -> bool {
         self.excepted = false;
         let Some(form) = self.form.as_deref_mut() else {
@@ -397,7 +430,6 @@ impl HttpRequest {
                 request: self,
                 saved,
                 admits,
-                body: body.size(),
             },
             body.view(),
         );
@@ -458,12 +490,11 @@ fn form_of(request: &mut HttpRequest) -> &mut HttpForm {
 }
 
 /// The multipart parser's callbacks over a request, which rewrite its body into the
-/// receive buffer, `saved`, as far as `admits` lets it grow beside the `body` buffer.
+/// receive buffer, `saved`, as far as `admits` lets it grow.
 struct Rewrite<'a, A> {
     request: &'a mut HttpRequest,
     saved: &'a mut StringBuffer,
     admits: A,
-    body: usize,
 }
 
 /// Why [`Rewrite::append`] wrote nothing.
@@ -475,20 +506,19 @@ enum Refused {
 }
 
 /// Appends `parts` to the receive buffer `saved` within `limit`; a growth first asks
-/// `admits`, with the `body` buffer's size beside it.
+/// `admits`.
 fn append(
     saved: &mut StringBuffer,
-    admits: &mut impl FnMut(usize, usize) -> bool,
-    body: usize,
+    admits: &mut impl FnMut(usize) -> bool,
     parts: &[&[u8]],
     limit: usize,
 ) -> Result<(), Refused> {
     saved
-        .append_admitted(parts, limit, |size| admits(body, size))
+        .append_admitted(parts, limit, admits)
         .map_err(|refused| refused.map_or(Refused::Budget, |_| Refused::Limit))
 }
 
-impl<A: FnMut(usize, usize) -> bool> Rewrite<'_, A> {
+impl<A: FnMut(usize) -> bool> Rewrite<'_, A> {
     fn too_large(&mut self) -> Flow {
         (self.request.excepted, self.request.too_large) = (true, true);
         Flow::Pause
@@ -506,7 +536,7 @@ impl<A: FnMut(usize, usize) -> bool> Rewrite<'_, A> {
 
     fn append_metadata(&mut self, parts: &[&[u8]]) -> Flow {
         let limit = self.request.max_length as usize;
-        match append(self.saved, &mut self.admits, self.body, parts, limit) {
+        match append(self.saved, &mut self.admits, parts, limit) {
             Ok(()) => Flow::Go,
             Err(Refused::Limit) => self.metadata_too_large("part framing exceeds the byte limit"),
             Err(Refused::Budget) => self.too_large(),
@@ -514,7 +544,7 @@ impl<A: FnMut(usize, usize) -> bool> Rewrite<'_, A> {
     }
 }
 
-impl<A: FnMut(usize, usize) -> bool> Parts<'_> for Rewrite<'_, A> {
+impl<A: FnMut(usize) -> bool> Parts<'_> for Rewrite<'_, A> {
     fn on_header_field(&mut self, data: &[u8]) -> Flow {
         let r = &mut *self.request;
         if form_of(r).header.append_name(data) == Flow::Fail {
@@ -548,7 +578,7 @@ impl<A: FnMut(usize, usize) -> bool> Parts<'_> for Rewrite<'_, A> {
             return Flow::Fail;
         }
         let line: &[&[u8]] = &[name, b": ", data, b"\r\n"];
-        match append(self.saved, &mut self.admits, self.body, line, limit) {
+        match append(self.saved, &mut self.admits, line, limit) {
             Ok(()) => {}
             Err(Refused::Limit) => return self.metadata_too_large("header exceeds the byte limit"),
             Err(Refused::Budget) => return self.too_large(),
@@ -586,7 +616,7 @@ impl<A: FnMut(usize, usize) -> bool> Parts<'_> for Rewrite<'_, A> {
         let length = data.len();
         let form = form_of(r);
         let Some(fp) = form.fp.as_mut() else {
-            return match append(self.saved, &mut self.admits, self.body, &[data], max_length) {
+            return match append(self.saved, &mut self.admits, &[data], max_length) {
                 Ok(()) => Flow::Go,
                 Err(Refused::Limit) => {
                     let r = &mut *self.request;
@@ -620,7 +650,7 @@ impl<A: FnMut(usize, usize) -> bool> Parts<'_> for Rewrite<'_, A> {
             Some(upload) => &[b"Swoole-Upload-File: ", upload.path().to_bytes(), b"\r\n"],
             None => &[b"\r\n"],
         };
-        match append(self.saved, &mut self.admits, self.body, parts, limit) {
+        match append(self.saved, &mut self.admits, parts, limit) {
             Ok(()) => Flow::Go,
             Err(Refused::Limit) => {
                 self.metadata_too_large("generated header exceeds the byte limit")
@@ -1096,7 +1126,7 @@ mod tests {
         );
         for chunk in wire.as_bytes().chunks(7) {
             r.body().unwrap().append(chunk);
-            assert!(r.parse_multipart_data(i.get_mut(), |_, _| true));
+            assert!(r.parse_multipart_data(i.get_mut(), |_| true));
         }
         let body = &i.bytes()[head.len()..];
         let marker = b"Swoole-Upload-File: ";
@@ -1160,7 +1190,7 @@ mod tests {
         assert!(r.init_multipart_parser(i.get_mut(), dir.as_os_str().as_bytes(), 100));
         let body = r.body().expect("the body has its own buffer");
         body.append(b"--b\r\nContent-Disposition: form-data; name=\"done\"; filename=\"first\"\r\n\r\ndone\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\nfi");
-        assert!(r.parse_multipart_data(i.get_mut(), |_, _| true), "parsed");
+        assert!(r.parse_multipart_data(i.get_mut(), |_| true), "parsed");
         assert!(
             r.body().is_some_and(|body| body.is_empty()),
             "the body buffer is cleared"
@@ -1171,7 +1201,7 @@ mod tests {
         let body = r.body().unwrap();
         body.extend(4 * BUFFER_SIZE_BIG);
         body.append(b"le");
-        assert!(r.parse_multipart_data(i.get_mut(), |_, _| true), "parsed");
+        assert!(r.parse_multipart_data(i.get_mut(), |_| true), "parsed");
         assert!(
             r.body()
                 .is_some_and(|body| body.is_empty() && body.size() == BUFFER_SIZE_BIG),
@@ -1179,7 +1209,7 @@ mod tests {
         );
         r.body().unwrap().append(b" still open");
         assert!(
-            r.parse_multipart_data(i.get_mut(), |_, _| true),
+            r.parse_multipart_data(i.get_mut(), |_| true),
             "the next read parses on"
         );
         let form = r.form.as_deref().unwrap();
@@ -1204,21 +1234,15 @@ mod tests {
         let mut parts = Rewrite {
             request: &mut f.request,
             saved,
-            admits: |beside, size| {
-                asked.push((beside, size));
+            admits: |size| {
+                asked.push(size);
                 false
             },
-            body: 7,
         };
         let data = vec![b'x'; size + 1];
         assert_eq!(parts.on_part_data(&data), Flow::Pause, "refused");
-        assert_eq!(
-            asked.len(),
-            1,
-            "asked once, with the body beside the growth"
-        );
-        assert_eq!(asked[0].0, 7);
-        assert!(asked[0].1 > size);
+        assert_eq!(asked.len(), 1, "asked once");
+        assert!(asked[0] > size, "for the size the growth would reach");
         assert!(f.request.excepted && f.request.too_large, "too large: 413");
         let saved = f.input.get_mut();
         assert_eq!(
@@ -1236,7 +1260,6 @@ mod tests {
             request: &mut f.request,
             saved: f.input.get_mut(),
             admits: admit_all,
-            body: 0,
         };
         let disposition = |parts: &mut Rewrite<'_, _>, value: &[u8]| {
             assert_eq!(parts.on_header_field(b"Content-Disposition"), Flow::Go);
@@ -1275,7 +1298,6 @@ mod tests {
                     request: &mut r,
                     saved: saved.get_mut(),
                     admits: admit_all,
-                    body: 0,
                 }
                 .on_body_end(b"b"),
                 flow
@@ -1297,7 +1319,6 @@ mod tests {
                 request,
                 saved,
                 admits: admit_all,
-                body: 0,
             }
             .on_part_data(data)
         };
@@ -1326,7 +1347,7 @@ mod tests {
     /// `http_upload_provenance.cpp`'s `MultipartFixture`: a request whose form has
     /// boundary `b`, fed through the multipart parser as the reactor feeds it.
     /// A connection without a memory budget.
-    fn admit_all(_: usize, _: usize) -> bool {
+    fn admit_all(_: usize) -> bool {
         true
     }
 
@@ -1348,7 +1369,7 @@ mod tests {
         fn feed(&mut self, data: &[u8]) -> bool {
             self.request.body().expect("a body buffer").append(data);
             self.request
-                .parse_multipart_data(self.input.get_mut(), |_, _| true)
+                .parse_multipart_data(self.input.get_mut(), |_| true)
         }
 
         fn forwarded(&self) -> String {

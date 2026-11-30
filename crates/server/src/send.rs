@@ -391,7 +391,8 @@ fn to_connection(
             data.len()
         };
         let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
-        if !sock.read(|s| budget.admits(s.held_bytes(), more)) {
+        let pending = conn.pending_bytes();
+        if !sock.read(|s| budget.admits(s.held_bytes() + pending, more)) {
             return over_budget(serv, reactor, conn, budget);
         }
     }
@@ -930,6 +931,79 @@ mod tests {
         );
         assert_eq!(a.sock().read(SocketFields::held_bytes), 0);
         assert!(a.conn().close_force(), "closing");
+    }
+
+    /// Bytes pending in workers and the HTTP request the connection holds count
+    /// beside the socket's own: a send over the total is refused, and a released
+    /// request no longer counts.
+    #[test]
+    fn pending_bytes_and_a_held_request_count_against_the_budget() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        a.conn().recv_queued_bytes().store(10, Relaxed);
+        a.live.port().connection_max_memory.set(14);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK, "10 + 4");
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "pending bytes count"
+        );
+
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        let request = swoole_rs_http::request_new();
+        let footprint = request.footprint();
+        a.conn().hold_http_request(request);
+        let held = || a.sock().read(SocketFields::held_bytes);
+        assert_eq!(held(), footprint, "the held request counts");
+        a.live
+            .port()
+            .connection_max_memory
+            .set((footprint + 4).c_cast());
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK);
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "the held request and the output together are over"
+        );
+        let request = a.conn().take_http_request();
+        assert_eq!(
+            held(),
+            footprint + 4,
+            "a read that has it out still counts it"
+        );
+        swoole_rs_http::request_free(request);
+        a.conn().release_http_request();
+        assert_eq!(held(), 4, "released, it no longer counts");
+    }
+
+    /// Dispatching a payload grows what workers hold for the connection: the budget
+    /// admits it beside the rest, and a refusal leaves nothing more pending.
+    #[test]
+    fn a_dispatch_past_the_budget_is_refused() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let a = Accepted::new();
+        let conn = a.conn();
+        conn.recv_queued_bytes().store(15, Relaxed);
+        a.live.port().connection_max_memory.set(20);
+        let head = DataHead {
+            len: 10,
+            ..DataHead::default()
+        };
+        let payload = [7u8; 10];
+        let data = SendData::new(head, &payload);
+        calls();
+        assert!(
+            !crate::reactor_entry::dispatch_data(a.serv(), conn, data, None),
+            "15 pending + 10 is over 20"
+        );
+        assert_eq!(
+            conn.recv_queued_bytes().load(Relaxed),
+            15,
+            "nothing more pending"
+        );
+        assert_eq!(calls(), [], "nothing reached a worker");
     }
 
     #[test]

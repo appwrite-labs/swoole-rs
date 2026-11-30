@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Compatibility derived from Swoole v6.2.4 src/protocol/base.cc (Swoole contributors).
 //! Port-specific packet dispatch and pause state.
-use core::ffi::{CStr, c_int, c_long};
+use core::ffi::{CStr, c_int};
 use core::sync::atomic::Ordering;
 use swoole_rs_clients::framing_recv::Source;
 use swoole_rs_clients::protocol::{Package, Protocol};
@@ -32,40 +32,55 @@ impl Source for PortSource<'_> {
     fn admits_growth(self, socket: Socket<'_>, size: usize) -> bool {
         admits_growth(
             self.0,
-            self.1.session_id(),
+            self.1,
             socket,
-            0,
-            size,
+            Growth::Recv(size),
             c"Protocol::recv",
         )
     }
 }
 
-/// Whether a receive buffer of `session`'s connection may grow to `size` bytes beside
-/// the output its `socket` holds and `beside` more the read holds out of it: within
-/// the port's `connection_max_memory` (#5704). An admitted growth is what the read
-/// holds out of the socket from now on; a refusal is logged from `origin`.
-/// Only a growth asks, never a read.
+/// What a read grows, which its connection's budget admits first (#5704).
+#[derive(Clone, Copy)]
+pub(crate) enum Growth {
+    /// The receive buffer, to this many bytes.
+    Recv(usize),
+    /// The HTTP request (its body or multipart state), to this footprint.
+    Request(usize),
+}
+
+/// Whether `conn`'s read may make `growth`, beside everything else its `socket`
+/// holds and its bytes pending in workers: within the port's `connection_max_memory`
+/// (#5704). An admitted size is what it holds from now on; a refusal is logged from
+/// `origin`. Only a growth asks, never a read.
 #[inline(never)]
 pub(crate) fn admits_growth(
     port: &PortConfig,
-    session: c_long,
+    conn: swoole_rs_server::Connection<'_>,
     socket: Socket<'_>,
-    beside: usize,
-    size: usize,
+    growth: Growth,
     origin: &CStr,
 ) -> bool {
     let budget = port.budget();
-    if socket.edit(|s| s.admit_recv_growth(budget, beside, size)) {
+    let pending = conn.pending_bytes();
+    let (admitted, what, size) = socket.edit(|s| match growth {
+        Growth::Recv(size) => (
+            s.admit_recv_growth(budget, pending, size),
+            "receive buffer",
+            size,
+        ),
+        Growth::Request(size) => (s.admit_request(budget, pending, size), "HTTP request", size),
+    });
+    if admitted {
         return true;
     }
-    let (fd, limit) = (socket.fd(), budget.limit());
+    let (fd, session, limit) = (socket.fd(), conn.session_id(), budget.limit());
     swoole_rs_corebase::log::error_log(
         swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
         swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as c_int,
         origin,
         format_args!(
-            "connection#{fd} (session#{session}) receive buffer of {size} bytes exceeds \
+            "connection#{fd} (session#{session}) {what} of {size} bytes exceeds \
              connection_max_memory({limit})"
         ),
     );
@@ -97,4 +112,45 @@ pub(crate) fn paused(conn: swoole_rs_server::Connection<'_>) -> bool {
             || conn.close_reset()
             || conn.close_force()
             || conn.peer_closed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::Ordering::Relaxed;
+    use swoole_rs_corebase::reactor::{SocketFields, SocketRecord};
+    use swoole_rs_server::{Connection, ConnectionRecord};
+
+    /// A request's growth is admitted beside the socket's own bytes and the bytes
+    /// pending in workers, counted once as the request's footprint, and refused past
+    /// the budget with nothing more held.
+    #[test]
+    fn request_growth_counts_beside_pending_bytes() {
+        let mut record = SocketRecord::new();
+        let socket = Socket::new(&mut record);
+        let held = || socket.read(SocketFields::held_bytes);
+        let slot = ConnectionRecord::default();
+        let conn = Connection::from(&slot);
+        let port = PortConfig::boxed(2 << 20);
+        port.connection_max_memory.set(1000);
+        let origin = c"test";
+        let admits = |growth| admits_growth(&port, conn, socket, growth, origin);
+        assert!(admits(Growth::Request(600)), "within the budget");
+        assert_eq!(held(), 600, "the request's footprint counts");
+        assert!(
+            admits(Growth::Request(900)),
+            "it grows in place, counted once"
+        );
+        assert_eq!(held(), 900);
+        conn.recv_queued_bytes().store(200, Relaxed);
+        assert!(
+            !admits(Growth::Request(900)),
+            "900 held and 200 pending are over 1000"
+        );
+        assert!(!admits(Growth::Recv(200)), "and leave no room to receive");
+        assert_eq!(held(), 900, "nothing past the budget is held");
+        conn.recv_queued_bytes().store(0, Relaxed);
+        socket.edit(SocketFields::release_request);
+        assert!(admits(Growth::Recv(1000)), "released, the room is back");
+    }
 }
