@@ -1,7 +1,7 @@
 <?php
 $mode=$argv[1];
 function check(bool $ok,string $message):void {if(!$ok)throw new RuntimeException($message);}
-final class WitnessState {public static array $events=[];public static array $weak=[];public static ?WeakReference $context=null;}
+final class WitnessState {public static array $events=[];public static array $weak=[];public static ?WeakReference $context=null;public static ?WeakReference $victim=null;public static array $calls=['remove-mid'=>0,'victim'=>0];}
 // lookup() keeps a clone of the cluster it is given and pops nodes from that.
 final class WitnessCluster extends Swoole\NameResolver\Cluster {
     public function __construct(private string $id,private array $queue,private string $mode) {WitnessState::$weak[]=WeakReference::create($this);}
@@ -24,6 +24,8 @@ final class WitnessResolver extends Swoole\NameResolver {
     public function getCluster(string $name):?Swoole\NameResolver\Cluster{return null;}
     public function lookup(string $name) {
         WitnessState::$events[]='lookup:'.bin2hex($name);++$this->calls;
+        if($this->mode==='remove-mid'){++WitnessState::$calls['remove-mid'];if($victim=WitnessState::$victim->get())swoole_name_resolver_remove($victim);return false;}
+        if($this->mode==='victim'){++WitnessState::$calls['victim'];return '10.0.0.8';}
         if($this->mode==='lookup-throw')throw new RuntimeException('lookup-stop');
         if($this->mode==='string')return '10.0.0.9';
         if($this->mode==='binary-string')return "final\0node";
@@ -40,6 +42,17 @@ final class WitnessResolver extends Swoole\NameResolver {
     }
 }
 $warnings=[];set_error_handler(static function(int $severity,string $message)use(&$warnings):bool{$warnings[]=[$severity,$message];return true;});
+if($mode==='remove-mid'){
+    // An earlier resolver removes a later one mid-lookup: the lookup still asks it, and the
+    // context it answered keeps it until the next lookup resets that state.
+    $victim=new WitnessResolver('victim');WitnessState::$victim=WeakReference::create($victim);$remover=new WitnessResolver('remove-mid');
+    check(swoole_name_resolver_add($remover)&&swoole_name_resolver_add($victim),'register');$victim=null;
+    $ctx=new Swoole\NameResolver\Context(AF_INET);$results=[];
+    for($i=0;$i<2;++$i)$results[]=[swoole_name_resolver_lookup('127.0.0.1',$ctx),WitnessState::$victim->get()!==null];
+    check($results===[['10.0.0.8',true],['127.0.0.1',false]]&&WitnessState::$calls===['remove-mid'=>2,'victim'=>1],'remove-mid:'.json_encode([$results,WitnessState::$calls]));
+    check(swoole_name_resolver_remove($remover),'remove');check($warnings===[],'warnings:'.json_encode($warnings));
+    echo json_encode(['mode'=>$mode,'results'=>$results,'calls'=>WitnessState::$calls,'events'=>WitnessState::$events],JSON_THROW_ON_ERROR),"\n";exit(0);
+}
 $resolver=new WitnessResolver($mode);check(swoole_name_resolver_add($resolver),'register');
 $ctx=new Swoole\NameResolver\Context(AF_INET,true);$weak=WeakReference::create($ctx);WitnessState::$context=$weak;$results=[];$exception=null;
 try {

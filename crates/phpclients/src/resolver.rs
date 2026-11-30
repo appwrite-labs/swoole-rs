@@ -58,10 +58,18 @@ mod native {
         name_resolvers(|kept| kept.push(resolver));
         swoole_rs_corebase::swr_v1_core_name_resolver_add(
             super::lookup_php,
+            Some(hold),
             object.cast(),
             TYPE_PHP,
             true,
         );
+    }
+
+    /// `NameResolver::owner`: a reference of a lookup's own to the object `data` names,
+    /// if this thread keeps one, so a remove meanwhile leaves it alive.
+    fn hold(data: *mut c_void) -> Option<Box<dyn core::any::Any>> {
+        let held = name_resolvers(|kept| Some(kept.get(position(kept, data)?)?.copy()))?;
+        Some(Box::new(held))
     }
 
     /// Where a kept reference to the object `data` names is, if this thread keeps one.
@@ -240,25 +248,20 @@ fn remove(call: &Call) {
     call.set_bool(kept.is_some());
 }
 
-/// `php_swoole_name_resolver_lookup`: ask the `Swoole\NameResolver` object `data` names
-/// (registered only by [`php_swoole_name_resolver_add`], and skipped unless this thread
-/// keeps it) for `name`, keeping a returned cluster in the context and popping a node
-/// from it. Writes the result to `out` and returns whether it is non-empty, then raises
-/// a bailout the PHP code caused.
+/// `php_swoole_name_resolver_lookup`: ask the `Swoole\NameResolver` object `held` is
+/// a reference to (registered only by [`php_swoole_name_resolver_add`]) for `name`,
+/// keeping a returned cluster in the context and popping a node from it. Writes the
+/// result to `out` and returns whether it is non-empty, then raises a bailout the PHP
+/// code caused.
 fn lookup_php(
-    data: *mut c_void,
+    _: *mut c_void,
+    held: Option<&dyn core::any::Any>,
     name: &[u8],
     context: &mut NameResolverContext,
     out: &mut Vec<u8>,
 ) -> bool {
-    // A reference of our own: the resolver's code may remove it.
-    let resolver = swoole_rs_phpcoroutines::name_resolvers(|kept| {
-        Some(kept.get(native::position(kept, data)?)?.copy())
-    });
-    let result =
-        (resolver.as_deref()).map_or(Ok(None), |resolver| resolve(resolver, name, context));
-    // Its release may run a destructor, whose bailout `finish` raises.
-    drop(resolver);
+    let result = (held.and_then(<dyn core::any::Any>::downcast_ref::<Owned>))
+        .map_or(Ok(None), |resolver| resolve(resolver, name, context));
     let answered = match result {
         Ok(Some(text)) => {
             *out = text;
