@@ -26,6 +26,9 @@ pub struct NameResolverContext {
     pub resolver: Option<i64>,
     /// That resolver has no further answer for this lookup.
     pub exhausted: bool,
+    /// What its [`Hold`] took (`ctx->resolver_owner`): the resolver outlives its removal
+    /// until the state is forgotten.
+    pub owner: Option<Box<dyn Any>>,
 }
 
 /// The address family and port-formatting preference for a resolver context.
@@ -91,10 +94,14 @@ impl NameResolverContext {
         self.resolver.is_none_or(|kept| kept == id)
     }
 
-    /// Resolver `id` was asked: state it kept, or its last answer, ties the lookup to it.
-    fn asked(&mut self, id: i64) {
+    /// Resolver `id`, kept alive by `held`, was asked: state it kept, or its last answer,
+    /// ties the lookup to it, and the context keeps `held`.
+    fn asked(&mut self, id: i64, held: &mut Option<Box<dyn Any>>) {
         if self.private_data.is_some() || self.exhausted {
             self.resolver = Some(id);
+        }
+        if self.resolver == Some(id) {
+            self.owner = held.take();
         }
     }
 
@@ -103,6 +110,7 @@ impl NameResolverContext {
         self.release();
         self.cluster = false;
         self.resolver = None;
+        self.owner = None;
         self.exhausted = false;
     }
 
@@ -114,13 +122,18 @@ impl NameResolverContext {
 
 /// A resolver: answers `name` for `context` into `out` and returns true, or returns
 /// false with nothing written. It may set `context.is_final` to end the lookup.
-/// `private_data` is what was registered with it.
+/// `private_data` is what was registered with it, `held` what its [`Hold`] took.
 pub type Resolve = fn(
     private_data: *mut c_void,
+    held: Option<&dyn Any>,
     name: &[u8],
     context: &mut NameResolverContext,
     out: &mut Vec<u8>,
 ) -> bool;
+
+/// `NameResolver::owner`: a reference that keeps `private_data` alive for a lookup that
+/// listed the resolver, even if it is removed meanwhile; none skips it (another thread's).
+pub type Hold = fn(private_data: *mut c_void) -> Option<Box<dyn Any>>;
 
 /// `NameResolver::Type`'s `TYPE_PHP`.
 pub const TYPE_PHP: c_int = 1;
@@ -129,6 +142,7 @@ pub const TYPE_PHP: c_int = 1;
 #[derive(Clone, Copy)]
 struct Resolver {
     resolve: Resolve,
+    hold: Option<Hold>,
     private_data: usize,
     kind: c_int,
     /// Its place in the list: ids rise along it, and are never reused.
@@ -158,9 +172,10 @@ fn resolvers() -> MutexGuard<'static, List> {
     RESOLVERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `swoole_name_resolver_add({resolve, private_data, kind}, append)`.
+/// `swoole_name_resolver_add({resolve, private_data, kind, owner}, append)`.
 pub fn swr_v1_core_name_resolver_add(
     resolve: Resolve,
+    hold: Option<Hold>,
     private_data: *mut c_void,
     kind: c_int,
     append: bool,
@@ -169,6 +184,7 @@ pub fn swr_v1_core_name_resolver_add(
     let id = if append { list.back } else { list.front };
     let resolver = Resolver {
         resolve,
+        hold,
         private_data: private_data.expose_provenance(),
         kind,
         id,
@@ -204,10 +220,11 @@ pub(crate) fn swr_v1_core_name_resolver_clear() {
 /// resolver. A context that kept a resolver's state asks only that resolver, and
 /// nobody once it is exhausted.
 ///
-/// A resolver's code may add or remove resolvers, so each step asks the first one
-/// after the last asked among those listed when the lookup began: one added or removed
-/// meanwhile is not asked. A resolver may longjmp out (a PHP bailout), so this frame
-/// holds nothing to drop across a call, and the lock is released before it.
+/// A resolver's code may add or remove resolvers, so the lookup asks those listed when
+/// it began, as upstream's copy of the list does: one added meanwhile is not asked, and
+/// one removed meanwhile still is, its [`Hold`] keeping it alive until the lookup ends
+/// (or its context's state, if it is the context's resolver). The lock is released
+/// before any call; resolvers return rather than unwind (a PHP bailout is deferred).
 pub fn swr_v1_core_name_resolver_resolve(
     name: &[u8],
     context: &mut NameResolverContext,
@@ -215,27 +232,30 @@ pub fn swr_v1_core_name_resolver_resolve(
 ) -> bool {
     context.begin_lookup(name);
     let list = resolvers();
-    let end = list.back;
-    let listed = context.kept(|kept| list.entries.iter().any(|r| r.id == kept));
-    // Forgetting may run a destructor, which may use the list.
+    let mut listed: Vec<(Resolver, Option<Box<dyn Any>>)> = (list.entries.iter())
+        .filter_map(|r| match r.hold {
+            Some(hold) => Some((*r, Some(hold(r.private_data())?))),
+            None => Some((*r, None)),
+        })
+        .collect();
     drop(list);
-    if context.resume(listed) {
+    let kept = context.kept(|kept| listed.iter().any(|(r, _)| r.id == kept));
+    // Forgetting may run a destructor, which may use the list.
+    if context.resume(kept) {
         return true;
     }
-    let mut last = i64::MIN;
-    loop {
-        let asked = |r: &&Resolver| r.id > last && r.id < end && context.asks(r.id);
-        let next = resolvers().entries.iter().find(asked).copied();
-        let Some(resolver) = next else {
-            return false;
-        };
-        last = resolver.id;
-        let answered = (resolver.resolve)(resolver.private_data(), name, context, out);
-        context.asked(resolver.id);
+    for (resolver, held) in &mut listed {
+        if !context.asks(resolver.id) {
+            continue;
+        }
+        let answered =
+            (resolver.resolve)(resolver.private_data(), held.as_deref(), name, context, out);
+        context.asked(resolver.id, held);
         if answered || context.is_final {
             return true;
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -244,6 +264,7 @@ mod tests {
 
     fn answer(
         private_data: *mut c_void,
+        _: Option<&dyn Any>,
         name: &[u8],
         context: &mut NameResolverContext,
         out: &mut Vec<u8>,
@@ -262,19 +283,38 @@ mod tests {
     /// How many times [`leave`] was asked.
     static LEFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-    fn leave(_: *mut c_void, _: &[u8], _: &mut NameResolverContext, _: &mut Vec<u8>) -> bool {
+    fn leave(
+        _: *mut c_void,
+        _: Option<&dyn Any>,
+        _: &[u8],
+        _: &mut NameResolverContext,
+        _: &mut Vec<u8>,
+    ) -> bool {
         LEFT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         swr_v1_core_name_resolver_remove(|_, kind| kind == 3);
         false
     }
 
-    fn join(_: *mut c_void, _: &[u8], _: &mut NameResolverContext, _: &mut Vec<u8>) -> bool {
-        swr_v1_core_name_resolver_add(answer, c"127.0.0.3".as_ptr().cast_mut().cast(), 5, true);
+    fn join(
+        _: *mut c_void,
+        _: Option<&dyn Any>,
+        _: &[u8],
+        _: &mut NameResolverContext,
+        _: &mut Vec<u8>,
+    ) -> bool {
+        swr_v1_core_name_resolver_add(
+            answer,
+            None,
+            c"127.0.0.3".as_ptr().cast_mut().cast(),
+            5,
+            true,
+        );
         false
     }
 
     fn once(
         _: *mut c_void,
+        _: Option<&dyn Any>,
         _: &[u8],
         context: &mut NameResolverContext,
         out: &mut Vec<u8>,
@@ -294,18 +334,24 @@ mod tests {
     #[test]
     fn resolvers_answer_in_turn_until_removed() {
         swr_v1_core_name_resolver_clear();
-        swr_v1_core_name_resolver_add(answer, c"127.0.0.2".as_ptr().cast_mut().cast(), 2, true);
+        swr_v1_core_name_resolver_add(
+            answer,
+            None,
+            c"127.0.0.2".as_ptr().cast_mut().cast(),
+            2,
+            true,
+        );
         assert_eq!(lookup("name1"), (true, b"127.0.0.2".to_vec()));
         assert_eq!(lookup("stop"), (true, Vec::new()));
         assert_eq!(lookup("localhost"), (false, Vec::new()));
         // One that unlinks itself mid-lookup: the next is still asked.
-        swr_v1_core_name_resolver_add(leave, core::ptr::null_mut(), 3, false);
+        swr_v1_core_name_resolver_add(leave, None, core::ptr::null_mut(), 3, false);
         assert_eq!(lookup("name1"), (true, b"127.0.0.2".to_vec()));
         assert!(swr_v1_core_name_resolver_remove(|_, kind| kind == 3).is_null());
         // Two identical entries, the first unlinking one of them: both are still asked.
         LEFT.store(0, core::sync::atomic::Ordering::Relaxed);
-        swr_v1_core_name_resolver_add(leave, core::ptr::null_mut(), 3, false);
-        swr_v1_core_name_resolver_add(leave, core::ptr::null_mut(), 3, false);
+        swr_v1_core_name_resolver_add(leave, None, core::ptr::null_mut(), 3, false);
+        swr_v1_core_name_resolver_add(leave, None, core::ptr::null_mut(), 3, false);
         assert_eq!(lookup("name1"), (true, b"127.0.0.2".to_vec()));
         assert_eq!(LEFT.load(core::sync::atomic::Ordering::Relaxed), 2);
         assert!(swr_v1_core_name_resolver_remove(|_, kind| kind == 3).is_null());
@@ -314,14 +360,20 @@ mod tests {
         assert_eq!(lookup("name1"), (false, Vec::new()));
         assert!(swr_v1_core_name_resolver_remove(of_kind).is_null());
         // One appended mid-lookup is first asked in the next lookup.
-        swr_v1_core_name_resolver_add(join, c"join".as_ptr().cast_mut().cast(), 4, true);
+        swr_v1_core_name_resolver_add(join, None, c"join".as_ptr().cast_mut().cast(), 4, true);
         assert_eq!(lookup("name1"), (false, Vec::new()));
         assert!(!swr_v1_core_name_resolver_remove(|_, kind| kind == 4).is_null());
         assert_eq!(lookup("name1"), (true, b"127.0.0.3".to_vec()));
         assert!(!swr_v1_core_name_resolver_remove(|_, kind| kind == 5).is_null());
         // An exhausted resolver ends its context's lookups of that name while listed.
-        swr_v1_core_name_resolver_add(once, c"once".as_ptr().cast_mut().cast(), 6, true);
-        swr_v1_core_name_resolver_add(answer, c"127.0.0.2".as_ptr().cast_mut().cast(), 2, true);
+        swr_v1_core_name_resolver_add(once, None, c"once".as_ptr().cast_mut().cast(), 6, true);
+        swr_v1_core_name_resolver_add(
+            answer,
+            None,
+            c"127.0.0.2".as_ptr().cast_mut().cast(),
+            2,
+            true,
+        );
         let mut context = NameResolverContext::default();
         let mut ask = |name: &str| {
             let mut out = Vec::new();

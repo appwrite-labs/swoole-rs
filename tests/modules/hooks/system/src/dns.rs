@@ -309,7 +309,13 @@ fn name_resolver_test_fn_1() {
 
 /// The user resolver: upstream's lambda, its answer in `out`; true when it
 /// returned a non-empty string.
-fn user_resolve(_: *mut c_void, domain: &[u8], ctx: &mut Context, out: &mut Vec<u8>) -> bool {
+fn user_resolve(
+    _: *mut c_void,
+    _: Option<&dyn std::any::Any>,
+    domain: &[u8],
+    ctx: &mut Context,
+    out: &mut Vec<u8>,
+) -> bool {
     if domain == b"name1" {
         *out = b"127.0.0.2".to_vec();
         return true;
@@ -320,7 +326,7 @@ fn user_resolve(_: *mut c_void, domain: &[u8], ctx: &mut Context, out: &mut Vec<
 }
 
 fn name_resolver_test_fn_2() {
-    swr_v1_core_name_resolver_add(user_resolve, std::ptr::null_mut(), TYPE_USER, true);
+    swr_v1_core_name_resolver_add(user_resolve, None, std::ptr::null_mut(), TYPE_USER, true);
 
     let mut ctx = context_of(AF_INET);
     assert_eq!("127.0.0.2", name_resolver_lookup("name1", &mut ctx));
