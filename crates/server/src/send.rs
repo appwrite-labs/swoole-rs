@@ -248,14 +248,48 @@ pub(crate) fn send_static_range(
         kind: ServerEvent::SendFile.code(),
         ..Default::default()
     };
-    to_connection(serv, &info, &[], None, |sock, _, _| {
+    to_connection(serv, &info, &[], None, OpenedRange(file, part))
+}
+
+/// How a `SEND_FILE` event's request is queued, and what it holds once queued: the
+/// [`SocketFileRequest::footprint_of`] its file's path, which admission charges.
+trait FileQueue {
+    fn footprint(&self, data: &[u8]) -> usize;
+    /// Queues the request; false when it failed.
+    fn queue(self, sock: Socket<'_>, data: &[u8], delete_file: bool) -> bool;
+}
+
+/// A function queuing the file an event's `SendfileTask` names ([`send_file`]).
+impl<F: FnOnce(Socket<'_>, &[u8], bool) -> bool> FileQueue for F {
+    fn footprint(&self, task: &[u8]) -> usize {
+        task_name(task).map_or(0, |name| {
+            SocketFileRequest::footprint_of(name.to_bytes().len())
+        })
+    }
+    fn queue(self, sock: Socket<'_>, task: &[u8], delete_file: bool) -> bool {
+        self(sock, task, delete_file)
+    }
+}
+
+/// A static range of a file the handler already opened.
+struct OpenedRange<'a>(
+    &'a std::sync::Arc<swoole_rs_corebase::ossupport::FileRecord>,
+    &'a swoole_rs_http::HttpStaticTask,
+);
+
+impl FileQueue for OpenedRange<'_> {
+    fn footprint(&self, _: &[u8]) -> usize {
+        SocketFileRequest::footprint_of(self.0.path().len())
+    }
+    fn queue(self, sock: Socket<'_>, _: &[u8], _: bool) -> bool {
+        let Self(file, part) = self;
         swoole_rs_corebase::tls::upstream::socket_sendfile_opened(
             sock,
             file,
             part.offset,
             part.length,
         )
-    })
+    }
 }
 
 /// [`send_to_connection`] of the event `info` with its `data`, where `first` is what
@@ -265,7 +299,7 @@ fn to_connection(
     info: &DataHead,
     data: &[u8],
     first: Option<i64>,
-    queue_file: impl FnOnce(Socket<'_>, &[u8], bool) -> bool,
+    queue_file: impl FileQueue,
 ) -> bool {
     let state = serv.state();
     let (kind, session) = (info.event(), info.fd);
@@ -350,10 +384,9 @@ fn to_connection(
     }
     let port = serv.port_by_server_fd(conn.server_fd());
     if !close {
-        // A file is charged its request's footprint, not its bytes; `data` is its task,
-        // a little longer than the path.
+        // A file is charged its request's footprint, not its bytes.
         let more = if file {
-            SocketFileRequest::footprint_of(data.len())
+            queue_file.footprint(data)
         } else {
             data.len()
         };
@@ -367,7 +400,7 @@ fn to_connection(
             return false;
         }
     } else if file {
-        if !queue_file(*sock, data, core::mem::DropGuard::dismiss(cleanup)) {
+        if !queue_file.queue(*sock, data, core::mem::DropGuard::dismiss(cleanup)) {
             return false;
         }
     } else {
@@ -841,27 +874,61 @@ mod tests {
         assert_eq!(a.queued(), 4);
         assert!(a.conn().close_force(), "closing");
 
-        // Queued files hold no queued bytes, but their requests draw from it too.
+        // Queued files hold no queued bytes, but their requests draw from it too, each
+        // admitted at exactly what it holds once queued.
         let mut task = 0i64.to_ne_bytes().to_vec();
         task.extend(3usize.to_ne_bytes());
         task.extend(b"Cargo.toml\0");
+        let one = SocketFileRequest::footprint_of(b"Cargo.toml".len());
         let a = Accepted::new();
+        a.live.port().connection_max_memory.set((2 * one).c_cast());
+        let held = || a.sock().read(SocketFields::held_bytes);
         assert_eq!(a.send(ServerEvent::SendFile, 1, &task), SW_OK);
-        let one = a.sock().read(SocketFields::held_bytes);
-        assert!(
-            one > 0 && a.queued() == 0,
+        assert_eq!(
+            (held(), a.queued()),
+            (one, 0),
             "held, though no bytes are queued"
         );
-        let limit = one + SocketFileRequest::footprint_of(task.len());
-        a.live.port().connection_max_memory.set(limit.c_cast());
-        assert_eq!(a.send(ServerEvent::SendFile, 1, &task), SW_OK, "fits");
-        assert_eq!(a.sock().read(SocketFields::held_bytes), 2 * one);
+        assert_eq!(
+            a.send(ServerEvent::SendFile, 1, &task),
+            SW_OK,
+            "exactly fits"
+        );
+        assert_eq!(held(), 2 * one);
         assert_eq!(
             a.send(ServerEvent::SendFile, 1, &task),
             SW_ERR,
             "a third request is over"
         );
-        assert_eq!(a.sock().read(SocketFields::held_bytes), 2 * one);
+        assert_eq!(held(), 2 * one);
+        assert!(a.conn().close_force(), "closing");
+
+        // A static range is charged its opened file's path too: room for the request
+        // but not its path is not enough.
+        let path = std::env::current_dir().unwrap().join("Cargo.toml");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let file = std::sync::Arc::new(
+            swoole_rs_corebase::ossupport::FileRecord::open_readonly(&name).unwrap(),
+        );
+        let part = swoole_rs_http::HttpStaticTask {
+            length: 3,
+            ..Default::default()
+        };
+        let whole = SocketFileRequest::footprint_of(name.as_bytes().len());
+        let a = Accepted::new();
+        a.live.port().connection_max_memory.set(whole.c_cast());
+        assert!(send_static_range(a.serv(), 1, &file, &part), "exactly fits");
+        assert_eq!(a.sock().read(SocketFields::held_bytes), whole);
+        let a = Accepted::new();
+        a.live
+            .port()
+            .connection_max_memory
+            .set((whole - 1).c_cast());
+        assert!(
+            !send_static_range(a.serv(), 1, &file, &part),
+            "the path is over"
+        );
+        assert_eq!(a.sock().read(SocketFields::held_bytes), 0);
         assert!(a.conn().close_force(), "closing");
     }
 
