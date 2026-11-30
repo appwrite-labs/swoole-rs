@@ -5,6 +5,7 @@ s('document_root.long', fn() => $server->set(['document_root' => str_repeat('b',
 s('document_root.missing', fn() => $server->set(['document_root' => '/nonexistent/swr-fuzz']));
 s('upload_tmp_dir', fn() => $server->set(['upload_tmp_dir' => '/proc/nonexistent/swr-fuzz']));
 s('upload_tmp_dir.nul', fn() => $server->set(['upload_tmp_dir' => "/proc/nonexistent\0/swr"]));
+s('send_yield.dispatch_mode', fn() => $server->set(['dispatch_mode' => 1, 'send_yield' => true]));
 s('setting', fn() => $server->setting);
 $server->set(['worker_num' => 1, 'log_level' => SWOOLE_LOG_NONE]);
 $server->on('request', function () {});
