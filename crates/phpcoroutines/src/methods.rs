@@ -448,7 +448,8 @@ fn stats(call: &Call) {
     let mut stats = host::Stats::default();
     host::stats(&mut stats);
     call.set_array();
-    let values: [(&std::ffi::CStr, i64); 11] = [
+    let count = |n| i64::try_from(n).unwrap_or(i64::MAX);
+    let values = [
         (c"event_num", stats.event_num),
         (c"signal_listener_num", stats.signal_listener_num),
         (c"aio_task_num", stats.aio_task_num),
@@ -458,6 +459,14 @@ fn stats(call: &Call) {
             c"aio_pending_release_worker_num",
             stats.aio_pending_release_worker_num,
         ),
+        (c"aio_peak_worker_num", count(stats.aio_activity.peak)),
+        (c"aio_created_worker_num", count(stats.aio_activity.created)),
+        (
+            c"aio_released_worker_num",
+            count(stats.aio_activity.released),
+        ),
+        (c"aio_scale_up_count", count(stats.aio_activity.scale_ups)),
+        (c"aio_scale_down_count", count(stats.aio_activity.released)),
         (c"aio_queue_size", stats.aio_queue_size),
         (c"c_stack_size", stats.c_stack_size),
         (c"coroutine_num", stats.coroutine_num),
