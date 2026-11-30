@@ -127,10 +127,6 @@ fn text_option(options: &Array, key: &CStr, set: impl FnOnce(&ZStr)) {
     }
 }
 
-/// `SW_ERROR_OPERATION_NOT_SUPPORT`.
-const OPERATION_NOT_SUPPORT: i64 =
-    swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT as i64;
-
 /// Convert a configuration value without wrapping its unsigned destination.
 #[must_use]
 pub fn nonnegative_setting(key: &CStr, value: i64) -> Option<u32> {
@@ -192,16 +188,13 @@ fn apply(options: &Array) -> Option<()> {
     if let Some(value) = get(options, c"display_errors") {
         globals().display_errors.set(truthy(value) != 0);
     }
-    flag(c"print_backtrace_on_error", &|on| {
-        if built_with(Switch::Stacktrace) || built_with(Switch::Execinfo) {
-            swr_v1_core_set_print_backtrace_on_error(on);
-            return;
+    if let Some(value) = get(options, c"print_backtrace_on_error") {
+        if !built_with(Switch::Stacktrace) && !built_with(Switch::Execinfo) {
+            invalid_setting(c"The `print_backtrace_on_error` option requires `boost stacktrace` or `execinfo.h` to be installed");
+            return None;
         }
-        crate::ERROR.throw(
-            c"The `print_backtrace_on_error` option requires `boost stacktrace` or `execinfo.h` to be installed",
-            OPERATION_NOT_SUPPORT,
-        );
-    });
+        swr_v1_core_set_print_backtrace_on_error(value.truthy());
+    }
     // [DNS]
     text_option(options, c"dns_server", |server| {
         set_dns_server(server.bytes());
