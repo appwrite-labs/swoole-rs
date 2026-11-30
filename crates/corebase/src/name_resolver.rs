@@ -17,12 +17,18 @@ pub struct NameResolverContext {
     /// A resolver's state kept for the rest of the lookup (the PHP resolver's
     /// cluster), dropped with the context or by [`release`](Self::release).
     pub private_data: Option<Box<dyn Any>>,
+    /// Name and address family of the lookup that owns the current resolver state.
+    pub query: (Vec<u8>, c_int),
     pub cluster: bool,
     pub is_final: bool,
+    /// The list id of the resolver this lookup's state belongs to (`ctx->resolver`):
+    /// the only one asked until the name or family changes or it leaves the list.
+    pub resolver: Option<i64>,
+    /// That resolver has no further answer for this lookup.
+    pub exhausted: bool,
 }
 
-/// Socket contexts own their settings without allocating. PHP context objects share
-/// them with an active lookup so callbacks can re-run the constructor.
+/// The address family and port-formatting preference for a resolver context.
 #[derive(Clone)]
 pub enum ResolverOptions {
     Owned(c_int, bool),
@@ -53,6 +59,53 @@ impl ResolverOptions {
 }
 
 impl NameResolverContext {
+    fn begin_lookup(&mut self, name: &[u8]) {
+        let family = self.options.get().0;
+        if self.query.0 != name || self.query.1 != family {
+            self.forget();
+            self.query.0.clear();
+            self.query.0.extend_from_slice(name);
+            self.query.1 = family;
+        }
+        self.is_final = false;
+    }
+
+    /// What `listed` says of the resolver this lookup's state belongs to, if any.
+    fn kept(&self, listed: impl FnOnce(i64) -> bool) -> Option<bool> {
+        self.resolver.map(listed)
+    }
+
+    /// Carry on a lookup whose resolver is `listed` (or not; none if it has none):
+    /// true if that resolver is exhausted, which ends the lookup with no answer.
+    fn resume(&mut self, listed: Option<bool>) -> bool {
+        match listed {
+            Some(false) => self.forget(),
+            Some(true) if self.exhausted => self.is_final = true,
+            _ => {}
+        }
+        self.is_final
+    }
+
+    /// Whether this lookup asks resolver `id`: any, until one keeps its state here.
+    fn asks(&self, id: i64) -> bool {
+        self.resolver.is_none_or(|kept| kept == id)
+    }
+
+    /// Resolver `id` was asked: state it kept, or its last answer, ties the lookup to it.
+    fn asked(&mut self, id: i64) {
+        if self.private_data.is_some() || self.exhausted {
+            self.resolver = Some(id);
+        }
+    }
+
+    /// `Context::reset()`, the query aside.
+    fn forget(&mut self) {
+        self.release();
+        self.cluster = false;
+        self.resolver = None;
+        self.exhausted = false;
+    }
+
     /// `ctx->dtor(ctx); ctx->private_data = nullptr;`.
     pub fn release(&mut self) {
         self.private_data = None;
@@ -147,26 +200,39 @@ pub(crate) fn swr_v1_core_name_resolver_clear() {
 }
 
 /// Asks each resolver in turn; true once one answers (into `out`) or marks the context
-/// final. False leaves the lookup to the system resolver.
+/// final (with no answer, the lookup failed). False leaves the lookup to the system
+/// resolver. A context that kept a resolver's state asks only that resolver, and
+/// nobody once it is exhausted.
 ///
 /// A resolver's code may add or remove resolvers, so each step asks the first one
-/// after the last asked, as upstream's list iterator does: one appended meanwhile is
-/// asked, one prepended or removed is not. A resolver may longjmp out (a PHP
-/// bailout), so this frame holds nothing to drop across a call, and the lock is
-/// released before it.
+/// after the last asked among those listed when the lookup began: one added or removed
+/// meanwhile is not asked. A resolver may longjmp out (a PHP bailout), so this frame
+/// holds nothing to drop across a call, and the lock is released before it.
 pub fn swr_v1_core_name_resolver_resolve(
     name: &[u8],
     context: &mut NameResolverContext,
     out: &mut Vec<u8>,
 ) -> bool {
+    context.begin_lookup(name);
+    let list = resolvers();
+    let end = list.back;
+    let listed = context.kept(|kept| list.entries.iter().any(|r| r.id == kept));
+    // Forgetting may run a destructor, which may use the list.
+    drop(list);
+    if context.resume(listed) {
+        return true;
+    }
     let mut last = i64::MIN;
     loop {
-        let next = resolvers().entries.iter().find(|r| r.id > last).copied();
+        let asked = |r: &&Resolver| r.id > last && r.id < end && context.asks(r.id);
+        let next = resolvers().entries.iter().find(asked).copied();
         let Some(resolver) = next else {
             return false;
         };
         last = resolver.id;
-        if (resolver.resolve)(resolver.private_data(), name, context, out) || context.is_final {
+        let answered = (resolver.resolve)(resolver.private_data(), name, context, out);
+        context.asked(resolver.id);
+        if answered || context.is_final {
             return true;
         }
     }
@@ -207,6 +273,17 @@ mod tests {
         false
     }
 
+    fn once(
+        _: *mut c_void,
+        _: &[u8],
+        context: &mut NameResolverContext,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        context.exhausted = true;
+        *out = b"127.0.0.9".to_vec();
+        true
+    }
+
     fn lookup(name: &str) -> (bool, Vec<u8>) {
         let mut context = NameResolverContext::default();
         let mut out = Vec::new();
@@ -236,10 +313,27 @@ mod tests {
         assert!(!swr_v1_core_name_resolver_remove(of_kind).is_null());
         assert_eq!(lookup("name1"), (false, Vec::new()));
         assert!(swr_v1_core_name_resolver_remove(of_kind).is_null());
-        // One appended mid-lookup is asked in the same lookup.
+        // One appended mid-lookup is first asked in the next lookup.
         swr_v1_core_name_resolver_add(join, c"join".as_ptr().cast_mut().cast(), 4, true);
-        assert_eq!(lookup("name1"), (true, b"127.0.0.3".to_vec()));
+        assert_eq!(lookup("name1"), (false, Vec::new()));
         assert!(!swr_v1_core_name_resolver_remove(|_, kind| kind == 4).is_null());
+        assert_eq!(lookup("name1"), (true, b"127.0.0.3".to_vec()));
         assert!(!swr_v1_core_name_resolver_remove(|_, kind| kind == 5).is_null());
+        // An exhausted resolver ends its context's lookups of that name while listed.
+        swr_v1_core_name_resolver_add(once, c"once".as_ptr().cast_mut().cast(), 6, true);
+        swr_v1_core_name_resolver_add(answer, c"127.0.0.2".as_ptr().cast_mut().cast(), 2, true);
+        let mut context = NameResolverContext::default();
+        let mut ask = |name: &str| {
+            let mut out = Vec::new();
+            let found = swr_v1_core_name_resolver_resolve(name.as_bytes(), &mut context, &mut out);
+            (found, out)
+        };
+        assert_eq!(ask("name1"), (true, b"127.0.0.9".to_vec()));
+        assert_eq!(ask("name1"), (true, Vec::new()));
+        assert_eq!(ask("other"), (true, b"127.0.0.9".to_vec()));
+        assert_eq!(ask("name1"), (true, b"127.0.0.9".to_vec()));
+        assert!(!swr_v1_core_name_resolver_remove(|_, kind| kind == 6).is_null());
+        assert_eq!(ask("name1"), (true, b"127.0.0.2".to_vec()));
+        assert!(!swr_v1_core_name_resolver_remove(of_kind).is_null());
     }
 }

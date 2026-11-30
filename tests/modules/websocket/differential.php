@@ -116,14 +116,24 @@ foreach ([1, 123, 125] as $length) {
                         if ($opcode === 8) $input->reason = $payload;
                         else $input->data = $payload;
                     }
-                    $packed = Frame::pack($input, $opcode, $flags);
-                    // Since v6.2.4 (c3e746b09) the encoder rejects control payloads over
-                    // 125 bytes; a close frame adds a 2-byte code to its reason.
                     if ($opcode === 8 && $length > 123) {
-                        if ($packed !== '') throw new RuntimeException('Oversized close frame was packed');
-                        $cases[$id] = ['rejected' => true];
+                        $warnings = [];
+                        set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+                            $warnings[] = [$severity, $message];
+                            return true;
+                        });
+                        try {
+                            $packed = Frame::pack($input, $opcode, $flags);
+                        } finally {
+                            restore_error_handler();
+                        }
+                        if ($packed !== '' || $warnings !== [[E_WARNING, 'Swoole\WebSocket\Frame::pack(): the max length of close reason is 123']]) {
+                            throw new RuntimeException('Incorrect oversized close frame result or warning');
+                        }
+                        $cases[$id] = ['rejected' => true, 'warnings' => $warnings];
                         continue;
                     }
+                    $packed = Frame::pack($input, $opcode, $flags);
                     if (ord($packed[0]) !== (0xc0 | $opcode) ||
                         (bool) (ord($packed[1]) & 128) !== (bool) ($flags & 32)) {
                         throw new RuntimeException('Pinned control RSV1/mask/FIN policy changed');
@@ -132,6 +142,23 @@ foreach ([1, 123, 125] as $length) {
                 } catch (Throwable $error) {
                     $errors[$id] = $error::class . ': ' . $error->getMessage();
                 }
+            }
+        }
+    }
+}
+// Received control frames at the limits pack refuses to produce: unfinished ones and
+// payloads either side of 125 bytes, as raw wire bytes.
+foreach ([8, 9, 10] as $opcode) {
+    foreach ([0, 2, 125, 126] as $length) {
+        foreach ([0, 0x80] as $fin) {
+            foreach ([0, 0x80] as $mask) {
+                $payload = substr("\x03\xe8" . str_repeat('r', 124), 0, $length);
+                $wire = chr($fin | $opcode) . ($length < 126 ? chr($mask | $length) : chr($mask | 126) . pack('n', $length))
+                    . ($mask ? "\0\0\0\0" : '') . $payload;
+                $decoded = Frame::unpack($wire);
+                $cases["received-control/$opcode/$length/$fin/$mask"] = $decoded === false ? false
+                    : [$decoded->opcode, $decoded->finish, $decoded->flags, bin2hex($decoded->data ?? ''),
+                        $decoded->code ?? null, $decoded->reason ?? null];
             }
         }
     }

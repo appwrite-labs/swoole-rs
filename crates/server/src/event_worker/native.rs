@@ -4,6 +4,7 @@
 use crate::{DispatchMode, Mode};
 use core::ffi::{c_int, c_long};
 use core::sync::atomic::Ordering::Relaxed;
+use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::process;
 use swoole_rs_corebase::process::pool::PIPE_MASTER;
@@ -14,6 +15,7 @@ use swoole_rs_corebase::reactor::SocketFields;
 use process::methods::{
     ExitStatus, push_stop, set_worker_type, swoole_get_worker_id, swoole_set_worker_id, worker_type,
 };
+use process::task_file::Packed;
 use process::worker_globals::{
     current_worker, with_current, with_globals, worker_global_detach, worker_global_stopped,
 };
@@ -161,9 +163,7 @@ fn accept(serv: view::Server<'_>, worker: Worker<'_>, info: &DataHead, payload: 
         Some(ServerEvent::BufferFull) => callbacks.event(EventSlot::BufferFull, serv, info),
         Some(ServerEvent::BufferEmpty) => callbacks.event(EventSlot::BufferEmpty, serv, info),
         Some(ServerEvent::Finish) => {
-            _ = with_bus(serv, |bus| {
-                bus.with_event(|event| callbacks.task(TaskSlot::Finish, serv, event))
-            });
+            with_bus(serv, |bus| bus.with_event(|event| finish_task(serv, event)));
         }
         Some(ServerEvent::PipeMessage) => {
             _ = with_bus(serv, |bus| {
@@ -244,6 +244,51 @@ fn free_client_cert(serv: view::Server<'_>, info: &DataHead) {
     }
 }
 
+/// `Server::finish_task(result)`: in process mode a result a callback or coroutine of
+/// another process waits for goes to that process, any other to `onFinish` here.
+fn finish_task(serv: view::Server<'_>, result: Packed<'_>) {
+    let (state, config) = (serv.state(), serv.config());
+    let me = process::methods::swoole_get_worker_pid().cast_unsigned();
+    if config.mode_ == Mode::Process && crate::task_result::awaited_by_another(&result.head(), me) {
+        let delay = crate::task_result::expiry_delay(config.max_wait_time.get());
+        let peer = |pid: u32| Some((state.task_result_socket(pid.cast_signed())?, delay));
+        return crate::task_result::forward(result, peer);
+    }
+    _ = state.callbacks.task(TaskSlot::Finish, serv, result);
+}
+
+/// A result a replacement forwarded to this worker: its `onFinish`.
+fn forwarded_task(result: Packed<'_>) {
+    if let Some(serv) = Reactor::current().and_then(Reactor::server) {
+        _ = serv.state().callbacks.task(TaskSlot::Finish, serv, result);
+    }
+}
+
+/// `Server::prepare_task_result_channel()`: a process-mode event worker with task
+/// workers listens for the results its replacement will read. False when it can't.
+fn prepare_task_result_channel(serv: view::Server<'_>) -> bool {
+    let config = serv.config();
+    if config.mode_ != Mode::Process
+        || worker_type() != Some(WorkerType::Event)
+        || config.task_worker_num.get() == 0
+    {
+        return true;
+    }
+    let pid = std::process::id().cast_signed();
+    crate::task_result::listen(serv.state().task_result_socket(pid), forwarded_task)
+}
+
+/// `Server::cleanup_task_result_socket(pid)`: this process's channel closes when
+/// `pid` is its own, and the socket file of `pid` goes.
+pub(crate) fn cleanup_task_result_socket(serv: view::Server<'_>, pid: c_int) {
+    if pid == std::process::id().cast_signed() {
+        crate::task_result::close();
+    }
+    if let Some(path) = serv.state().task_result_socket(pid) {
+        _ = std::fs::remove_file(path);
+    }
+}
+
 /// `Server::worker_start_callback(worker)`.
 pub(crate) fn worker_start_callback(serv: view::Server<'_>, worker: Worker<'_>) {
     let config = serv.config();
@@ -262,6 +307,15 @@ pub(crate) fn worker_start_callback(serv: view::Server<'_>, worker: Worker<'_>) 
     if config.mode_ == Mode::Process {
         // Upstream ignores whether the session list became read-only.
         _ = serv.state().tables_ref().protect_sessions(libc::PROT_READ);
+        if worker_type() == Some(WorkerType::Event) && config.task_worker_num.get() > 0 {
+            // The channel's own exit condition, which a host with tasks of its own
+            // to wait for replaces in its start callback: without one the socket a
+            // draining worker listens on keeps its reactor from ending.
+            swoole_rs_corebase::reactor::swr_v1_event_set_exit_condition(
+                swoole_rs_corebase::reactor::ExitCondition::ServerTask,
+                crate::task_result::drained,
+            );
+        }
     }
     call_worker_start_callback(serv, worker);
 }
@@ -367,6 +421,11 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
     if reactor.handle().wait_exit() {
         return;
     }
+    // The replacement reads this worker's pipe from now on.
+    if !prepare_task_result_channel(serv) {
+        let m = format_args!("failed to prepare task result forwarding during worker shutdown");
+        log::sys_warning(c"Server::stop_async_worker", m);
+    }
     // Separated from the event worker pool.
     worker_global_detach(worker);
     unread_in_bus(serv, reactor, worker_pipe(worker, false));
@@ -430,7 +489,7 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
         swoole_rs_corebase::reactor::Priority::TryExit,
         try_to_exit,
     );
-    let now = swoole_rs_corebase::time_now();
+    let now = swoole_rs_corebase::reactor::steady_ms().c_cast::<i64>();
     with_globals(|globals| globals.exit_time.store(now, Relaxed));
     try_exit(serv, reactor);
 }
@@ -441,6 +500,21 @@ fn try_to_exit() {
     if let Some(serv) = reactor.server() {
         try_exit(serv, reactor);
     }
+}
+
+/// Time left since the worker started stopping. A request which exited directly
+/// starts its budget on the first drain.
+pub(crate) fn exit_timeout(max_wait: u32) -> i32 {
+    let now = swoole_rs_corebase::reactor::steady_ms().c_cast::<i64>();
+    let start = with_globals(|globals| {
+        globals
+            .exit_time
+            .compare_exchange(0, now, Relaxed, Relaxed)
+            .map_or_else(|start| start, |_| now)
+    });
+    (start + i64::from(max_wait) * 1000 - now)
+        .clamp(0, i64::from(i32::MAX))
+        .c_cast()
 }
 
 /// Once the reactor can exit, stop it; meanwhile call `onWorkerExit` once, then wait
@@ -459,11 +533,9 @@ fn try_exit(serv: view::Server<'_>, reactor: Reactor) {
                 _ = with_current(|&worker| callbacks.worker(WorkerSlot::Exit, serv, worker));
                 continue;
             }
-            let exit_time = with_globals(|globals| globals.exit_time.load(Relaxed));
-            let now = swoole_rs_corebase::time_now();
             let max_wait = serv.config().max_wait_time.get();
             let handle = reactor.handle();
-            match super::exit_wait(now, exit_time, max_wait, handle.timeout_msec()) {
+            match super::exit_wait(exit_timeout(max_wait), handle.timeout_msec()) {
                 Wait::Stop => {
                     log::error_log(
                         WARNING,
@@ -638,6 +710,7 @@ pub(crate) fn start_event_worker(serv: view::Server<'_>, worker: Worker<'_>) -> 
     if swoole_rs_corebase::process::pool::bailout_pending() {
         return false;
     }
+    cleanup_task_result_socket(serv, std::process::id().cast_signed());
     drain_worker_pipe(serv);
     swoole_rs_corebase::reactor::swoole_event_free();
     call_worker_stop_callback(serv, worker);

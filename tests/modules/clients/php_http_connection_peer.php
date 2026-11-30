@@ -22,7 +22,8 @@ if($mode==='fragmented'){
 }
 $count=$mode==='reconnect'?2:1;
 for($i=0;$i<$count;++$i){$connection=stream_socket_accept($server,15);check(is_resource($connection),'accept');stream_set_timeout($connection,15);$line=fgets($connection);check(is_string($line)&&str_starts_with($line,'GET /'),'GET request');do{$header=fgets($connection);check(is_string($header),'headers');}while($header!=="\r\n");
- $body=$i===0?'A':'B';$response="HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n".$body;check(fwrite($connection,$response)===strlen($response),'response');
+ $body=$i===0?'A':'B';$response="HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n".$body;// A deferred request is closed unanswered: a response its client never reads would turn the FIN into a reset.
+ if($mode!=='defer')check(fwrite($connection,$response)===strlen($response),'response');
  if($mode==='reconnect'&&$i===0){fclose($connection);echo "first-closed\n";flush();continue;}
  check(fread($connection,1)===''&&feof($connection),'client EOF');fclose($connection);
 }

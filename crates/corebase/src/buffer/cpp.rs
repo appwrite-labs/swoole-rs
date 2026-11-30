@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Compatibility derived from Swoole v6.2.4 src/core/buffer.cc and include/swoole_buffer.h
+// Compatibility derived from Swoole v6.3.0 src/core/buffer.cc and include/swoole_buffer.h
 // (Swoole contributors).
 //! `swoole::Buffer`: the socket record's output queue (one Rust queue handle) and the
 //! member functions Rust calls on it. No C++ calls them, so none is exported.
@@ -67,8 +67,9 @@ impl OutputQueue {
         check(self.with(|queue| queue.append(data)));
     }
 
-    /// `append(iov, iovcnt, offset)` of slices: the bytes of `parts` past `offset`.
-    pub fn append_from(&self, parts: &[impl std::ops::Deref<Target = [u8]>], offset: u64) {
+    /// `append(iov, iovcnt, offset)` of slices: the bytes of `parts` past `offset`, none
+    /// when `offset` is not inside them.
+    pub fn append_from(&self, parts: &[impl std::ops::Deref<Target = [u8]>], offset: i64) {
         check(self.with(|queue| queue.appendv(parts.iter().map(|part| &**part), offset)));
     }
 }
@@ -147,74 +148,270 @@ pub fn new_buffer(chunk_size: u32) -> Box<OutputQueue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::EntryKind;
+    use crate::buffer::{EntryKind, Error};
+    use std::{cell::RefCell, rc::Rc};
 
     /// Runs `body` over a constructed Buffer, then destroys it.
     fn with_buffer(chunk_size: u32, body: impl FnOnce(&OutputQueue)) {
         body(&new_buffer(chunk_size));
     }
 
-    /// Drains the queue as upstream's tests read `front()`: each entry's bytes past its
-    /// cursor, then `pop()`.
+    /// The first entry's bytes, as upstream's tests read `front()`.
+    fn front_bytes(this: &OutputQueue) -> Vec<u8> {
+        this.with(|queue| queue.front_data().to_vec())
+    }
+
+    /// Pops every entry: their bytes, checking the length left after each pop.
     fn drain(this: &OutputQueue) -> Vec<u8> {
         let mut out = Vec::new();
+        let mut remaining = swr_cpp_buffer_length(this);
         while !swr_cpp_buffer_empty(this) {
-            let front = swr_cpp_buffer_typed_front(this);
-            out.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(
-                    front.data.add(front.offset as usize),
-                    (front.length - front.offset) as usize,
-                )
-            });
+            let bytes = front_bytes(this);
+            out.extend_from_slice(&bytes);
+            remaining -= u32::try_from(bytes.len()).unwrap();
             swr_cpp_buffer_pop(this);
+            assert_eq!(swr_cpp_buffer_length(this), remaining);
         }
         out
     }
 
-    /// `swoole_rand(min, max)`, inclusive, from a seeded xorshift.
-    fn rand(state: &mut u64, min: usize, max: usize) -> usize {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        min + usize::try_from(*state % (max - min + 1) as u64).unwrap()
+    /// What upstream's tests call unchanged: a `Buffer(4)` still holding its `"keep"`.
+    fn unchanged(buffer: &OutputQueue) -> bool {
+        swr_cpp_buffer_count(buffer) == 1
+            && swr_cpp_buffer_length(buffer) == 4
+            && front_bytes(buffer) == b"keep"
     }
 
-    /// core-tests/src/memory/buffer.cpp `TEST(buffer, append_iov)`, 64 seeded runs.
-    #[test]
-    fn append_iov() {
-        for seed in 1..=64u64 {
-            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let lengths: Vec<usize> = (0..4).map(|_| rand(&mut state, 99, 4095)).collect();
-            let total_len: usize = lengths.iter().sum();
-            let parts: Vec<Vec<u8>> = lengths
-                .iter()
-                .zip(b"ABCD")
-                .map(|(&n, &c)| vec![c; n])
-                .collect();
-            let mut offset = rand(&mut state, lengths[0] + 1, total_len - 1);
-            with_buffer(1024, |buf| {
-                buf.append_from(&parts, 0);
-                assert_eq!(swr_cpp_buffer_length(buf) as usize, total_len);
-            });
-            with_buffer(1024, |buf_for_offset| {
-                buf_for_offset.append_from(&parts, offset as u64);
-                assert_eq!(
-                    swr_cpp_buffer_length(buf_for_offset) as usize,
-                    total_len - offset
-                );
-                let str = drain(buf_for_offset);
-                let mut indent = 0;
-                for part in &parts {
-                    if offset >= part.len() {
-                        offset -= part.len();
-                        continue;
-                    }
-                    assert_eq!(&str[indent..indent + part.len() - offset], &part[offset..]);
-                    indent += part.len() - offset;
-                    offset = 0;
-                }
-            });
+    /// `append(iov, iovcnt, offset)` where upstream's test catches what it throws.
+    fn try_append_from(buffer: &OutputQueue, parts: &[&[u8]], offset: i64) -> Result<(), Error> {
+        buffer.with(|queue| queue.appendv(parts.iter().copied(), offset))
+    }
+
+    /// `length` bytes of readable address space nothing has touched, so no memory backs
+    /// it yet: input an append must skip or refuse, not copy. Dropping it asserts that
+    /// no page of it was read.
+    struct Untouched(*mut libc::c_void, usize);
+    impl Untouched {
+        fn new(length: usize) -> Self {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+            let start =
+                unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, flags, -1, 0) };
+            assert_ne!(start, libc::MAP_FAILED);
+            Self(start, length)
         }
+        fn bytes(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.0.cast(), self.1) }
+        }
+        /// Pages a read has faulted in: `mincore` counts a page once it is mapped.
+        fn resident(&self) -> usize {
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            let mut pages = vec![0u8; self.1.div_ceil(page)];
+            assert_eq!(
+                unsafe { libc::mincore(self.0, self.1, pages.as_mut_ptr().cast()) },
+                0
+            );
+            pages.iter().filter(|&&state| state & 1 != 0).count()
+        }
+    }
+    impl Drop for Untouched {
+        fn drop(&mut self) {
+            let read = self.resident();
+            assert_eq!(unsafe { libc::munmap(self.0, self.1) }, 0);
+            if !std::thread::panicking() {
+                assert_eq!(read, 0, "the input was read");
+            }
+        }
+    }
+
+    /// The fixture's own check: a read of one byte is what `resident` counts.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no mmap")]
+    fn an_untouched_mapping_counts_the_pages_a_read_faults_in() {
+        // Not dropped: this one is read on purpose.
+        let input = std::mem::ManuallyDrop::new(Untouched::new(1 << 20));
+        assert_eq!(input.resident(), 0);
+        assert_eq!(std::hint::black_box(input.bytes())[4096], 0);
+        assert_eq!(input.resident(), 1);
+    }
+
+    /// `TEST(buffer, append_iov_boundaries_and_chunk_sizes)`.
+    #[test]
+    fn append_iov_boundaries_and_chunk_sizes() {
+        let segments: [&[u8]; 3] = [b"abc", b"d\0e", b"fghi"];
+        let combined = segments.concat();
+        for chunk_size in [0u32, 1, 4, 64] {
+            for offset in [-1i64, 0, 1, 3, 4, 6, 9, 10, 11] {
+                let trace = format!("chunk_size {chunk_size}, offset {offset}");
+                let buffer = new_buffer(chunk_size);
+                buffer.append_from(&segments, offset);
+                let expected = usize::try_from(offset)
+                    .ok()
+                    .and_then(|offset| combined.get(offset..))
+                    .unwrap_or_default();
+                assert_eq!(
+                    swr_cpp_buffer_length(&buffer) as usize,
+                    expected.len(),
+                    "{trace}"
+                );
+                let capacity = if chunk_size == 0 {
+                    combined.len()
+                } else {
+                    chunk_size as usize
+                };
+                let expected_chunks = expected.len().div_ceil(capacity);
+                assert_eq!(swr_cpp_buffer_count(&buffer), expected_chunks, "{trace}");
+                let mut actual = Vec::new();
+                let mut remaining = expected.len();
+                while !swr_cpp_buffer_empty(&buffer) {
+                    let chunk = swr_cpp_buffer_typed_front(&buffer);
+                    assert_eq!(chunk.kind, EntryKind::Data, "{trace}");
+                    assert!(chunk.length > 0, "{trace}");
+                    if chunk_size != 0 {
+                        assert!(chunk.length <= chunk_size, "{trace}");
+                    }
+                    actual.extend_from_slice(&front_bytes(&buffer));
+                    assert!(chunk.length as usize <= remaining, "{trace}");
+                    remaining -= chunk.length as usize;
+                    swr_cpp_buffer_pop(&buffer);
+                    assert_eq!(
+                        swr_cpp_buffer_length(&buffer) as usize,
+                        remaining,
+                        "{trace}"
+                    );
+                }
+                assert_eq!(actual, expected, "{trace}");
+                assert_eq!(remaining, 0, "{trace}");
+                assert_eq!(swr_cpp_buffer_count(&buffer), 0, "{trace}");
+                assert!(swr_cpp_buffer_empty(&buffer), "{trace}");
+            }
+        }
+    }
+
+    /// `TEST(buffer, empty_iov_append_preserves_existing_data)`.
+    #[test]
+    fn empty_iov_append_preserves_existing_data() {
+        let buffer = new_buffer(4);
+        buffer.append(b"keep");
+        let vectors: [&[u8]; 0] = [];
+        buffer.append_from(&vectors, 0);
+        assert_eq!(swr_cpp_buffer_count(&buffer), 1);
+        assert_eq!(swr_cpp_buffer_length(&buffer), 4);
+        assert_eq!(front_bytes(&buffer), b"keep");
+        // `Buffer::empty(buffer)` of a socket's buffer, which may be null.
+        let empty = |buffer: Option<&OutputQueue>| buffer.is_none_or(swr_cpp_buffer_empty);
+        assert!(!empty(Some(&buffer)));
+        assert!(empty(None));
+    }
+
+    /// `TEST(buffer, append_binary_data_and_pop_tracks_remaining_length)`.
+    #[test]
+    fn append_binary_data_and_pop_tracks_remaining_length() {
+        let buffer = new_buffer(3);
+        let data = b"abc\0def";
+        buffer.append(data);
+        buffer.append(b"hi");
+        assert_eq!(swr_cpp_buffer_count(&buffer), 4);
+        assert_eq!(swr_cpp_buffer_length(&buffer) as usize, data.len() + 2);
+        assert_eq!(drain(&buffer), [&data[..], b"hi"].concat());
+    }
+
+    /// `TEST(buffer, pop_and_destruction_release_control_chunks_once)`. A sendfile
+    /// request's drop is its chunk's `destroy`; a CLOSE marker has none to run.
+    #[test]
+    fn pop_and_destruction_release_control_chunks_once() {
+        struct Request(Rc<RefCell<Vec<EntryKind>>>);
+        impl Drop for Request {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(EntryKind::Sendfile);
+            }
+        }
+        let destroyed = Rc::new(RefCell::new(Vec::new()));
+        {
+            let buffer = new_buffer(4);
+            let request = Box::new(Request(Rc::clone(&destroyed)));
+            assert_eq!(buffer.with(|queue| queue.push_file(request)), Ok(()));
+            swr_cpp_buffer_typed_close(&buffer);
+            assert_eq!(swr_cpp_buffer_count(&buffer), 2);
+            assert_eq!(swr_cpp_buffer_length(&buffer), 0);
+            swr_cpp_buffer_pop(&buffer);
+            assert_eq!(*destroyed.borrow(), [EntryKind::Sendfile]);
+            assert_eq!(swr_cpp_buffer_typed_front(&buffer).kind, EntryKind::Close);
+        }
+        assert_eq!(*destroyed.borrow(), [EntryKind::Sendfile]);
+    }
+
+    /// `TEST(buffer, zero_byte_append_throws_without_changing_buffer)`.
+    #[test]
+    fn zero_byte_append_throws_without_changing_buffer() {
+        let buffer = new_buffer(4);
+        buffer.append(b"keep");
+        assert_eq!(buffer.with(|queue| queue.append(&[])), Err(Error::Invalid));
+        assert!(unchanged(&buffer));
+    }
+
+    /// `TEST(buffer, zero_length_iov_entry_is_rejected_before_append)`.
+    #[test]
+    fn zero_length_iov_entry_is_rejected_before_append() {
+        let buffer = new_buffer(4);
+        buffer.append(b"keep");
+        assert_eq!(
+            try_append_from(&buffer, &[b"input", &[]], 0),
+            Err(Error::Invalid)
+        );
+        assert!(unchanged(&buffer));
+    }
+
+    /// `TEST(buffer, length_overflow_is_rejected_before_reading_input)`. No slice is
+    /// `SIZE_MAX` long, so that vector goes to the length check the appends start with.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no mmap")]
+    fn length_overflow_is_rejected_before_reading_input() {
+        let buffer = new_buffer(4);
+        buffer.append(b"keep");
+        let front = swr_cpp_buffer_typed_front(&buffer).data;
+        let input = Untouched::new(u32::MAX as usize);
+
+        assert_eq!(
+            buffer.with(|queue| queue.append(input.bytes())),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            try_append_from(&buffer, &[input.bytes(), b"x"], 0),
+            Err(Error::Overflow)
+        );
+        let queued = swr_cpp_buffer_length(&buffer);
+        assert_eq!(
+            crate::buffer::span(queued, [usize::MAX, 1].into_iter(), 0),
+            Err(Error::Overflow)
+        );
+
+        assert_eq!(swr_cpp_buffer_typed_front(&buffer).data, front);
+        assert!(unchanged(&buffer));
+    }
+
+    /// `TEST(buffer, large_offset_is_checked_before_narrowing)`.
+    #[test]
+    fn large_offset_is_checked_before_narrowing() {
+        let buffer = new_buffer(4);
+        buffer.append_from(&[&b"tail"[..]], i64::MAX);
+        assert!(swr_cpp_buffer_empty(&buffer));
+    }
+
+    /// `TEST(buffer, skipped_prefix_does_not_count_toward_buffer_limit)`.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    #[cfg_attr(miri, ignore = "Miri has no mmap")]
+    fn skipped_prefix_does_not_count_toward_buffer_limit() {
+        let tail = b"tail";
+        let prefix_length = u32::MAX as usize + 64;
+        let prefix = Untouched::new(prefix_length);
+        let buffer = new_buffer(3);
+        buffer.append_from(
+            &[prefix.bytes(), tail],
+            i64::try_from(prefix_length).unwrap(),
+        );
+        assert_eq!(swr_cpp_buffer_length(&buffer) as usize, tail.len());
+        assert_eq!(drain(&buffer), tail);
     }
 
     /// Ported from the `tests/modules/buffer/iovec.cc` fixture: twelve positive offset-0

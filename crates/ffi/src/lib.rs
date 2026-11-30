@@ -84,8 +84,6 @@ pub use swoole_rs_ports as ports;
 #[cfg(feature = "php")]
 pub use swoole_rs_phpserver::*;
 
-pub use swoole_rs_phpstdext as phpstdext;
-
 pub use swoole_rs_phpcollections as phpcollections;
 
 pub use swoole_rs_phpevents as phpevents;
@@ -233,6 +231,7 @@ static FAMILIES: swoole_rs_phpswoole::Families = {
                     swoole_rs_curl::minit,
                 );
             },
+            mshutdown: swoole_rs_phpruntime::mshutdown,
             rshutdown: swoole_rs_phpruntime::rshutdown,
         },
         events: swoole_rs_phpswoole::EventSteps {

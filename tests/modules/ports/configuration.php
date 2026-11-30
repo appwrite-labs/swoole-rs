@@ -14,6 +14,52 @@ $replacement = static function () {};
 $port->on('receive', $initial);
 $port->set(['backlog'=>17]);
 
+if ($case === 'port_property_cycle') {
+    $port->setting = [$server];
+    $weakServer = WeakReference::create($server);
+    $weakPort = WeakReference::create($port);
+    unset($port, $server);
+    gc_collect_cycles();
+    port_require($weakServer->get() === null && $weakPort->get() === null, 'port and server collected');
+    port_observe(['case'=>$case, 'collected'=>true]);
+    return;
+}
+
+if ($case === 'listened_port_cycle') {
+    // Both ports, their callbacks and length functions and the server's callbacks in
+    // one cycle: the collector frees the ports and the server in either order.
+    $second = $server->listen('127.0.0.1', 0, SWOOLE_SOCK_TCP);
+    $callback = function () use ($server, $port, $second) { return 0; };
+    foreach ([$port, $second] as $each) {
+        $each->on('receive', $callback);
+        $each->on('connect', $callback);
+        $each->set(['open_length_check'=>true, 'package_length_func'=>$callback]);
+    }
+    $server->on('workerStart', $callback);
+    $server->on('task', $callback);
+    $weak = array_map(WeakReference::create(...), [$server, $port, $second, $callback]);
+    unset($port, $second, $server, $callback, $each);
+    gc_collect_cycles();
+    port_require(array_filter($weak, static fn ($one) => $one->get() !== null) === [], 'ports, server and callback collected');
+    port_observe(['case'=>$case, 'collected'=>true]);
+    return;
+}
+
+if ($case === 'port_outlives_ports_array') {
+    // The server holds each Port itself: editing the public array frees none, so a
+    // listening port keeps its callbacks.
+    $weakPort = WeakReference::create($port);
+    $server->ports = [];
+    unset($port);
+    gc_collect_cycles();
+    $kept = $weakPort->get();
+    port_require($kept !== null, 'server keeps a port removed from its ports array');
+    port_require($kept->getCallback('receive') === $initial, 'callback still registered');
+    port_require($kept->on('connect', $replacement), 'port still bound to its server');
+    port_observe(['case'=>$case, 'port_kept'=>true, 'callback_retained'=>true]);
+    return;
+}
+
 if (str_starts_with($case, 'fatal_')) {
     register_shutdown_function(static function () use ($port, $initial, $case) {
         $error = error_get_last();
@@ -100,8 +146,7 @@ if ($case === 'convert_eof' || $case === 'convert_length_type') {
             throw new RuntimeException('port conversion sentinel');
         }
     };
-    // Upstream reports the conversion's exception as uncaught, then rejects the
-    // failed (empty) length type as fatal; observe the state at shutdown (#317).
+    // Observe the state at shutdown after the original conversion exception propagates.
     register_shutdown_function(static function () use ($port, $replacement, $value, $case) {
         $error = error_get_last();
         port_observe(['case'=>$case, 'shutdown'=>true, 'error_type'=>$error['type'] ?? null,

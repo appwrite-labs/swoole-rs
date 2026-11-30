@@ -1,8 +1,9 @@
 //! Swoole's coroutine socket streams (`HOOK_TCP` and friends): the
 //! "socket/coroutine" operations, the transport API (connect, bind, listen,
 //! accept, names, send/recv, shutdown), crypto and the SSL context options,
-//! the factory's coroutine branch, `php_swoole_create_stream_from_socket` and
-//! `stream_socket_pair`. The operations tables stay C++
+//! the factory's coroutine branch, `php_swoole_create_stream_from_socket`,
+//! `stream_socket_pair`, and the standard streams PHP opens over a socket
+//! (`HOOK_STDIO`). The operations tables stay C++
 //! (`swoole_runtime_socket_ops`); the socket is reached through `socket`.
 //!
 //! An operation that can run PHP code (a warning's error handler, a progress
@@ -11,6 +12,7 @@
 use crate::socket::{RecvOp, Report, SendOp, Socket, check_reactor, kind, report, x509_read};
 use libc::{c_int, socklen_t};
 use std::{
+    cell::Cell,
     ffi::{CStr, CString},
     io::IoSlice,
     marker::PhantomData,
@@ -18,7 +20,7 @@ use std::{
     ptr::{self, NonNull},
     rc::Rc,
 };
-use swoole_rs_corebase::reactor::{Caught, TimeoutKind};
+use swoole_rs_corebase::reactor::{Caught, Events, TimeoutKind};
 use swoole_rs_corebase::{
     CCast,
     lent::{Fill, ReadVec},
@@ -30,8 +32,9 @@ use swoole_rs_zend::{
     bailout::Bailout,
     contain_with, message, string,
     sys::{
-        PHP_STREAM_FLAG_AVOID_BLOCKING, php_stream, php_stream_xport_crypto_param,
-        php_stream_xport_param, sockaddr, timeval, zend_long, zend_result, zend_string,
+        PHP_STREAM_FLAG_AVOID_BLOCKING, PHP_STREAM_FLAG_SUPPRESS_ERRORS, php_netstream_data_t,
+        php_stream, php_stream_xport_crypto_param, php_stream_xport_param, sockaddr, timeval,
+        zend_long, zend_result, zend_string,
     },
     value::empty_string,
 };
@@ -53,6 +56,10 @@ unsafe extern "C" {
     /// over the one reference nothing else holds, in place of what it held,
     /// which is not released; the stream is marked exposed.
     safe fn swr_zend_stream_to_zval(stream: Fresh, value: &Owned);
+    /// zend-sys frees PHP's record of a marked standard stream, which nothing
+    /// borrows by then, and gives the stream its coroutine operations, with no
+    /// abstract yet: each reads a null one as closed.
+    safe fn swr_zend_stdio_adopt(stream: Stream<'_>);
     /// `fdopen(3)`: a `FILE` over `fd` opened with `mode`, or null.
     safe fn fdopen(fd: c_int, mode: Text<'_>) -> *mut libc::FILE;
     /// `client->ctx = server->ctx`, with a reference of its own when there is
@@ -151,11 +158,62 @@ const AS_FD_FOR_SELECT: c_int = 3;
 /// `E_NOTICE`.
 const E_NOTICE: i32 = swoole_rs_zend::sys::E_NOTICE.cast_signed();
 
-/// A stream's `abstract`: the socket, shared with an operation in flight so a
-/// close while it waits only drops this reference.
+/// A stream's `abstract`: PHP's own record of a socket stream first, so that
+/// PHP's socket operations run over a standard stream this has taken over, then
+/// the socket, shared with an operation in flight so a close while it waits only
+/// drops this reference.
+// `repr(C)`: PHP's `php_netstream_data_t` at offset 0.
+#[repr(C)]
 struct NetStream {
+    /// The logical blocking mode, the timeout and `timed_out`; PHP's operations
+    /// write them too, so each access copies the record.
+    native: Cell<php_netstream_data_t>,
     socket: Rc<Socket>,
-    blocking: std::cell::Cell<bool>,
+}
+
+impl NetStream {
+    /// `NetStream()`: blocking, with the default socket timeout.
+    fn new(socket: Rc<Socket>) -> Self {
+        let timeout = timeval {
+            tv_sec: swr_zend_stream_default_timeout(),
+            tv_usec: 0,
+        };
+        let native = php_netstream_data_t {
+            socket: 0,
+            is_blocked: true.into(),
+            timeout,
+            timeout_event: false.into(),
+            ownsize: 0,
+        };
+        Self {
+            native: Cell::new(native),
+            socket,
+        }
+    }
+
+    fn edit(&self, f: impl FnOnce(&mut php_netstream_data_t)) {
+        let mut native = self.native.get();
+        f(&mut native);
+        self.native.set(native);
+    }
+
+    fn blocking(&self) -> bool {
+        self.native.get().is_blocked != false.into()
+    }
+
+    /// `has_zero_timeout()`.
+    fn zero_timeout(&self) -> bool {
+        zero(&self.native.get().timeout)
+    }
+
+    fn wait_for_io(&self) -> bool {
+        self.blocking() && (!self.zero_timeout() || self.socket.has_ssl())
+    }
+}
+
+/// PHP reads a zero timeout as one immediate attempt.
+const fn zero(time: &timeval) -> bool {
+    time.tv_sec == 0 && time.tv_usec == 0
 }
 
 /// Report a trapped bailout through `flag`; `failed` stands in for the result.
@@ -245,10 +303,7 @@ fn alloc(
     }
     if let Some(fresh) = &stream {
         // The stream owns its NetStream from here until its close takes it back.
-        let net = Box::into_raw(Box::new(NetStream {
-            socket,
-            blocking: std::cell::Cell::new(true),
-        }));
+        let net = Box::into_raw(Box::new(NetStream::new(socket)));
         fresh
             .stream()
             .fields(|stream| stream.abstract_ = net.cast());
@@ -271,6 +326,12 @@ fn set_eof(stream: Stream<'_>) {
 /// The seconds of a `timeval`, as Swoole's `set_timeout(timeval *)`.
 fn seconds(time: &timeval) -> f64 {
     swoole_rs_hooks::timeval(time.tv_sec.c_cast::<f64>(), time.tv_usec.c_cast::<f64>())
+}
+
+/// The socket's timeout for a stream's: none for a zero one, which PHP's streams
+/// read as an immediate attempt and Swoole's socket as its default.
+fn socket_timeout(time: &timeval) -> f64 {
+    if zero(time) { -1.0 } else { seconds(time) }
 }
 
 /// A copy of the stream's context option, if set.
@@ -299,14 +360,18 @@ fn c_str(bytes: &[u8]) -> &[u8] {
 /// `param` wants it.
 fn parse_address(name: &[u8], param: &mut php_stream_xport_param) -> Option<(CString, i32)> {
     use swoole_rs_hooks::address::{AddressError, parse};
+    if name.contains(&0) {
+        set_error(param, b"The hostname must not contain null bytes");
+        return None;
+    }
     match parse(name) {
-        Ok((host, port)) => Some((CString::new(c_str(host)).unwrap_or_default(), port)),
+        Ok((host, port)) => Some((CString::new(host).ok()?, port)),
         Err(error) => {
             let what = match error {
                 AddressError::Ipv6 => "IPv6 address",
                 AddressError::Address => "address",
             };
-            let name = String::from_utf8_lossy(c_str(name));
+            let name = String::from_utf8_lossy(name);
             set_error(
                 param,
                 format!("Failed to parse {what} \"{name}\"").as_bytes(),
@@ -340,36 +405,40 @@ fn write(stream: Stream<'_>, data: &[u8]) -> Result<isize, Bailout> {
     let Some(net) = stream.net() else {
         return Ok(-1);
     };
-    let (socket, blocking) = (Rc::clone(&net.socket), net.blocking.get());
+    let (socket, blocking) = (Rc::clone(&net.socket), net.blocking());
     let count = data.len();
     if !vm_active() {
         return Ok(socket
             .send(SendOp::Sync, data)
             .map_or(-1, usize::cast_signed));
     }
-    let mut written = if blocking {
-        socket
-            .send(SendOp::All, data)
-            .map_or(-1, usize::cast_signed)
+    let sent = if net.wait_for_io() {
+        socket.send(SendOp::All, data)
     } else {
-        let written = socket
-            .send(SendOp::Once, data)
-            .map_or(-1, usize::cast_signed);
-        socket.set_error(errno());
-        written
+        write_once(&socket, data, blocking)
     };
-    if written < 0 || written.unsigned_abs() != count {
-        // the caller does not loop on send, and a partial count is meaningless
+    let mut written = sent.map_or(-1, usize::cast_signed);
+    // PHP retries a positive short write. A canceled blocking send must stop that retry.
+    if blocking
+        && written > 0
+        && written.unsigned_abs() < count
+        && socket.error() == libc::ECANCELED
+    {
         written = -1;
+    }
+    if written < 0 {
         let code = socket.error();
         if code != libc::ETIMEDOUT {
             if socket.catch_error(code) == Some(Caught::Wait) {
                 written = 0;
             } else {
-                let reason = socket.message().unwrap_or_default();
-                let reason = reason.to_string_lossy();
-                let message = message!("Send of {count} bytes failed with errno={code} {reason}");
-                report(Report::Docref, E_NOTICE, message.as_cstr())?;
+                if stream.fields(|s| s.flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS == 0) {
+                    let reason = socket.message().unwrap_or_default();
+                    let reason = reason.to_string_lossy();
+                    let message =
+                        message!("Send of {count} bytes failed with errno={code} {reason}");
+                    report(Report::Docref, E_NOTICE, message.as_cstr())?;
+                }
                 set_eof(stream);
             }
         }
@@ -380,6 +449,33 @@ fn write(stream: Stream<'_>, data: &[u8]) -> Result<isize, Bailout> {
         }
     }
     Ok(written)
+}
+
+/// A blocking stream with a zero timeout may retry only while its fd is writable.
+fn write_once(socket: &Socket, data: &[u8], blocking: bool) -> Option<usize> {
+    loop {
+        if let Some(written) = socket.send(SendOp::Once, data) {
+            socket.set_error(0);
+            return Some(written);
+        }
+        let code = errno();
+        if !blocking || socket.catch_error(code) != Some(Caught::Wait) {
+            socket.set_error(code);
+            return None;
+        }
+        let mut fd = [libc::pollfd {
+            fd: socket.fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        }];
+        match swoole_rs_corebase::sys::poll(&mut fd, 0) {
+            Ok(0) => socket.set_error(libc::ETIMEDOUT),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => socket.set_error(error.raw_os_error().unwrap_or(libc::EIO)),
+        }
+        return None;
+    }
 }
 
 swoole_rs_zend::exports! {
@@ -395,13 +491,14 @@ fn read(stream: Stream<'_>, out: &mut [MaybeUninit<u8>]) -> Result<isize, Bailou
     let Some(net) = stream.net() else {
         return Ok(-1);
     };
-    let (socket, blocking) = (Rc::clone(&net.socket), net.blocking.get());
+    let socket = Rc::clone(&net.socket);
     if !vm_active() {
         return Ok(socket
             .recv(RecvOp::Sync, out)
             .map_or(-1, usize::cast_signed));
     }
-    let mut read = if blocking && !stream.fields(|stream| swr_zend_stream_buffered(stream)) {
+    let mut read = if net.wait_for_io() && !stream.fields(|stream| swr_zend_stream_buffered(stream))
+    {
         socket
             .recv(RecvOp::Recv, out)
             .map_or(-1, usize::cast_signed)
@@ -409,7 +506,7 @@ fn read(stream: Stream<'_>, out: &mut [MaybeUninit<u8>]) -> Result<isize, Bailou
         let read = socket
             .recv(RecvOp::Once, out)
             .map_or(-1, usize::cast_signed);
-        socket.set_error(errno());
+        socket.set_error(if read < 0 { errno() } else { 0 });
         read
     };
     if read > 0 {
@@ -428,10 +525,11 @@ fn read(stream: Stream<'_>, out: &mut [MaybeUninit<u8>]) -> Result<isize, Bailou
 }
 
 swoole_rs_zend::exports! {
-/// The stream's `close`: the socket closes now and is freed once no
-/// operation holds it. PHP expects SUCCESS or FAILURE.
+/// The stream's `close`: the socket closes now, or without `close_handle` lets
+/// its descriptor go, and is freed once no operation holds it. PHP expects
+/// SUCCESS or FAILURE.
 #[unsafe(no_mangle)]
-extern "C" fn swr_v1_phpruntime_socket_close(stream: Stream<'_>, _close_handle: c_int) -> zend_result {
+extern "C" fn swr_v1_phpruntime_socket_close(stream: Stream<'_>, close_handle: c_int) -> zend_result {
     // Detach first, so reentrant PHP cannot reach this stream owner again.
     let net: *mut NetStream = stream
         .fields(|stream| mem::replace(&mut stream.abstract_, ptr::null_mut()))
@@ -440,13 +538,156 @@ extern "C" fn swr_v1_phpruntime_socket_close(stream: Stream<'_>, _close_handle: 
         // SAFETY: the php_stream's NetStream (see `Stream`), detached above, so
         // this takes its unique owner back.
         let net = unsafe { Box::from_raw(net) };
-        let result = net.socket.close();
+        // PHP keeps the CLI's standard descriptors open through resource shutdown.
+        let result = if close_handle == 0 {
+            net.socket.release_fd()
+        } else {
+            net.socket.close().map(|_| ())
+        };
         drop(net);
         result.map_err(Bailout::defer).is_ok()
     };
     // This is a native callback boundary: the Box/Rc owners have already dropped.
     status(closed)
 }
+}
+
+/// How a standard stream's read or write runs.
+enum Standard<'n> {
+    /// PHP's own operation: the hook is off, no coroutine runs, or the timeout is zero.
+    Native,
+    /// The stream could not become a coroutine stream.
+    Failed,
+    Coroutine(&'n NetStream),
+}
+
+/// `socket_stdio_use_coroutine` and `socket_stdio_get_socket` for `event`: a stream
+/// still `marked` with PHP's record becomes a coroutine stream on its first
+/// coroutine I/O, and no two coroutines share an event.
+fn standard<'n>(
+    stream: Stream<'_>,
+    marked: Option<&php_netstream_data_t>,
+    event: Events,
+) -> Standard<'n> {
+    // A marked stream's abstract is PHP's record, not a `NetStream`.
+    let net = if marked.is_some() { None } else { stream.net() };
+    let Some(record) = marked.copied().or_else(|| Some(net?.native.get())) else {
+        return Standard::Native;
+    };
+    if !crate::hooked(crate::flags::STDIO) || !crate::in_coroutine() || zero(&record.timeout) {
+        if let Some(net) = net {
+            net.socket.co().check_bound(event);
+        }
+        return Standard::Native;
+    }
+    let Some(net) = net.or_else(|| convert(stream, record)) else {
+        return Standard::Failed;
+    };
+    net.socket.co().check_bound(event);
+    Standard::Coroutine(net)
+}
+
+/// A marked stream becomes a coroutine stream over the same descriptor, which is
+/// non-blocking from here on, as the reactor needs: the logical mode stays in `record`.
+fn convert<'n>(stream: Stream<'_>, record: php_netstream_data_t) -> Option<&'n NetStream> {
+    let socket = Socket::wrap(record.socket)?;
+    socket.set_timeout(seconds(&record.timeout), TimeoutKind::RDWR);
+    swr_zend_stdio_adopt(stream);
+    // The stream owns its NetStream from here until its close takes it back.
+    let net = Box::into_raw(Box::new(NetStream {
+        native: Cell::new(record),
+        socket: Rc::new(socket),
+    }));
+    stream.fields(|stream| stream.abstract_ = net.cast());
+    stream.net()
+}
+
+swoole_rs_zend::exports! {
+/// A standard stream's `read` (`socket_stdio_read`), its result in `done`; false
+/// for PHP's own read to run.
+#[unsafe(no_mangle)]
+extern "C" fn swr_v1_phpruntime_stdio_read(
+    stream: Stream<'_>,
+    marked: Option<&php_netstream_data_t>,
+    out: ReadVec<'_>,
+    done: &mut isize,
+) -> bool {
+    let mut out = out;
+    *done = match standard(stream, marked, Events::READ) {
+        Standard::Native => return false,
+        Standard::Failed => -1,
+        Standard::Coroutine(net) => {
+            let socket = Rc::clone(&net.socket);
+            net.edit(|native| native.timeout_event = false.into());
+            let count = raise(read(stream, out.fill().slots()), -1);
+            // A close while it waited took the record.
+            if let Some(net) = stream.net() {
+                let timed_out = count < 0 && socket.error() == libc::ETIMEDOUT;
+                net.edit(|native| native.timeout_event = timed_out.into());
+            }
+            count
+        }
+    };
+    true
+}
+}
+
+swoole_rs_zend::exports! {
+/// A standard stream's `write` (`socket_stdio_write`), as its read.
+#[unsafe(no_mangle)]
+extern "C" fn swr_v1_phpruntime_stdio_write(
+    stream: Stream<'_>,
+    marked: Option<&php_netstream_data_t>,
+    data: IoSlice<'_>,
+    done: &mut isize,
+) -> bool {
+    *done = match standard(stream, marked, Events::WRITE) {
+        Standard::Native => return false,
+        Standard::Failed => -1,
+        Standard::Coroutine(net) => {
+            let socket = Rc::clone(&net.socket);
+            net.edit(|native| native.timeout_event = false.into());
+            let count = raise(write(stream, &data), -1);
+            if let Some(net) = stream.net() {
+                let timed_out = net.blocking() && socket.error() == libc::ETIMEDOUT;
+                net.edit(|native| native.timeout_event = timed_out.into());
+            }
+            count
+        }
+    };
+    true
+}
+}
+
+/// A coroutine standard stream's `set_option` (`socket_stdio_set_option`): the
+/// logical blocking mode, which leaves the descriptor non-blocking (true), and the
+/// socket's timeout; PHP's own operation, over the record, does the rest (false).
+#[unsafe(no_mangle)]
+extern "C" fn swr_v1_phpruntime_stdio_option(
+    stream: Stream<'_>,
+    option: c_int,
+    value: c_int,
+    time: Option<&timeval>,
+) -> bool {
+    let Some(net) = stream.net() else {
+        return false;
+    };
+    if option == option::BLOCKING {
+        net.edit(|native| native.is_blocked = (value != 0).into());
+        return true;
+    }
+    if let Some(time) = time {
+        net.edit(|native| native.timeout = *time);
+        net.socket
+            .set_timeout(socket_timeout(time), TimeoutKind::RDWR);
+    }
+    false
+}
+
+/// Whether `HOOK_STDIO` is on, for zend-sys's "php" wrapper opener.
+#[unsafe(no_mangle)]
+extern "C" fn swr_v1_phpruntime_stdio_hooked() -> bool {
+    crate::hooked(crate::flags::STDIO)
 }
 
 /// Coroutine sockets have no write buffer to flush.
@@ -570,7 +811,7 @@ extern "C" fn swr_v1_phpruntime_socket_option(
         return false;
     };
     if option == option::BLOCKING {
-        net.blocking.set(value != 0);
+        net.edit(|native| native.is_blocked = (value != 0).into());
         return true;
     }
     let socket = Rc::clone(&net.socket);
@@ -578,11 +819,12 @@ extern "C" fn swr_v1_phpruntime_socket_option(
         return socket.check_liveness();
     }
     if let Some(data) = data {
-        meta_data(stream, &socket, data);
+        meta_data(stream, &socket, net.blocking(), data);
     }
     if let Some(time) = timeout {
-        // PHP socket streams share this timeout between reads and writes
-        socket.set_timeout(seconds(time), TimeoutKind::RDWR);
+        net.edit(|native| native.timeout = *time);
+        socket.set_error(0);
+        socket.set_timeout(socket_timeout(time), TimeoutKind::RDWR);
     }
     let Some(param) = crypto else {
         return true;
@@ -605,7 +847,7 @@ extern "C" fn swr_v1_phpruntime_socket_option(
 
 /// `PHP_STREAM_OPTION_META_DATA_API`: the TLS session, `timed_out`, `eof`
 /// and `blocked`.
-fn meta_data(stream: Stream<'_>, socket: &Socket, data: &mut ArrayMut) {
+fn meta_data(stream: Stream<'_>, socket: &Socket, blocking: bool, data: &mut ArrayMut) {
     if let Some(session) = socket.ssl_session() {
         let protocol: &[u8] = match session.version {
             0x304 => b"TLSv1.3",
@@ -624,7 +866,7 @@ fn meta_data(stream: Stream<'_>, socket: &Socket, data: &mut ArrayMut) {
     }
     data.insert_bool(b"timed_out", socket.error() == libc::ETIMEDOUT);
     data.insert_bool(b"eof", stream.fields(|stream| stream.eof()) != 0);
-    data.insert_bool(b"blocked", true);
+    data.insert_bool(b"blocked", blocking);
 }
 
 /// `PHP_STREAM_OPTION_XPORT_API`.
@@ -674,10 +916,7 @@ fn xport_api(stream: Stream<'_>, socket: &Socket, xport: Xport<'_>) -> Result<()
             p.outputs.returncode = code;
         }
         xport::GET_PEER_NAME => {
-            let mut unwanted = 0;
-            let (textaddr, addr, addrlen) = name_slots(p, &mut unwanted);
-            let code = php_network_get_peer_name(socket.fd(), textaddr, addr, addrlen);
-            p.outputs.returncode = code;
+            p.outputs.returncode = peer_name(socket.fd(), p);
         }
         xport::SEND => {
             if p.inputs.flags & STREAM_OOB == STREAM_OOB {
@@ -717,7 +956,7 @@ fn xport_api(stream: Stream<'_>, socket: &Socket, xport: Xport<'_>) -> Result<()
                 .get(p.how() as usize)
                 .copied()
                 .unwrap_or(libc::SHUT_RDWR);
-            p.outputs.returncode = socket.shutdown(how).into();
+            p.outputs.returncode = status(socket.shutdown(how));
         }
         _ => {}
     }
@@ -841,23 +1080,26 @@ fn accept(
         }
         return Ok(false);
     };
-    // The peer's name, as upstream reports it: from an empty address.
-    let peer = SocketAddress::default();
-    populate_name(param, &peer.addr, SocketAddress::CAPACITY);
+    if param.want_textaddr() != 0 || param.want_addr() != 0 {
+        peer_name(client.fd(), param);
+    }
     if nodelay {
         client.set_nodelay(1);
     }
-    let connection = alloc(Rc::new(client), None, false)?;
-    if let Some(connection) = &connection {
-        // The new stream, which names no context yet, counts its reference.
-        connection.stream().fields(|client| {
-            stream.fields(|server| {
-                swr_zend_stream_share_context(client, server);
-            });
-        });
-    }
-    param.outputs.client = connection.map_or(ptr::null_mut(), Fresh::into_ptr);
+    let Some(connection) = alloc(Rc::new(client), None, false)? else {
+        return Ok(false);
+    };
+    connection.stream().fields(|client| {
+        stream.fields(|server| swr_zend_stream_share_context(client, server));
+    });
+    param.outputs.client = connection.into_ptr();
     Ok(true)
+}
+
+fn peer_name(fd: c_int, param: &mut php_stream_xport_param) -> c_int {
+    let mut unwanted = 0;
+    let (textaddr, addr, addrlen) = name_slots(param, &mut unwanted);
+    php_network_get_peer_name(fd, textaddr, addr, addrlen)
 }
 
 /// The output slots of the names the transport parameter wants: `textaddr` and
@@ -922,17 +1164,53 @@ fn enable_crypto(stream: Stream<'_>, socket: &Socket, activate: bool) -> Result<
     let context = stream.context();
     if activate && !socket.ssl_available() {
         socket.enable_ssl();
-        if !ssl_set_options(socket, context)? || !socket.ssl_handshake() {
+        if !ssl_set_options(socket, context, true)? || !socket.ssl_handshake() {
             return Ok(false);
         }
     } else if !activate && socket.ssl_available() && socket.has_ssl() {
         socket.ssl_close();
         return Ok(false);
     }
+    if activate
+        && socket.ssl_available()
+        && let Some(expected) = context_option(stream, c"ssl", c"peer_fingerprint")
+        && !fingerprint_matches(socket, &expected)
+    {
+        socket.set_error(swoole_rs_error::ErrorCode::SW_ERROR_SSL_VERIFY_FAILED as c_int);
+        report(Report::Docref, E_WARNING, c"peer_fingerprint match failure")?;
+        return Ok(false);
+    }
     Ok(!(context.is_some()
         && socket.ssl_available()
         && option_true(stream, c"ssl", c"capture_peer_cert")
         && !capture_peer_certs(stream, socket)?))
+}
+
+fn fingerprint_matches(socket: &Socket, expected: &Value) -> bool {
+    let Some(cert) = socket
+        .co()
+        .with_network(swoole_rs_corebase::tls::upstream::ssl_get_peer_certificate)
+        .flatten()
+    else {
+        return false;
+    };
+    if let Some(hex) = expected.bytes() {
+        let algorithm = match hex.len() {
+            32 => c"md5",
+            40 => c"sha1",
+            _ => return false,
+        };
+        return cert.matches_fingerprint(algorithm, hex);
+    }
+    expected.array().is_some_and(|list| {
+        list.count() > 0
+            && list.entries().all(|(key, value)| {
+                let (Some(key), Some(hex)) = (key, value.bytes()) else {
+                    return false;
+                };
+                CString::new(key).is_ok_and(|algorithm| cert.matches_fingerprint(&algorithm, hex))
+            })
+    })
 }
 
 /// `php_openssl_capture_peer_certs`: the `peer_certificate` (and with
@@ -985,17 +1263,27 @@ const SSL_ALIASES: [(&str, &str); 10] = [
 
 /// `socket_ssl_set_options`: an encrypted socket takes the context's `ssl`
 /// options; false if Swoole refuses them.
-fn ssl_set_options(socket: &Socket, context: Option<StreamContext<'_>>) -> Result<bool, Bailout> {
+fn ssl_set_options(
+    socket: &Socket,
+    context: Option<StreamContext<'_>>,
+    is_client: bool,
+) -> Result<bool, Bailout> {
     // `php_swoole_array_get_value_ex`: present and not null.
     let ssl = context
         .and_then(StreamContext::options)
         .and_then(|options| options.get(b"ssl")?.array());
-    let Some(ssl) = ssl.filter(|_| socket.ssl_enabled()) else {
+    if !socket.ssl_enabled() || (ssl.is_none() && !is_client) {
         return Ok(true);
-    };
+    }
     let mut aliases = OwnedArray::default();
+    if is_client {
+        aliases.insert(b"ssl_verify_peer", Owned::bool(true));
+    }
     for (name, alias) in SSL_ALIASES {
-        if let Some(value) = ssl.get(name.as_bytes()) {
+        if let Some(value) = ssl
+            .and_then(|options| options.get(name.as_bytes()))
+            .filter(|value| !value.is_null())
+        {
             aliases.insert(alias.as_bytes(), value.copy());
         }
     }
@@ -1013,6 +1301,7 @@ pub(crate) type FactoryBody = extern "C" fn(
     name: Text<'_>,
     persistent: Option<Text<'_>>,
     context: Option<StreamContext<'_>>,
+    is_client: bool,
     bailed: &mut bool,
     original: &mut Option<crate::transport::Factory>,
 ) -> *mut php_stream;
@@ -1027,6 +1316,7 @@ pub(crate) extern "C" fn transport_factory_body(
     name: Text<'_>,
     persistent: Option<Text<'_>>,
     context: Option<StreamContext<'_>>,
+    is_client: bool,
     flag: &mut bool,
     original: &mut Option<crate::transport::Factory>,
 ) -> *mut php_stream {
@@ -1065,7 +1355,7 @@ pub(crate) extern "C" fn transport_factory_body(
             else {
                 return Ok(ptr::null_mut());
             };
-            if !ssl_set_options(&socket, context)? {
+            if !ssl_set_options(&socket, context, is_client)? {
                 drop(socket);
                 if swr_zend_try_stream_close(stream) != 0 {
                     return Err(Bailout);
@@ -1140,6 +1430,25 @@ fn stream_from_socket(
     Ok(stream)
 }
 
+/// Create a PHP stream resource that takes ownership of the supplied socket fd.
+///
+/// # Errors
+/// Allocating the PHP stream bailed out.
+pub fn socket_resource(
+    fd: c_int,
+    domain: c_int,
+    kind: c_int,
+    protocol: c_int,
+) -> Result<Option<Owned>, Bailout> {
+    Ok(
+        stream_from_socket(fd, domain, kind, protocol)?.map(|stream| {
+            let resource = Owned::default();
+            swr_zend_stream_to_zval(stream, &resource);
+            resource
+        }),
+    )
+}
+
 swoole_rs_zend::handlers! {
     zif_swoole_stream_socket_pair => stream_socket_pair;
 }
@@ -1173,9 +1482,7 @@ fn socket_pair(call: &Call) -> Result<(), Bailout> {
     check_reactor();
     let mut streams = OwnedArray::default();
     for fd in pair {
-        if let Some(stream) = stream_from_socket(fd, domain, kind, protocol)? {
-            let resource = Owned::default();
-            swr_zend_stream_to_zval(stream, &resource);
+        if let Some(resource) = socket_resource(fd, domain, kind, protocol)? {
             streams.push(resource);
         }
     }

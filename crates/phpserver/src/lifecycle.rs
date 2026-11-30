@@ -6,6 +6,7 @@
 use crate::{
     callable::Callable,
     server::{SERVER, fatal, running, server},
+    settings::{Stop, invalid_setting},
 };
 use std::{
     cell::{Cell, OnceCell},
@@ -175,7 +176,9 @@ fn kind(object: ServerObject<'_>) -> Kind {
 /// may bail out.
 fn start_server(serv: view::Server<'_>) -> Result<bool, bailout::Bailout> {
     let mut started = false;
-    swoole_rs_zend::contain_with(|| started = server_methods::start(serv))?;
+    swoole_rs_phpprocess::with_php_server_loop(|| {
+        swoole_rs_zend::contain_with(|| started = server_methods::start(serv))
+    })?;
     Ok(started)
 }
 
@@ -230,37 +233,39 @@ const fn no_callbacks() -> Callbacks {
     [const { Cell::new(None) }; CALLBACKS]
 }
 
-/// What upstream's `ServerProperty` held, but for the callbacks.
-pub(crate) struct Property {
-    /// The Port objects, each held by a reference of its own.
-    ports: Vec<Owned>,
-    /// `addCommand`'s callables.
-    commands: Vec<Callable>,
-    send_waiters: SendWaiters,
-    /// `addProcess`'s processes, copies holding a reference. User worker `id`
-    /// runs the one at `id - worker_num - task_worker_num`: the server numbers
-    /// the workers it adds in order and refuses every add once it is created,
-    /// so a failed add's copy comes after all of theirs.
-    user_processes: Vec<Owned>,
-    /// Pending tasks' callbacks and waiting coroutines.
-    tasks: crate::task::Pending,
+/// What the cycle collector is told the object holds (`server_get_gc`): the
+/// server-level callbacks; the Port objects, each held by a reference of its own;
+/// `addProcess`'s processes, copies holding a reference; and `addCommand`'s
+/// callables. User worker `id` runs the process at `id - worker_num -
+/// task_worker_num`: the server numbers the workers it adds in order and refuses
+/// every add once it is created, so a failed add's copy comes after all of theirs.
+/// The `dispatch_func` callable stays unreported, which only keeps a cycle through it.
+type Holds = (
+    Callbacks,
+    Cell<Vec<Owned>>,
+    Cell<Vec<Owned>>,
+    Cell<Vec<Callable>>,
+);
+
+/// Nothing held: a constant, so that no step of building it can unwind and drop
+/// the rest, which would link Zend's destructors into tests that have no PHP.
+const fn holds_nothing() -> Holds {
+    const {
+        (
+            no_callbacks(),
+            Cell::new(Vec::new()),
+            Cell::new(Vec::new()),
+            Cell::new(Vec::new()),
+        )
+    }
 }
 
-impl Default for Property {
-    /// The fields whose drops reach Zend are constants, built after every call
-    /// that could unwind: nothing drops them on the way, which would link Zend's
-    /// destructors into tests that have no PHP.
-    fn default() -> Self {
-        Self {
-            send_waiters: SendWaiters::default(),
-            // Before the constants: its maps' hashers may unwind, and nothing whose
-            // drop reaches Zend is built yet.
-            tasks: crate::task::Pending::default(),
-            ports: const { Vec::new() },
-            commands: const { Vec::new() },
-            user_processes: const { Vec::new() },
-        }
-    }
+/// What else upstream's `ServerProperty` held.
+#[derive(Default)]
+pub(crate) struct Property {
+    send_waiters: SendWaiters,
+    /// Pending tasks' callbacks and waiting coroutines.
+    tasks: crate::task::Pending,
 }
 
 /// Fact `id` of `serv`: from its records, or the PHP layer's for what only it knows.
@@ -310,9 +315,9 @@ pub(crate) struct ServerData {
     /// Boxed, so a take moves a pointer and leaves `None`, not a default
     /// `Property`.
     property: Cell<Option<Box<Property>>>,
-    /// Server-level callbacks by type, out of the property so that every
-    /// event's lookup moves one slot.
-    callbacks: Callbacks,
+    /// Each callback in a slot of its own, so that every event's lookup moves
+    /// one; each list taken out and put back as the property is.
+    held: Holds,
     init_arguments: Cell<Owned>,
     /// What `instance::set_server_object` marked the object with when it became
     /// its thread's running one; 0 for an object that never was.
@@ -320,6 +325,9 @@ pub(crate) struct ServerData {
 }
 
 impl Custom for ServerData {
+    /// `server_get_gc`.
+    const HELD: Option<fn(&Self) -> &dyn swoole_rs_zend::Held> = Some(|data| &data.held);
+
     fn class() -> &'static CustomClass<Self> {
         &SERVER
     }
@@ -329,7 +337,7 @@ impl Custom for ServerData {
         Self {
             serv: OnceCell::new(),
             property: Cell::new(Some(Box::default())),
-            callbacks: no_callbacks(),
+            held: holds_nothing(),
             init_arguments: Cell::new(Owned::null()),
             mark: Cell::new(0),
         }
@@ -345,6 +353,15 @@ impl Custom for ServerData {
         if last {
             self.release();
         }
+    }
+
+    /// `php_swoole_server_free_object`'s releases, when [`Custom::destruct`] left
+    /// them (it is skipped for an object PHP never destructs), before Zend
+    /// releases the object's properties. The object is no longer the running one,
+    /// so the callbacks this runs find none.
+    fn free(&self, _: swoole_rs_zend::FreeProperties<'_>) {
+        crate::instance::forget(self.mark.get());
+        self.release();
     }
 }
 
@@ -448,14 +465,14 @@ impl<'a> ServerObject<'a> {
 
     /// `get_callback(kind)`: the callable, a reference the call holds, or none.
     fn callback(self, kind: ServerCallback) -> Option<Callable> {
-        let slot = self.data.callbacks.get(kind as usize)?;
+        let slot = self.data.callbacks().get(kind as usize)?;
         slot.with_taken(|callable| callable.clone())
     }
 
     /// `on()`'s server-level callback: replace callback `kind` with `callable`;
     /// false if it is not callable, or once the old one's destructor bails out.
     pub(crate) fn set_callback(self, kind: ServerCallback, callable: &Value) -> bool {
-        let Some(slot) = self.data.callbacks.get(kind as usize) else {
+        let Some(slot) = self.data.callbacks().get(kind as usize) else {
             return false;
         };
         // Each callable drops out of its slot: its destructor may call on() again.
@@ -466,25 +483,27 @@ impl<'a> ServerObject<'a> {
         let Some(callable) = crate::callable::create(callable) else {
             return false;
         };
-        crate::callable::install(slot, callable);
+        crate::callable::install(|callable| slot.replace(callable), callable);
         true
     }
 
     /// The Port object at `index` (`property->ports.at(index)`), with a
     /// reference of its own; undefined for none.
     pub(crate) fn port(self, index: usize) -> Owned {
-        self.property(|p| p.ports.get(index).map(|port| port.copy()))
-            .unwrap_or_default()
+        let port = |ports: &mut Vec<Owned>| ports.get(index).map(|port| port.copy());
+        self.data.ports().with_taken(port).unwrap_or_default()
     }
 
     /// The Port objects, each with a reference of its own.
     fn ports(self) -> Vec<Owned> {
-        self.property(|p| p.ports.iter().map(|port| port.copy()).collect())
+        let copies = |ports: &mut Vec<Owned>| ports.iter().map(|port| port.copy()).collect();
+        self.data.ports().with_taken(copies)
     }
 
     /// The user process at `index`, with a reference of its own.
     pub(crate) fn user_process(self, index: usize) -> Option<Owned> {
-        self.property(|p| p.user_processes.get(index).map(|process| process.copy()))
+        let process = |all: &mut Vec<Owned>| all.get(index).map(|process| process.copy());
+        self.data.processes().with_taken(process)
     }
 }
 
@@ -502,6 +521,21 @@ pub(crate) fn owns_shared() -> bool {
 }
 
 impl ServerData {
+    /// The server-level callbacks' slots.
+    fn callbacks(&self) -> &Callbacks {
+        &self.held.0
+    }
+
+    /// The Port objects, taken out and put back around each access.
+    fn ports(&self) -> &Cell<Vec<Owned>> {
+        &self.held.1
+    }
+
+    /// `addProcess`'s processes, taken out and put back around each access.
+    fn processes(&self) -> &Cell<Vec<Owned>> {
+        &self.held.2
+    }
+
     /// `f` over the property, taken out and put back: `f` neither yields nor
     /// runs PHP code, and what it removes is released after it is put back.
     fn property<R>(&self, f: impl FnOnce(&mut Property) -> R) -> R {
@@ -523,33 +557,27 @@ impl ServerData {
             let dispatch = server.config().private_data_3.replace(None);
             bailout::defer(crate::dispatch::release_dispatch_func(dispatch));
         }
-        let callbacks = self.callbacks.each_ref().map(Cell::take);
-        drop(callbacks);
+        let (callbacks, ports, processes, commands) = &self.held;
+        drop(callbacks.each_ref().map(Cell::take));
         // `sw_zval_free`: each copy's reference goes.
-        let processes = self.property(|p| std::mem::take(&mut p.user_processes));
-        drop(processes);
-        let ports = self.property(|p| std::mem::take(&mut p.ports));
-        for port in ports {
+        drop(processes.take());
+        for port in ports.take() {
             crate::port::release(&port);
         }
-        let commands = self.property(|p| std::mem::take(&mut p.commands));
-        drop(commands);
+        drop(commands.take());
     }
 }
 
 impl Drop for ServerData {
-    /// The rest of `php_swoole_server_free_object`, before Zend releases the
-    /// object's properties: what [`Custom::destruct`] left (it is skipped for an
-    /// object PHP never destructs), then the object's share in its server. The
-    /// object is no longer the running one, so the callbacks this runs find none.
+    /// The rest of `php_swoole_server_free_object`, after [`Custom::free`] and
+    /// before Zend releases the object's properties: the object's share in its
+    /// server.
     fn drop(&mut self) {
-        crate::instance::forget(self.mark.get());
-        self.release();
         let Some(share) = self.serv.take() else {
             return;
         };
         let server = share.view();
-        if fact(server, Fact::Master) {
+        if fact(server, Fact::Master) || server.config().factory_.get().is_null() {
             crate::thread::free_setting(server);
             // Its shutdown callbacks run now, as they did before the delete. The
             // server is deleted with its last share: when Zend releases this
@@ -557,21 +585,15 @@ impl Drop for ServerData {
             // iterator or a task that names it.
             server_methods::destroy_running(server);
         } else if owns_shared() {
-            // Never started, or a base-mode start returned: upstream keeps it to the
-            // exit, so MSHUTDOWN deletes it. Any other is kept as upstream keeps it.
-            let orphan =
-                !fact(server, Fact::ThreadMode) && server.config().factory_.get().is_null();
-            kept().push((share, orphan));
+            kept().push(share);
         }
         // A worker thread's share in the master's server just goes.
     }
 }
 
-/// The shares a freed Server object leaves to [`php_swoole_server_mshutdown`], and those a failed
-/// `__construct` never bound: upstream keeps their servers, as `SwooleG.server` too.
-/// Each is true when MSHUTDOWN deletes its server.
-fn kept() -> std::sync::MutexGuard<'static, Vec<(SharedServer, bool)>> {
-    static KEPT: std::sync::Mutex<Vec<(SharedServer, bool)>> = std::sync::Mutex::new(Vec::new());
+/// Created servers still owned by another process when their PHP object is freed.
+fn kept() -> std::sync::MutexGuard<'static, Vec<SharedServer>> {
+    static KEPT: std::sync::Mutex<Vec<SharedServer>> = std::sync::Mutex::new(Vec::new());
     KEPT.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -583,9 +605,8 @@ fn kept() -> std::sync::MutexGuard<'static, Vec<(SharedServer, bool)>> {
 pub extern "C" fn php_swoole_server_mshutdown() {
     // Taken out first, so the deletes below run without `kept`'s lock held.
     let shares = std::mem::take(&mut *kept());
-    for (share, orphan) in shares {
-        let delete = orphan || swoole_rs_server::reactor_process::release_abandoned(share.view());
-        if !delete {
+    for share in shares {
+        if !swoole_rs_server::reactor_process::release_abandoned(share.view()) {
             #[expect(
                 clippy::mem_forget,
                 reason = "a started server another process runs stays to the exit"
@@ -714,7 +735,7 @@ pub(crate) fn add_port(object: ServerObject<'_>, port: view::Port<'_>) -> Owned 
     }
     let zport = crate::port::new_object(serv.clone(), port);
     let kept = zport.copy();
-    object.property(|p| p.ports.push(kept));
+    object.data.ports().with_taken(|ports| ports.push(kept));
     let info = PortInfo::of(port);
     if let Some(props) = Props::of_value(&zport) {
         props.port_info(&info, Some(info.fd));
@@ -762,10 +783,6 @@ pub(crate) fn class(object: ServerObject<'_>) -> String {
 
 fn construct(call: &Call) {
     let object = ServerObject::this(call);
-    if object.server().is_some() {
-        call.throw_constructed_twice();
-        return call.set_bool(false);
-    }
     if !swoole_rs_phpswoole::globals().cli.get() {
         let text = message!("{} can only be used in CLI mode", class(object));
         exception(call, text.as_cstr(), -1);
@@ -785,6 +802,10 @@ fn construct(call: &Call) {
     let Ok((address, port, mode, kind)) = parsed else {
         return call.set_bool(false);
     };
+    if object.server().is_some() {
+        call.throw_constructed_twice();
+        return call.set_bool(false);
+    }
     let thread = crate::server::THREAD.load(Ordering::Relaxed);
     let Some(server_mode) = Mode::from_code(mode).filter(|&m| thread || m != Mode::Thread) else {
         set_last_error(SW_ERROR_INVALID_PARAMS);
@@ -821,7 +842,6 @@ fn construct(call: &Call) {
     if port == 0 && address.eq_ignore_ascii_case(b"SYSTEMD") {
         if server_methods::add_systemd_socket(server) == 0 {
             call.throw_error(c"failed to add systemd socket");
-            kept().push((share, true));
             return call.set_bool(false);
         }
     } else if {
@@ -846,7 +866,6 @@ fn construct(call: &Call) {
         text.push(reason.to_bytes());
         text.push(format!("[{code}]").as_bytes());
         exception(call, text.as_cstr(), code.into());
-        kept().push((share, true));
         return call.set_bool(false);
     }
     bind(call, &share);
@@ -871,7 +890,8 @@ fn add_process(call: &Call) {
     put(serv, Install::UserWorkerStart);
     // A copy holding its own reference, as upstream.
     let copy = process.copy();
-    ServerObject::this(call).property(|p| p.user_processes.push(copy));
+    let processes = ServerObject::this(call).data.processes();
+    processes.with_taken(|processes| processes.push(copy));
     match add_worker(serv, process) {
         Err(AddFailed::Bailed) => bailout::defer(Err(bailout::Bailout)),
         Err(AddFailed::UnrelatedThread) => {
@@ -929,7 +949,8 @@ fn add_command(call: &Call) {
         drop(callable);
         return call.set_bool(false);
     }
-    ServerObject::this(call).property(|p| p.commands.push(callable));
+    let commands = &ServerObject::this(call).data.held.3;
+    commands.with_taken(|commands| commands.push(callable));
     call.set_bool(true);
 }
 
@@ -1008,6 +1029,13 @@ fn command(call: &Call) {
     let Ok((name, process_id, process_type, json_decode)) = parsed else {
         return call.set_bool(false);
     };
+    let Ok(process_id) = u32::try_from(process_id) else {
+        fatal(
+            E_WARNING,
+            message!("invalid process_id[{process_id}]").as_cstr(),
+        );
+        return call.set_bool(false);
+    };
     let encoded = match call.value(4).map(Value::json_encode) {
         Some(Ok(Some(encoded))) => encoded,
         Some(Err(bailout)) => return bailout.defer(),
@@ -1031,14 +1059,7 @@ fn command(call: &Call) {
     )]
     let callback: swoole_rs_server::CommandCallback =
         std::sync::Arc::new(command_done(Rc::clone(&wait)));
-    // Upstream's `(uint16_t) process_id` and `(ProcessType) process_type`.
-    let [low, high, ..] = process_id.to_le_bytes();
-    let process_id = u32::from(u16::from_le_bytes([low, high]));
-    let process_type = c_int::from_le_bytes(
-        process_type.to_le_bytes()[..4]
-            .try_into()
-            .unwrap_or_default(),
-    );
+    let process_type = process_type.c_cast::<c_int>();
     let sent = swr_v1_server_command(serv, process_id, process_type, name, data, callback.clone());
     drop(encoded);
     if !sent {
@@ -1070,14 +1091,6 @@ pub(crate) fn runtime_warning(text: &CStr) {
     if crate::server::display_errors() {
         bailout::defer(report(E_WARNING, text));
     }
-}
-
-/// Stop: an `E_ERROR` or a trapped bailout is pending.
-struct Stop;
-
-fn stop<T>(level: i32, text: &CStr) -> Result<T, Stop> {
-    fatal(level, text);
-    Err(Stop)
 }
 
 fn trapped(bailed: bool) -> Result<(), Stop> {
@@ -1156,7 +1169,7 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
         let mut text = Message::new();
         text.push(b"failed to create the server. Error: ");
         text.push(reason.to_bytes());
-        return stop(E_ERROR, text.as_cstr());
+        return Err(invalid_setting(text.as_cstr()));
     }
     if fact(serv, Fact::EnableCoroutine) {
         crate::settings::set_reload_async(serv);
@@ -1210,10 +1223,10 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
             } else if http_server {
                 if kind == Kind::WebSocket {
                     if !isset(serv, primary.port, PortCallback::Message) {
-                        return stop(E_ERROR, c"require onMessage callback");
+                        return Err(invalid_setting(c"require onMessage callback"));
                     }
                 } else if !isset(serv, primary.port, PortCallback::Request) {
-                    return stop(E_ERROR, c"require onRequest callback");
+                    return Err(invalid_setting(c"require onRequest callback"));
                 }
                 settings.insert_bool(b"open_http_protocol", true);
                 settings.insert_bool(b"open_mqtt_protocol", false);
@@ -1236,12 +1249,12 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
             } else {
                 if primary.dgram && !primary.ssl && !isset(serv, primary.port, PortCallback::Packet)
                 {
-                    return stop(E_ERROR, c"require onPacket callback");
+                    return Err(invalid_setting(c"require onPacket callback"));
                 }
                 if ((primary.dgram && primary.ssl) || primary.stream)
                     && !isset(serv, primary.port, PortCallback::Receive)
                 {
-                    return stop(E_ERROR, c"require onReceive callback");
+                    return Err(invalid_setting(c"require onReceive callback"));
                 }
                 put(serv, Install::Receive);
             }
@@ -1253,7 +1266,8 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
         if bailout::pending() {
             return Err(Stop);
         }
-        return stop(E_ERROR, c"Swoole\\Server::$setting must be an array");
+        fatal(E_ERROR, c"Swoole\\Server::$setting must be an array");
+        return Err(Stop);
     };
     if !edited? {
         return Ok(());
@@ -1271,25 +1285,48 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
         {
             // `$port->set($setting)`, Port's own method.
             let set = zport.call_method(Some(&crate::PORT), b"set", &[setting]);
-            trapped(set.is_err())?;
+            let result = set.map_err(|bailed| {
+                bailed.defer();
+                Stop
+            })?;
+            if !swoole_rs_zend::host::exception().is_null() {
+                return Err(Stop);
+            }
+            if !result.truthy() {
+                let port = PortInfo::of(crate::port::bound_port(zport).ok_or(Stop)?);
+                let text = message!(
+                    "failed to set the options of port[{}:{}]",
+                    String::from_utf8_lossy(&port.host),
+                    port.port
+                );
+                return Err(invalid_setting(text.as_cstr()));
+            }
+            if let Some(primary) = serv.port_at(0) {
+                crate::port::bound_port(zport)
+                    .ok_or(Stop)?
+                    .config()
+                    .inherit_length_owner(primary.config());
+            }
         }
     }
     for zport in &ports {
         let port = port_facts(zport)?;
         if port.dgram && !port.ssl && !isset(serv, port.port, PortCallback::Packet) {
-            return stop(E_ERROR, c"require onPacket callback");
+            return Err(invalid_setting(c"require onPacket callback"));
         }
         if port.ssl_verify_without_ca {
-            return stop(
-                E_ERROR,
-                c"server open verify peer require `ssl_client_cert_file` or `ssl_capath` or `ssl_cafile` config",
-            );
+            return Err(invalid_setting(c"server open verify peer require `ssl_client_cert_file` or `ssl_capath` or `ssl_cafile` config"));
         }
         if port.protocols.http2 && !fact(serv, Fact::HashDispatch) {
-            return stop(
-                E_ERROR,
-                c"server dispatch mode should be FDMOD(2) or IPMOD(4) if open_http2_protocol is true",
-            );
+            return Err(invalid_setting(c"server dispatch mode should be FDMOD(2) or IPMOD(4) if open_http2_protocol is true"));
+        }
+        if port.protocols.http2
+            && serv.config().http2_cancel_on_stream_reset.get()
+            && !fact(serv, Fact::EnableCoroutine)
+        {
+            return Err(invalid_setting(
+                c"'http2_cancel_on_stream_reset' requires 'enable_coroutine'",
+            ));
         }
         let mut http = port.protocols.http;
         if !http && (port.protocols.websocket || port.protocols.http2) {
@@ -1301,10 +1338,10 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
             let receive = isset(serv, port.port, PortCallback::Receive);
             if port.protocols.websocket {
                 if !isset(serv, port.port, PortCallback::Message) && !receive {
-                    return stop(E_ERROR, c"require onMessage callback");
+                    return Err(invalid_setting(c"require onMessage callback"));
                 }
             } else if !isset(serv, port.port, PortCallback::Request) && !receive {
-                return stop(E_ERROR, c"require onRequest callback");
+                return Err(invalid_setting(c"require onRequest callback"));
             }
             if !http_server && isset(serv, port.port, PortCallback::Request) {
                 let text = message!(
@@ -1320,7 +1357,7 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
             && port.stream
             && !isset(serv, port.port, PortCallback::Receive)
         {
-            return stop(E_ERROR, c"require onReceive callback");
+            return Err(invalid_setting(c"require onReceive callback"));
         }
     }
     if find_http_port {
@@ -1364,28 +1401,29 @@ fn start(call: &Call) {
         fatal(E_WARNING, text.as_cstr());
         return call.set_bool(false);
     }
-    if let Err(bailout) = crate::thread::prepare(object, serv) {
-        return bailout.defer();
-    }
+    bailout::defer(crate::thread::with_start(object, serv, || {
+        start_prepared(call, object, serv);
+    }));
+}
+
+fn start_prepared(call: &Call, object: ServerObject<'_>, serv: view::Server<'_>) {
     register_callback(object, serv);
     if before_start(object, serv).is_err() {
         return;
     }
     match start_server(serv) {
         Err(bailout) => return bailout.defer(),
+        Ok(false) if swoole_rs_zend::host::unwind_exit_pending() => return,
         Ok(false) => {
             let reason = server_methods::get_startup_error_message();
             let mut text = Message::new();
             text.push(b"failed to start server. Error: ");
             text.push(reason.to_bytes());
-            fatal(E_ERROR, text.as_cstr());
-            if bailout::pending() {
-                return;
-            }
+            swoole_rs_phpswoole::invalid_setting(text.as_cstr());
+            return;
         }
         _ => {}
     }
-    crate::thread::release();
     call.set_bool(true);
 }
 
@@ -1493,10 +1531,12 @@ mod tests {
     #[test]
     fn property_starts_empty() {
         // Not dropped: its drop would link `Owned`'s Zend destructor, which the test
-        // binary has no PHP to resolve; an empty property owns nothing to free.
-        let property = std::mem::ManuallyDrop::new(Property::default());
-        assert!(property.ports.is_empty() && property.user_processes.is_empty());
-        let callbacks = std::mem::ManuallyDrop::new(no_callbacks());
+        // binary has no PHP to resolve; nothing held owns nothing to free.
+        let held = std::mem::ManuallyDrop::new(holds_nothing());
+        let (callbacks, ports, processes, commands) = &*held;
+        let empty = |list: &Cell<Vec<Owned>>| std::mem::ManuallyDrop::new(list.take()).is_empty();
+        assert!(empty(ports) && empty(processes));
+        assert!(std::mem::ManuallyDrop::new(commands.take()).is_empty());
         assert!(
             callbacks
                 .iter()

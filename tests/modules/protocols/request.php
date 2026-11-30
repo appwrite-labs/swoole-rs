@@ -14,7 +14,7 @@ $server->set([
 foreach (['ECHO', 'MiXeD', str_repeat('l', 63)] as $command) {
     $server->setHandler($command, static function (int $fd, array $params) use ($server, $command): void {
         if (Swoole\Coroutine::getCid() >= 0) {
-            Swoole\Coroutine::sleep(0.0001);
+            Swoole\Coroutine::sleep(0.001);
         }
         $typed = array_map(static function ($value): array {
             if (is_string($value)) {

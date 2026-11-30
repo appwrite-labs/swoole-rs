@@ -2,6 +2,7 @@
 //! structs do (`struct { T data; zend_object std; }`).
 use crate::{
     ArrayMut, Class, ClassEntry, Declared, Owned, OwnedArray, Value, ZString, bailout,
+    gc::{GcRoots, GcTrace, Held, within},
     sys::{
         IS_OBJECT, zend_class_entry, zend_long, zend_object, zend_object_handlers,
         zend_objects_destroy_object, zend_update_property,
@@ -123,17 +124,32 @@ impl<'a> ObjectRef<'a> {
     }
 
     /// `T`'s data in the object, when it is one of `T`'s objects: made by
-    /// [`create`] or [`new_object`], whose handlers are `T`'s class's.
+    /// [`create`] or [`new_object`], whose handlers are `T`'s class's. None once
+    /// its free began (`IS_OBJ_FREE_CALLED`): the cycle collector frees the
+    /// objects of a cycle one after another, so one of them may still hold a
+    /// reference to another whose data already dropped.
     #[must_use]
     #[inline]
     pub fn custom<T: Custom>(self) -> Option<&'a T> {
+        if self.with_value(Value::freeing) {
+            None
+        } else {
+            self.data()
+        }
+    }
+
+    /// [`ObjectRef::custom`] of an object whose free has not dropped its data: one
+    /// a running call holds as `$this`, or one Zend passes its own handler.
+    #[must_use]
+    #[inline]
+    pub(crate) fn data<T: Custom>(self) -> Option<&'a T> {
         if self.handlers() != T::class().handlers() {
             return None;
         }
         // SAFETY: only `create::<T>` and `new_object::<T>` give an object the
         // handlers `register_object::<T>` made, after writing its data; only
-        // `free::<T>` drops it, when no reference to the object (so none to its
-        // data) remains. Handlers are null only before registration.
+        // `free::<T>` drops it, as the last step of the object's free, which this
+        // call precedes. Handlers are null only before registration.
         Some(unsafe { &*Object::<T>::data_ptr(self.as_ptr()) })
     }
 }
@@ -209,6 +225,13 @@ impl Fresh {
 /// and [`Value::custom`](crate::Value::custom) borrow it. Mutable state goes in
 /// `Cell`s or `OnceCell`s: methods, and PHP code they run, share the data.
 pub trait Custom: Sized + 'static {
+    /// Enumerate native-owned PHP references during cycle collection.
+    const TRACE: Option<GcTrace<Self>> = None;
+    /// The part of the data that holds PHP references a cycle can go by
+    /// (`Some(|data| &data.held)`), which the cycle collector is told of and the
+    /// object's free empties before the data drops. Only a part that lies in the
+    /// data itself counts: that dies with the object, and no other object has it.
+    const HELD: Option<fn(&Self) -> &dyn Held> = None;
     /// The class.
     fn class() -> &'static CustomClass<Self>;
     /// A new object's data, before its constructor runs.
@@ -336,12 +359,9 @@ impl<T: Custom> Weak<T> {
     #[must_use]
     pub fn owner<'a, P>(&self, part: &'a P) -> Option<ObjectRef<'a>> {
         let std = find(self.0, T::class().handlers())?;
-        if size_of::<P>() == 0 {
-            return None;
-        }
         let data = Object::<T>::data_ptr(std).addr();
         let at = std::ptr::from_ref(part).addr();
-        let inside = data <= at && at + size_of::<P>() <= data + size_of::<T>();
+        let inside = within(data, size_of::<T>(), at, size_of::<P>());
         // A live object of `T`'s class, so an `Object<T>` (as `custom` reads it):
         // `part` borrows bytes of its data for `'a`, and the data lives until
         // `free::<T>` drops it, which needs nothing to borrow it, so the object
@@ -417,31 +437,27 @@ unsafe extern "C" {
 fn free_data<T: Custom>(freed: &Freed) {
     let std = freed.0.as_ptr();
     let object = ObjectRef(std, PhantomData);
-    if let Some(data) = object.custom::<T>() {
+    if let Some(data) = object.data::<T>() {
         data.free(FreeProperties(&object.copy_value()));
+        // Before `Drop` gets the data by `&mut`: what was reported is released,
+        // never moved out to outlive the object.
+        if let Some(held) = held(data) {
+            held.release();
+        }
     }
     // SAFETY: Zend calls free_obj once, after the last reference goes.
     unsafe { Object::<T>::data_ptr(std).drop_in_place() };
 }
 
-/// Zend's native `free_obj` boundary. Property destruction may execute PHP.
-///
-/// # Safety
-/// Zend enters with a bailout scope and no intervening Rust owners.
-unsafe extern "C" fn free<T: Custom>(freed: Freed) {
-    let pending = bailout::pending();
-    free_data::<T>(&freed);
-    // SAFETY: all Rust data has been dropped. Zend lends the standard object
-    // for this last release; only the saved boolean lives across its bailout.
-    unsafe { std_dtor(freed) };
-    if !pending && bailout::relay_to_c(Ok(())) {
-        // SAFETY: cleanup is complete and the caller supplied the bailout scope.
-        unsafe { crate::sys::swr_zend_guard_resume() };
-    }
-}
-
 crate::exports! {
     preserve_pending:
+/// Zend's native `free_obj` boundary. Property destruction may execute PHP.
+extern "C" fn free<T: Custom>(freed: Freed) {
+    free_data::<T>(&freed);
+    // SAFETY: all Rust data has been dropped; Zend lends the object for this last release.
+    unsafe { std_dtor(freed) };
+}
+
 /// `T`'s `dtor_obj` handler: `__destruct`, then [`Custom::destruct`]. Zend
 /// calls it once, with one of `T`'s live objects.
 extern "C" fn destruct<T: Custom>(object: Handled) {
@@ -459,12 +475,50 @@ extern "C" fn destruct<T: Custom>(object: Handled) {
     let last = ObjectRef(std, PhantomData).read(|object| object.gc.refcount) == 1;
     {
         // Per Zend, a live object of `T`'s class, which outlives this call.
-        if let Some(data) = ObjectRef(std, PhantomData).custom::<T>() {
+        if let Some(data) = ObjectRef(std, PhantomData).data::<T>() {
             data.destruct(last);
         }
     }
 }
 
+}
+
+type GcTable = std::mem::MaybeUninit<*mut crate::sys::zval>;
+type GcCount = std::mem::MaybeUninit<c_int>;
+type GetGc = extern "C" fn(ObjectRef<'_>, &mut GcTable, &mut GcCount) -> *mut crate::sys::HashTable;
+
+extern "C" fn get_gc<T: Custom>(
+    object: ObjectRef<'_>,
+    table: &mut GcTable,
+    count: &mut GcCount,
+) -> *mut crate::sys::HashTable {
+    extern "C" fn visit<T: Custom>(object: ObjectRef<'_>, roots: &mut GcRoots) {
+        let Some(data) = object.data::<T>() else {
+            return;
+        };
+        if let Some(trace) = T::TRACE {
+            (trace.0)(data, roots);
+        }
+        if let Some(held) = held(data) {
+            held.trace(roots);
+        }
+    }
+    swr_slot_gc_properties(object, table, count, visit::<T>)
+}
+
+/// [`Custom::HELD`] of `data`, when it names a part of `data` itself. A reference
+/// to anything else (a leaked box, another object's data) is one this object's free
+/// does not release, so it is neither reported nor emptied.
+fn held<T: Custom>(data: &T) -> Option<&dyn Held> {
+    let held = T::HELD?(data);
+    let (whole, part) = (std::ptr::from_ref(data), std::ptr::from_ref(held));
+    let inside = within(
+        whole.addr(),
+        size_of::<T>(),
+        part.cast::<u8>().addr(),
+        size_of_val(held),
+    );
+    inside.then_some(held)
 }
 
 /// Native object handlers, called by Zend inside its bailout scope.
@@ -473,6 +527,12 @@ type Free = unsafe extern "C" fn(Freed);
 type Destruct = unsafe extern "C" fn(Handled);
 
 unsafe extern "C" {
+    safe fn swr_slot_gc_properties(
+        object: ObjectRef<'_>,
+        table: &mut GcTable,
+        count: &mut GcCount,
+        visit: extern "C" fn(ObjectRef<'_>, &mut GcRoots),
+    ) -> *mut crate::sys::HashTable;
     /// `ce->create_object = create`, which Zend calls with the class or a
     /// subclass that inherits it.
     safe fn swr_slot_create_object(entry: &mut zend_class_entry, create: Create);
@@ -482,6 +542,7 @@ unsafe extern "C" {
         handlers: &mut zend_object_handlers,
         free: Free,
         destruct: Option<Destruct>,
+        get_gc: Option<GetGc>,
     );
 }
 
@@ -503,8 +564,13 @@ pub(crate) fn install_custom<T: Custom>(
     // with `Object::create`, and `free::<T>` ends with `zend_object_std_dtor`
     // without freeing the object: Zend then frees the allocation at `std - OFFSET`.
     set_create(entry, create::<T>);
-    let destruct: Destruct = destruct::<T>;
-    swr_slot_object_free(handlers, free::<T>, T::DESTRUCTS.then_some(destruct));
+    let (destruct, get_gc): (Destruct, GetGc) = (destruct::<T>, get_gc::<T>);
+    swr_slot_object_free(
+        handlers,
+        free::<T>,
+        T::DESTRUCTS.then_some(destruct),
+        (T::TRACE.is_some() || T::HELD.is_some()).then_some(get_gc),
+    );
     handlers.offset = c_int::try_from(Object::<T>::OFFSET).unwrap_or(c_int::MAX);
 }
 

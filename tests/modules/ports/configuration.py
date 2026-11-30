@@ -18,15 +18,17 @@ def attest(manifest,metadata):
 
 CASES={
     'convert_eof':None, 'convert_length_type':None, 'settings_release_reentry':None,
-    'callback_release_reentry':None, 'ignored_ssl':None,
+    'port_property_cycle':None, 'listened_port_cycle':None, 'port_outlives_ports_array':None, 'callback_release_reentry':None, 'ignored_ssl':None,
     'fatal_empty_eof':'package_eof cannot be an empty string',
     'fatal_long_eof':'package_eof max length is 8',
     'fatal_length_type':'unknown package_length_type',
     'fatal_length_offset':"'package_length_offset' value is too large",
     'fatal_body_offset':"'package_body_offset' value is too large",
     'fatal_body_alias':"'package_body_offset' value is too large",
-    'conversion_throw':'unknown package_length_type',
+    'conversion_throw':'Uncaught RuntimeException: port conversion sentinel',
 }
+# The Rust object model's own ownership rules: run on the candidate alone.
+CANDIDATE={'port_outlives_ports_array'}
 
 
 def main():
@@ -35,9 +37,10 @@ def main():
     report={'scope':__doc__,'engines':[e.metadata() for e in engines],'results':[],'passed':False,'unmeasured_cases':[c for c in CASES if a.case and c not in a.case]}
     try:report['candidate_attestation']=attest(a.build_manifest,report['engines'])
     except Exception as error:report['candidate_attestation']={'passed':False,'error':str(error)};write_report(a.output,report);return 1
-    for engine in engines:
+    for engine,metadata in zip(engines,report['engines']):
         for case,message in CASES.items():
             if a.case and case not in a.case:continue
+            if case in CANDIDATE and not metadata['rust_feature_bits']&8388608:continue
             command=engine.command('-d','display_errors=stderr',script,case);r=run_isolated(command,timeout=20)
             observations=[]
             for line in r.stdout.splitlines():
@@ -45,8 +48,8 @@ def main():
             output=r.stdout+r.stderr
             if case=='conversion_throw':
                 # Upstream reports the __toString exception as uncaught, then the failed conversion as fatal (#317).
-                expected=(r.returncode==255 and 'Uncaught RuntimeException: port conversion sentinel' in output
-                          and 'unknown package_length_type' in output
+                expected=(r.returncode==255 and message in output
+                          and 'unknown package_length_type' not in output
                           and observations==[{'case':case,'shutdown':True,'error_type':1,'conversions':1,'reentry':True,'setting_merged':False}])
             elif message is None:
                 expected=r.returncode==0 and len(observations)==1

@@ -133,6 +133,31 @@ pub fn try_box<T>(initialize: impl FnOnce() -> T) -> Option<Box<T>> {
     Some(unsafe { Box::from_raw(Box::into_raw(one).cast::<T>()) })
 }
 
+/// What appending parts of these `lengths` past `offset` to `queued` bytes copies: the
+/// bytes it skips and the bytes it queues, None when it queues nothing. It is every
+/// check `buffer.cc`'s appends make before they read their input.
+fn span(
+    queued: u32,
+    lengths: impl Iterator<Item = usize>,
+    offset: i64,
+) -> Result<Option<(usize, u32)>, Error> {
+    let mut total = 0usize;
+    for length in lengths {
+        if length == 0 {
+            return Err(Error::Invalid);
+        }
+        total = total.checked_add(length).ok_or(Error::Overflow)?;
+    }
+    // An offset no `usize` holds is past any total.
+    let Some(skip) = usize::try_from(offset).ok().filter(|&skip| skip < total) else {
+        return Ok(None);
+    };
+    match u32::try_from(total - skip) {
+        Ok(copied) if copied <= u32::MAX - queued => Ok(Some((skip, copied))),
+        _ => Err(Error::Overflow),
+    }
+}
+
 impl Buffer {
     /// A new queue by value; chunk size 0 means `INT32_MAX`.
     #[must_use]
@@ -181,8 +206,8 @@ impl Buffer {
 
     /// Copies `data` into new entries, atomically: on failure nothing changes.
     /// # Errors
-    /// `Overflow` past `u32` queued bytes or the entry limit, `NoMem` when an allocation
-    /// fails.
+    /// `Invalid` for no bytes, `Overflow` past `u32` queued bytes or the entry limit,
+    /// `NoMem` when an allocation fails.
     pub fn append(&mut self, data: &[u8]) -> Result<(), Error> {
         self.appendv(std::iter::once(data), 0)
     }
@@ -201,40 +226,23 @@ impl Buffer {
             .any(|e| matches!(e, Entry::TypedToken(_)))
     }
 
+    /// Copies the bytes of `parts` past `offset` (an `off_t`) into new entries,
+    /// atomically; nothing when there are no parts or `offset` is not inside them.
     // Expose the contiguous append's single part to the optimizer.
     #[inline(always)]
     fn appendv<'a>(
         &mut self,
         parts: impl Iterator<Item = &'a [u8]> + Clone,
-        offset: u64,
+        offset: i64,
     ) -> Result<(), Error> {
-        let mut total = 0usize;
-        for part in parts.clone() {
-            let Some(sum) = total.checked_add(part.len()) else {
-                return Err(Error::Overflow);
-            };
-            total = sum;
-        }
-        if offset > total as u64 {
-            return Err(Error::Invalid);
-        }
-        let Ok(offset) = usize::try_from(offset) else {
-            return Err(Error::Invalid);
-        };
-        let Some(remaining) = total.checked_sub(offset) else {
-            return Err(Error::Invalid);
-        };
-        if remaining == 0 {
+        let lengths = parts.clone().map(<[u8]>::len);
+        let Some((offset, copied)) = span(self.length, lengths, offset)? else {
             return Ok(());
-        }
-        let Ok(copied) = u32::try_from(remaining) else {
-            return Err(Error::Overflow);
         };
-        let Some(new_length) = self.length.checked_add(copied) else {
-            return Err(Error::Overflow);
-        };
+        let remaining = copied as usize;
+        let new_length = self.length + copied;
         let chunk_size = self.chunk_size as usize;
-        let chunks = remaining / chunk_size + usize::from(remaining % chunk_size != 0);
+        let chunks = remaining.div_ceil(chunk_size);
         let Some(new_count) = self.entries.len().checked_add(chunks) else {
             return Err(Error::Overflow);
         };
@@ -317,7 +325,7 @@ mod tests {
             let token = ptr::from_ref(&*request).cast_mut().cast();
             (token, self.queue().push_file(request))
         }
-        pub(super) fn appendv(&self, parts: &[&[u8]], offset: u64) -> Result<(), Error> {
+        pub(super) fn appendv(&self, parts: &[&[u8]], offset: i64) -> Result<(), Error> {
             self.queue().appendv(parts.iter().copied(), offset)
         }
         pub(super) fn append(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -341,30 +349,8 @@ mod tests {
     }
 
     #[test]
-    fn vectored_appends_validate_copy_and_roll_back() {
-        let parts: [&[u8]; 3] = [&[0, 255, 7], &[], &[9, 0, 254, 8]];
-        let expected = [0, 255, 7, 9, 0, 254, 8];
-        for chunk in [1, 4, 32] {
-            for offset in 0..=expected.len() + 1 {
-                let owned = Owned::new(chunk);
-                let status = owned.appendv(&parts, offset as u64);
-                if offset > expected.len() {
-                    assert_eq!(status, Err(Error::Invalid));
-                    assert_eq!(owned.stats(), (0, 0));
-                    continue;
-                }
-                assert_eq!(status, Ok(()));
-                let mut copied = Vec::new();
-                while owned.stats().1 != 0 {
-                    let view = owned.view();
-                    copied.extend_from_slice(unsafe {
-                        slice::from_raw_parts(view.data, view.length as usize)
-                    });
-                    owned.pop();
-                }
-                assert_eq!(copied, expected[offset..]);
-            }
-        }
+    fn vectored_appends_roll_back() {
+        let parts: [&[u8]; 2] = [&[0, 255, 7], &[9, 0, 254, 8]];
         let mut succeeded = false;
         for budget in 0..8 {
             let owned = Owned::new(2);
@@ -387,43 +373,6 @@ mod tests {
             );
         }
         assert!(succeeded);
-        let owned = Owned::new(4);
-        assert_eq!(owned.appendv(&[], 0), Ok(()));
-        assert_eq!(owned.stats(), (0, 0));
-    }
-
-    #[test]
-    fn vector_offsets_empty_descriptors_and_binary_chunks() {
-        let a = [0, 1, 2, 3, 4];
-        let b = [255, 0, 253, 252, 251, 250];
-        let iov: [&[u8]; 5] = [&[], &a, &[], &b, &[]];
-        let combined: Vec<u8> = a.into_iter().chain(b).collect();
-        for offset in 0..=combined.len() {
-            let buffer = Owned::new(4);
-            let contiguous = Owned::new(4);
-            assert_eq!(contiguous.append(&combined[offset..]), Ok(()));
-            assert_eq!(buffer.appendv(&iov, offset as u64), Ok(()));
-            assert_eq!(buffer.stats(), contiguous.stats());
-            let mut actual = Vec::new();
-            while buffer.stats().1 != 0 {
-                let view = buffer.view();
-                assert!(view.length > 0 && view.length <= 4);
-                actual.extend_from_slice(unsafe {
-                    slice::from_raw_parts(view.data, view.length as usize)
-                });
-                let direct = contiguous.view();
-                assert_eq!(direct.length, view.length);
-                assert_eq!(
-                    unsafe { slice::from_raw_parts(direct.data, direct.length as usize) },
-                    unsafe { slice::from_raw_parts(view.data, view.length as usize) }
-                );
-                assert!(contiguous.pop().is_null());
-                assert!(buffer.pop().is_null());
-            }
-            assert_eq!(actual, combined[offset..]);
-            assert_eq!(buffer.stats(), (0, 0));
-            assert_eq!(contiguous.stats(), (0, 0));
-        }
     }
 
     #[test]
@@ -463,15 +412,8 @@ mod tests {
     }
 
     #[test]
-    fn bad_inputs_do_not_change_state_and_outputs_follow_contract() {
+    fn front_and_pop_of_an_empty_queue_fail() {
         let buffer = Owned::new(4);
-        assert_eq!(buffer.append(b"abc"), Ok(()));
-        assert_eq!(buffer.appendv(&[b"x"], 2), Err(Error::Invalid));
-        assert_eq!(buffer.appendv(&[], 1), Err(Error::Invalid));
-        assert_eq!(buffer.appendv(&[], 0), Ok(()));
-        assert_eq!(buffer.append(&[]), Ok(()));
-        assert_eq!(buffer.stats(), (3, 1));
-        buffer.pop();
         assert_eq!(buffer.queue().front().err(), Some(Error::Empty));
         assert_eq!(buffer.queue().pop().err(), Some(Error::Empty));
     }

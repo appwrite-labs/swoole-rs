@@ -67,7 +67,8 @@ python3 -m pytest tests/modules/websocket/test_differential.py \
 - `test_differential.py` (`websocket-differential`): PHP `Frame` pack/unpack
   outcomes, compared with the first engine.
 - `test_invalid.py` (`websocket-invalid`): malformed and boundary frames on fresh
-  sockets; rejected connections must terminate and HTTP must stay healthy.
+  sockets; rejected connections must terminate and HTTP must stay healthy. Its
+  `autobahn-*` rows are the Autobahn cases of those numbers, sent as that suite sends them.
 - `test_close.py` (`websocket-close`): close and text frames behind a response
   barrier, then post-close health. Its `test_frame_during_handshake` is 6.3's ordering
   (7bd6134c4): a frame sent while a custom `onHandshake` yields never reaches

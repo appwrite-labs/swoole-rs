@@ -9,9 +9,9 @@ use swoole_rs_corebase::{CCast, CellExt, WebSocketStatus, log};
 use swoole_rs_phpruntime::co;
 use swoole_rs_phpstubs::websocket as stubs;
 use swoole_rs_websocket::{
-    CLOSE_CODE_LEN, CLOSE_REASON_MAX_LEN, DecodeErrorKind, DecodedFrame, EncodeError, FrameFlags,
-    FrameMetadata, Opcode, control_invalid, encode_close, encode_frame, encoded_size, header,
-    pack_policy,
+    CLOSE_CODE_LEN, CLOSE_REASON_MAX_LEN, CONTROL_PAYLOAD_MAX_LEN, DecodeErrorKind, DecodedFrame,
+    EncodeError, FrameFlags, FrameMetadata, Opcode, control_invalid, encode_close, encode_frame,
+    encoded_size, header, pack_policy,
 };
 use swoole_rs_zend::{
     Array, Call, Class, Declared, Minit, Owned, Value, ZStr, ZString, bailout, handlers,
@@ -322,6 +322,19 @@ fn packed<T>(frame: &FrameObject, emit: impl FnOnce(&[u8], u8) -> Option<T>) -> 
     if bailout::pending() {
         return None;
     }
+    let opcode = Opcode::from_code(frame.opcode);
+    if opcode == Opcode::Close && data.len() > CLOSE_REASON_MAX_LEN {
+        fatal(&format!(
+            "the max length of close reason is {CLOSE_REASON_MAX_LEN}"
+        ));
+        return None;
+    }
+    if opcode.is_control() && data.len() > CONTROL_PAYLOAD_MAX_LEN {
+        fatal(&format!(
+            "websocket control frame payload must not exceed {CONTROL_PAYLOAD_MAX_LEN} bytes"
+        ));
+        return None;
+    }
     if !has_zlib() {
         warning(
             c"FrameObject::pack",
@@ -329,11 +342,7 @@ fn packed<T>(frame: &FrameObject, emit: impl FnOnce(&[u8], u8) -> Option<T>) -> 
         );
         return None;
     }
-    let (flags, deflate) = pack_policy(
-        Opcode::from_code(frame.opcode),
-        FrameFlags::from_bits(frame.flags),
-        data.len(),
-    );
+    let (flags, deflate) = pack_policy(opcode, FrameFlags::from_bits(frame.flags), data.len());
     let mut flags = flags.bits();
     let compressed = if !deflate {
         None
@@ -407,11 +416,6 @@ fn encoded(
     (out.fill(write).ok()? == size).then(|| Frame::Heap(out.into_zstring()))
 }
 
-/// Upstream's encoders fail a masked header-only frame after writing it.
-fn header_only_mask(flags: FrameFlags) -> bool {
-    flags.is_masked() && flags.is_header_only()
-}
-
 /// `websocket::encode`.
 #[must_use]
 pub fn encode(data: &[u8], opcode: u8, flags: u8) -> Option<Frame> {
@@ -430,10 +434,9 @@ pub fn encode(data: &[u8], opcode: u8, flags: u8) -> Option<Frame> {
         return None;
     }
     let size = encoded_size(data.len(), flags).ok()?;
-    let frame = encoded(size, |out| {
+    encoded(size, |out| {
         encode_frame(data.len(), data, opcode, flags, out)
-    })?;
-    (!header_only_mask(flags)).then_some(frame)
+    })
 }
 
 /// `websocket::pack_close_frame`.
@@ -457,8 +460,7 @@ pub fn close_frame(code: i32, reason: &[u8], flags: u8) -> Option<Frame> {
         return None;
     }
     let size = encoded_size(length, flags.with_final()).ok()?;
-    let frame = encoded(size, |out| encode_close(code, reason, flags, out))?;
-    (!header_only_mask(flags)).then_some(frame)
+    encoded(size, |out| encode_close(code, reason, flags, out))
 }
 
 /// `FrameObject::uncompress`: the inflated payload, as a string.
@@ -516,9 +518,7 @@ fn construct(opcode: zend_long, payload: Owned, mut flags: u8) -> Owned {
         if let [high, low, reason @ ..] = payload.bytes().unwrap_or_default()
             && let Some(props) = frame.props(Some(class))
         {
-            // `(payload[0] << 8) ^ (payload[1] & 0xFF)` over a signed char.
-            let code = (i64::from(high.cast_signed()) << 8) ^ i64::from(*low);
-            props.long(c"code", code);
+            props.long(c"code", i64::from(u16::from_be_bytes([*high, *low])));
             if !reason.is_empty() {
                 props.bytes(c"reason", reason);
             }
@@ -564,19 +564,22 @@ fn to_string(call: &Call) {
 /// `websocket::decode` of a whole frame, warning as it does; the input is
 /// unmasked in place.
 fn decode(data: &mut [u8]) -> Option<DecodedFrame> {
-    let func = c"websocket::decode";
+    let func = c"websocket::parse_frame";
     let error = match swoole_rs_websocket::decode_in_place(data) {
         Ok(frame) => return Some(frame),
         Err(error) => error,
     };
     let frame = error.frame;
     let expected = match error.kind {
-        DecodeErrorKind::CompressedControl => {
+        DecodeErrorKind::InvalidControl => {
             warning(
                 func,
                 &format!(
-                    "invalid compressed websocket control frame received: opcode={}",
-                    frame.opcode.code()
+                    "invalid websocket control frame received: opcode={}, rsv1={}, fin={}, payload_length={}",
+                    frame.opcode.code(),
+                    u8::from(frame.flags.is_compressed()),
+                    u8::from(frame.flags.is_final()),
+                    frame.payload_length
                 ),
             );
             return None;
@@ -939,17 +942,5 @@ mod tests {
     fn bytes_truncate_like_uint8_t() {
         assert_eq!(byte(0x1_09), 9, "low byte");
         assert_eq!(byte(-1), 255, "two's complement");
-    }
-
-    #[test]
-    fn a_masked_header_only_frame_fails() {
-        assert!(
-            header_only_mask(FrameFlags::from_bits(FLAG_MASK | FLAG_ENCODE_HEADER_ONLY)),
-            "both"
-        );
-        assert!(
-            !header_only_mask(FrameFlags::from_bits(FLAG_MASK)),
-            "mask only"
-        );
     }
 }
