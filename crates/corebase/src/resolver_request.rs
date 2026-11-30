@@ -153,7 +153,8 @@ impl ResolverRequest {
         let name = c_string(copy(name));
         let service = copy(service);
         let service = (!service.is_empty()).then(|| c_string(service));
-        let mut found = [zero_address(); 128];
+        // At most `SW_DNS_HOST_BUFFER_SIZE` addresses, as upstream's `getaddrinfo` keeps.
+        let mut found = [zero_address(); crate::constants::SW_DNS_HOST_BUFFER_SIZE as usize];
         let result = resolve_addresses(
             &name,
             service.as_deref(),
