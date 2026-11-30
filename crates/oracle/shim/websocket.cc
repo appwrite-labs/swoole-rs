@@ -8,6 +8,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <sys/types.h>
 #include <vector>
 

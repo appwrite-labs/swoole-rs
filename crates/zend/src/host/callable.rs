@@ -1,6 +1,7 @@
 //! Long-lived callbacks own their zval, callable cache and diagnostic name together.
 use crate::{
     Function, Owned, Value, ZStr, ZString, bailout,
+    gc::{GcRoots, Held, Refs, Sealed},
     sys::{self, zend_fcall_info_cache},
 };
 use std::{
@@ -10,6 +11,7 @@ use std::{
     ptr,
     rc::Rc,
 };
+use swoole_rs_corebase::CellExt;
 
 // `sw_callable_create`'s steps over a candidate value, each inside `zend_try`
 // (nonzero for a bailout): user code (`__toString`, `__invoke` lookups, an
@@ -17,10 +19,10 @@ use std::{
 unsafe extern "C" {
     /// `zend_is_true(value)` into `truth`.
     safe fn swr_zend_try_facade_truth(value: &Value, truth: &mut bool) -> c_int;
-    /// `zend_is_callable_at_frame(value, ...)` into `valid`, resolving `cache`.
+    /// Resolve into the supplied cache, or check callability in the active scope without keeping a cache.
     safe fn swr_zend_try_facade_callable(
         value: &Value,
-        cache: &mut zend_fcall_info_cache,
+        cache: Option<&mut zend_fcall_info_cache>,
         valid: &mut bool,
     ) -> c_int;
     /// `zend_get_callable_name_ex(value)` into `name`, in place of what it
@@ -34,6 +36,16 @@ unsafe extern "C" {
         cache: &mut zend_fcall_info_cache,
         valid: &mut bool,
     ) -> c_int;
+}
+
+/// Check callability in the active PHP scope.
+///
+/// # Errors
+/// Resolving the callable ran PHP code that bailed out.
+pub fn is_callable(value: &Value) -> Result<bool, bailout::Bailout> {
+    let mut valid = false;
+    bailout::trapped(swr_zend_try_facade_callable(value, None, &mut valid))?;
+    Ok(valid)
 }
 
 /// A callable resolved in the scope of a running call
@@ -101,6 +113,86 @@ pub struct Callable {
     /// A cell: Zend clears a trampoline's function when it calls one.
     cache: Cell<zend_fcall_info_cache>,
     name: Option<ZString>,
+}
+
+impl Sealed for Rc<Callable> {}
+impl Refs for Rc<Callable> {
+    /// Another owner of the handle (an active call, say) is an external root of
+    /// its PHP value, which is then not reported.
+    fn trace(&self, roots: &mut GcRoots) {
+        if Rc::strong_count(self) == 1 {
+            roots.owned(&self.value);
+        }
+    }
+}
+
+/// Callables an object owns ([`Held`]) while native code that must not keep the
+/// object alive reads them through [`Slots::share`]. Only the owner fills a slot,
+/// and it isn't `Clone`: each callable has one owner, which reports it.
+pub struct Slots<const N: usize>(Rc<SlotsRef<N>>);
+
+/// What a reader of [`Slots`] sees: nothing once the owner released them.
+pub struct SlotsRef<const N: usize>([Cell<Option<Rc<Callable>>>; N]);
+
+impl<const N: usize> Default for Slots<N> {
+    fn default() -> Self {
+        Self(Rc::new(SlotsRef([const { Cell::new(None) }; N])))
+    }
+}
+
+impl<const N: usize> Slots<N> {
+    /// A reader of these slots.
+    #[must_use]
+    pub fn share(&self) -> Rc<SlotsRef<N>> {
+        Rc::clone(&self.0)
+    }
+
+    /// Slot `index` holds `callable`; the caller drops the one it held, whose
+    /// destructor may run PHP code that reaches the slot again. `callable` comes
+    /// back when there is no such slot.
+    #[must_use]
+    pub fn replace(&self, index: usize, callable: Option<Rc<Callable>>) -> Option<Rc<Callable>> {
+        match self.0.0.get(index) {
+            Some(slot) => slot.replace(callable),
+            None => callable,
+        }
+    }
+}
+
+impl<const N: usize> SlotsRef<N> {
+    /// The callable in slot `index`, a reference the caller holds through its call.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<Rc<Callable>> {
+        self.0.get(index)?.with_taken(|callable| callable.clone())
+    }
+
+    /// Whether slot `index` holds a callable, without taking a reference to it.
+    #[must_use]
+    #[inline]
+    pub fn is_some(&self, index: usize) -> bool {
+        let slot = self.0.get(index);
+        slot.is_some_and(|slot| slot.with_taken(|callable| callable.is_some()))
+    }
+}
+
+impl<const N: usize> Drop for Slots<N> {
+    /// The callables go with their owner: a reader never keeps one.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl<const N: usize> Sealed for Slots<N> {}
+impl<const N: usize> Refs for Slots<N> {
+    fn trace(&self, roots: &mut GcRoots) {
+        self.0.0.trace(roots);
+    }
+}
+impl<const N: usize> Held for Slots<N> {
+    fn release(&self) {
+        self.0.0.release();
+    }
 }
 
 fn deferred(bailed: i32) -> bool {
@@ -280,7 +372,7 @@ fn create(value: &Value) -> Result<Box<Callable>, bailout::Bailout> {
         let mut valid = false;
         let failed = deferred(swr_zend_try_facade_callable(
             value,
-            state.cache.get_mut(),
+            Some(state.cache.get_mut()),
             &mut valid,
         ));
         if !failed {

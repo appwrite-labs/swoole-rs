@@ -21,6 +21,12 @@ use swoole_rs_zend::{
     sys::{HashTable, swr_zend_after_fork, swr_zend_fatal_error, zend_class_entry},
 };
 
+/// PHP's configured temporary directory, copied for storage on an extension object.
+#[must_use]
+pub fn temporary_directory() -> std::ffi::CString {
+    swr_zend_temporary_directory().get().to_owned()
+}
+
 unsafe extern "C" {
     /// `php_get_temporary_directory()`: PHP's temporary directory, which it
     /// works out once and keeps until PHP shuts down.
@@ -302,9 +308,10 @@ pub struct ProcessSteps {
     pub rshutdown: Hook,
 }
 
-/// crates/phpruntime's module startup and request shutdown.
+/// crates/phpruntime's module startup and shutdown and request shutdown.
 pub struct RuntimeSteps {
     pub minit: fn(&swoole_rs_zend::Minit),
+    pub mshutdown: Hook,
     pub rshutdown: Hook,
 }
 
@@ -617,6 +624,7 @@ swoole_rs_zend::exports! {
 /// `PHP_MSHUTDOWN_FUNCTION(swoole)`.
 pub(crate) extern "C" fn swr_v1_phpswoole_mshutdown(_kind: c_int, shutdown: Shutdown<'_>) -> c_int {
     let mut steps = vec![Step::Hook(swoole_rs_zend::host::known_free)];
+    steps.extend(families().map(|families| Step::Hook(families.runtime.mshutdown)));
     steps.extend(optional::mshutdown());
     steps.extend(optional::client_mshutdown());
     steps.extend(families().map(|families| Step::Hook(families.server_mshutdown)));

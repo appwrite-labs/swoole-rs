@@ -168,7 +168,7 @@ build manifest; the extension hash must also stay unchanged across the run.
 `--native-only` (all except `http`
 and `dns`) runs native controls and reports `passed: false`. `php_dns.py`
 rejects c-ares builds, which bypass the converted codec. `php_async.py` bailout
-mode expects exit 43 on PHP 8.2 and 0 on 8.5; other versions are unsupported.
+mode expects the callback's `exit(43)` to end the script at `Event::wait()`.
 `php_pool_fork.py` needs pcntl.
 
 ## Original PHPTs

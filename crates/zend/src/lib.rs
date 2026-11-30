@@ -23,6 +23,7 @@ mod descriptor;
 mod error;
 mod frame;
 mod function;
+mod gc;
 mod helpers;
 pub mod host;
 pub mod local;
@@ -54,6 +55,7 @@ pub use error::{
     type_name, value_error, zend_error,
 };
 pub use function::{Fcc, Function};
+pub use gc::{GcRoots, GcTrace, Held, Refs};
 pub use helpers::{
     EMPTY_FCC, EMPTY_FCI, Record, is_main_thread, long_zval, lookup_ipv4, mkdir_recursive,
     module_loaded, numeric, time, zeroed,

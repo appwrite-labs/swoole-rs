@@ -5,7 +5,8 @@ use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::lent::{Spare, lend_spare};
 
 use crate::{
-    CLOSE_CODE_LEN, CLOSE_REASON_MAX_LEN, LengthError, Opcode, frame_length, header, mask,
+    CLOSE_CODE_LEN, CLOSE_REASON_MAX_LEN, CONTROL_PAYLOAD_MAX_LEN, LengthError, Opcode,
+    frame_length, header, mask,
 };
 
 const FIN: u8 = 1;
@@ -77,10 +78,11 @@ pub enum DecodeErrorKind {
     IncompleteHeader,
     IncompleteBody,
     LengthOverflow,
-    CompressedControl,
+    InvalidControl,
 }
 
-/// A rejected frame retains the header facts read before the error.
+/// A rejected frame's lengths, as far as they were read; an invalid control frame's
+/// header too.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeError {
     pub kind: DecodeErrorKind,
@@ -101,8 +103,8 @@ fn flags(first: u8, second: u8) -> FrameFlags {
 /// untouched.
 ///
 /// # Errors
-/// Incomplete input, an unrepresentable length, or a complete compressed control
-/// frame. Errors retain the decoded header and leave the payload untouched.
+/// Incomplete input, an unrepresentable length, or a complete control frame that is
+/// compressed, not final or over 125 bytes. Errors leave the payload untouched.
 #[inline]
 pub fn decode_in_place(data: &mut [u8]) -> Result<DecodedFrame, DecodeError> {
     let length = data.len();
@@ -115,11 +117,6 @@ pub fn decode_in_place(data: &mut [u8]) -> Result<DecodedFrame, DecodeError> {
         header_length: header,
         ..DecodedFrame::default()
     };
-    if let [first, second, ..] = *data {
-        frame.opcode = Opcode::from_code(first & 15);
-        frame.flags = flags(first, second);
-        frame.length_code = second & 127;
-    }
     let size = measured
         .map_err(|error| DecodeError {
             kind: match error {
@@ -136,9 +133,17 @@ pub fn decode_in_place(data: &mut [u8]) -> Result<DecodedFrame, DecodeError> {
             frame,
         });
     }
-    if frame.opcode.is_control() && frame.flags.is_compressed() {
+    if let [first, second, ..] = *data {
+        frame.opcode = Opcode::from_code(first & 15);
+        frame.flags = flags(first, second);
+        frame.length_code = second & 127;
+    }
+    if frame.opcode.is_control()
+        && (frame.flags.is_compressed()
+            || control_invalid(frame.opcode, frame.flags, frame.payload_length))
+    {
         return Err(DecodeError {
-            kind: DecodeErrorKind::CompressedControl,
+            kind: DecodeErrorKind::InvalidControl,
             frame,
         });
     }
@@ -158,7 +163,7 @@ pub fn decode_in_place(data: &mut [u8]) -> Result<DecodedFrame, DecodeError> {
 /// Close, ping and pong frames must be final and carry at most 125 bytes.
 #[must_use]
 pub fn control_invalid(opcode: Opcode, flags: FrameFlags, length: usize) -> bool {
-    opcode.is_control() && (!flags.is_final() || length > 125)
+    opcode.is_control() && (!flags.is_final() || length > CONTROL_PAYLOAD_MAX_LEN)
 }
 
 /// Why a frame could not be encoded. Rejected inputs leave the output untouched.
@@ -364,8 +369,8 @@ fn decide(frame: DecodedFrame, wire: usize, context: Context) -> Decision {
         },
         ..Decision::default()
     };
-    // Keep upstream's wire-size limits and unusual control offsets verbatim.
-    // These are compatibility policy, not RFC validation.
+    // Keep upstream's unusual control offsets verbatim: a ping or pong is read from
+    // past a minimal header, whatever header it has.
     let (action, error) = match frame.opcode {
         Continuation if !context.has_fragment => (Reject, Error::Orphan),
         Continuation
@@ -389,19 +394,17 @@ fn decide(frame: DecodedFrame, wire: usize, context: Context) -> Decision {
         }
         Text | Binary if !frame.flags.is_final() => (Start, Error::None),
         Text | Binary => (Dispatch, Error::None),
-        Ping | Pong if wire >= 127 => (Reject, Error::ControlTooBig),
+        Ping | Pong if frame.payload_length > CONTROL_PAYLOAD_MAX_LEN => {
+            (Reject, Error::ControlTooBig)
+        }
         Ping | Pong => {
-            result.offset = if wire == 2 {
-                2
-            } else if frame.flags.is_masked() {
-                6
-            } else {
-                2
-            };
+            if frame.payload_length != 0 {
+                result.offset = if frame.flags.is_masked() { 6 } else { 2 };
+            }
             result.length = wire - result.offset;
             (Control, Error::None)
         }
-        Close if wire - 2 > 125 => (Reject, Error::CloseTooBig),
+        Close if frame.payload_length > CONTROL_PAYLOAD_MAX_LEN => (Reject, Error::CloseTooBig),
         Close if context.closing => (ServerClose, Error::None),
         Close => (ClientClose, Error::None),
         Reserved(_) => (Unknown, Error::None),

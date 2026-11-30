@@ -44,7 +44,9 @@ NAME_ONLY = ('accept', 'close', 'read', 'write', 'readv', 'writev', 'sendfile', 
 SYSCALLS = sorted({*KEEP, *NAME_ONLY, 'clone', 'clone3'})
 # A non-blocking read that finds nothing, or send that finds the buffer full; the socket's flags,
 # which decide that it can, are gated.
-WOULD_BLOCK = re.compile(r'(?:read|readv|recvfrom|recvmsg|recvmmsg|write|writev|sendto|sendmsg|sendmmsg|sendfile)\(.*\) = EAGAIN')
+# Or a wait for one child that another child's SIGCHLD interrupts: which child exits first.
+WOULD_BLOCK = re.compile(r'(?:read|readv|recvfrom|recvmsg|recvmmsg|write|writev|sendto|sendmsg|sendmmsg|sendfile)\(.*\) = EAGAIN'
+                         r'|wait4\(.*\) = ERESTARTSYS')
 
 CALL = re.compile(r'(?P<name>\w+)\((?P<args>.*)(?:\)\s+= (?P<result>.*)| <unfinished \.\.\.>\)?)$')
 NOISE = [(re.compile(r'0x[0-9a-f]+'), 'ADDR'), (re.compile(r'htons\(\d+\)'), 'htons(PORT)'),
