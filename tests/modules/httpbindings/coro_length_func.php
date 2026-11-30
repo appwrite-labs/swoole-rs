@@ -10,7 +10,7 @@ Swoole\Coroutine\run(function () {
         $client = new Swoole\Coroutine\Http\Client('127.0.0.1', $server->port);
         $client->set(['keep_alive' => false]);
         $client->get('/');
-        s("get $i", fn() => [$client->statusCode, $client->body]);
+        echo "get $i = $client->statusCode $client->body\n";
         $client->close();
         Swoole\Coroutine::sleep(0.05);
     }

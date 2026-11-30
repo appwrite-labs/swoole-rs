@@ -2,7 +2,12 @@
 // Server\Port methods called on the same port from PHP code its own methods run:
 // set()'s option check warns into an error handler that calls set() and on(), and
 // on() replaces a callable whose destructor calls on() again.
-set_error_handler(null);
+function s(string $label, callable $call): mixed
+{
+    $value = $call();
+    echo "$label = ", is_object($value) ? get_class($value) : json_encode($value), "\n";
+    return $value;
+}
 class Again
 {
     public function __construct(private Swoole\Server\Port $port)
@@ -24,7 +29,7 @@ set_error_handler(static function (int $severity, string $message) use ($port): 
     return true;
 });
 s('set', fn() => $port->set(['no_such_option' => 1, 'open_length_check' => false]));
-echo 'setting = ' . r($port->setting) . "\n";
+s('setting', fn() => $port->setting);
 $again = new Again($port);
 s('on', fn() => $port->on('receive', function () use ($again) {}));
 $again = null;

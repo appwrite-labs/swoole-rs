@@ -138,6 +138,13 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         'mt_rand(0, 128000) can draw 0, and get_safe_random(0) reaches '
         'openssl_random_pseudo_bytes(0), which throws ValueError: about 0.8% of runs on any '
         'engine (#321)',
+        'tests/swoole_process/coro/set_protocol.phpt':
+        "it sends packets of rand(1024, 60000) random bytes and asserts lengthBetween($data, 1024, "
+        "61000), which measures mb_strwidth() in the detected encoding, not bytes: random bytes "
+        "read as UTF-8 are about 5% narrower, so a packet shorter than about 1090 bytes fails on "
+        'any engine (about 51 of the 58977 lengths: 0.9% of runs at 10 packets, 2.1% at 25; local '
+        'loop at 25: upstream 3 of 300, cargo 6 of 198; with lengths forced to 1024-1060, 192 of 200 packets '
+        'on upstream and 190 of 200 on cargo, #5649)',
         'tests/swoole_websocket_server/compression_incompressible.phpt':
         "disconnect() pushes the close frame, then closes the session; the client closes on "
         "receiving it, and when the reactor thread handles that first the session is gone and "
