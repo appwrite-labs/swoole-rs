@@ -15,6 +15,10 @@ use crate::buffer::typed::Front;
 /// ([`OutputQueue::with`]), or across a send ([`OutputQueue::take_queue`]).
 pub struct OutputQueue {
     queue: std::cell::Cell<Option<Box<crate::buffer::Buffer>>>,
+    /// The queue's [`held`](crate::buffer::Buffer::held) bytes as it was last given
+    /// back: every change goes through [`OutputQueue::put_queue`], which records it,
+    /// so a connection's budget reads it without taking the queue (#5704).
+    held: std::cell::Cell<usize>,
 }
 
 fn check(status: Result<(), crate::buffer::Error>) {
@@ -34,6 +38,7 @@ impl OutputQueue {
     /// Gives back the queue [`OutputQueue::take_queue`] took. Aborts when this holds
     /// one again: whatever was queued there meanwhile would be lost.
     pub fn put_queue(&self, queue: Box<crate::buffer::Buffer>) {
+        self.held.set(queue.held());
         if self.queue.replace(Some(queue)).is_some() {
             crate::fatal("a send queue was replaced while it was lent");
         }
@@ -94,6 +99,7 @@ impl Drop for OutputQueue {
 pub fn dispose_queue(queue: Box<crate::buffer::Buffer>) {
     drop(OutputQueue {
         queue: std::cell::Cell::new(Some(queue)),
+        held: std::cell::Cell::new(0),
     });
 }
 
@@ -128,7 +134,7 @@ pub fn swr_cpp_buffer_length(this: &OutputQueue) -> u32 {
 /// [`crate::buffer::Buffer::held`]: queued bytes and sendfile request footprints.
 #[must_use]
 pub fn swr_cpp_buffer_held(this: &OutputQueue) -> usize {
-    this.with(|queue| queue.held())
+    this.held.get()
 }
 
 /// `count()`: queued entries.
@@ -148,6 +154,7 @@ pub fn swr_cpp_buffer_empty(this: &OutputQueue) -> bool {
 pub fn new_buffer(chunk_size: u32) -> Box<OutputQueue> {
     Box::new(OutputQueue {
         queue: std::cell::Cell::new(Some(Box::new(crate::buffer::Buffer::new(chunk_size)))),
+        held: std::cell::Cell::new(0),
     })
 }
 
@@ -346,6 +353,43 @@ mod tests {
             assert_eq!(swr_cpp_buffer_typed_front(&buffer).kind, EntryKind::Close);
         }
         assert_eq!(*destroyed.borrow(), [EntryKind::Sendfile]);
+    }
+
+    /// The held total the queue caches for the connection's budget is always the
+    /// queue's own (queued bytes and sendfile footprints), read before anything
+    /// refreshes it: across appends, file requests, pops, a send that takes the queue
+    /// out and gives it back, a drain, and the queue's end.
+    #[test]
+    fn the_cached_held_total_is_always_the_queues_own() {
+        fn agrees(buffer: &OutputQueue) -> usize {
+            let cached = swr_cpp_buffer_held(buffer);
+            let real = buffer.with(|queue| queue.held());
+            assert_eq!(cached, real, "cached {cached}, real {real}");
+            cached
+        }
+        let buffer = new_buffer(4);
+        assert_eq!(agrees(&buffer), 0, "empty");
+        buffer.append(b"abcdef");
+        assert_eq!(agrees(&buffer), 6, "two chunks of data");
+        assert_eq!(
+            buffer.with(|queue| queue.push_file(Box::new(()), 40)),
+            Ok(())
+        );
+        assert_eq!(agrees(&buffer), 46, "and a file request");
+        buffer.append_from(&[b"gh".as_slice(), b"ij"], 1);
+        assert_eq!(agrees(&buffer), 49, "a vectored append past its offset");
+        swr_cpp_buffer_pop(&buffer);
+        assert_eq!(agrees(&buffer), 45, "a chunk popped");
+        // A send takes the queue out and gives it back.
+        let mut queue = buffer.take_queue().expect("the queue");
+        assert!(queue.pop().is_ok());
+        buffer.put_queue(queue);
+        assert_eq!(agrees(&buffer), 43, "popped while lent");
+        swr_cpp_buffer_pop(&buffer);
+        assert_eq!(agrees(&buffer), 3, "the file request popped");
+        drain(&buffer);
+        assert_eq!(agrees(&buffer), 0, "drained");
+        drop(buffer);
     }
 
     /// `TEST(buffer, zero_byte_append_throws_without_changing_buffer)`.
