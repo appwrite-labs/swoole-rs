@@ -180,7 +180,7 @@ jobs:
         run: |
           changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           echo "$changed"
-          if echo "$changed" | grep -qE '^(native/|tools/(build_(upstream|ext)|arginfo)\.py$|crates/(phpstubs|ext)/|\.github/|\.devcontainer/)'; then
+          if echo "$changed" | grep -qE '^(native/|tools/(build_(upstream|ext)|arginfo)\.py$|crates/(phpstubs|ext|curl)/|\.github/|\.devcontainer/)'; then
             echo ext=true >> "$GITHUB_OUTPUT"
           fi
           # The build variants (variant.yml) whose code this PR touches, as one JSON list.
