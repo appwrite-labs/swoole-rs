@@ -410,9 +410,16 @@ mod tests {
     /// An EINTR under a deadline retries with what is left of it, not the whole
     /// timeout: interrupted at 100 and 180 ms of a 200 ms wait, the call ends near
     /// 200 ms. Re-polling for the original 200 ms after each interrupt ended near 380.
+    /// Linux: SIGRTMAX.
     #[test]
+    #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore = "Miri has no signals")]
     fn an_interrupted_wait_keeps_the_deadline() {
+        /// The waiting thread's id, which only `pthread_kill` reads (a pointer on musl).
+        struct Waiter(libc::pthread_t);
+        // SAFETY: an id the other thread only passes to `pthread_kill`.
+        unsafe impl Send for Waiter {}
+
         extern "C" fn ignore(_: c_int) {}
         fn again(_: usize, _: c_int) -> Option<usize> {
             set_errno(libc::EAGAIN);
@@ -421,12 +428,17 @@ mod tests {
         fn readable() -> i16 {
             libc::POLLIN
         }
+        // SIGRTMAX, which nothing else here uses: SIGUSR1's handler belongs to other
+        // tests running at the same time. Restored below.
+        let signal = libc::SIGRTMAX();
+        // SAFETY: zeroed is a valid empty sigaction.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: a no-op handler without SA_RESTART, so the signal interrupts poll.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = ignore as *const () as libc::sighandler_t;
             assert_eq!(
-                libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()),
+                libc::sigaction(signal, &raw const action, &raw mut previous),
                 0
             );
         }
@@ -437,14 +449,15 @@ mod tests {
             0
         );
         // SAFETY: this thread's own id.
-        let waiter = unsafe { libc::pthread_self() };
+        let waiter = Waiter(unsafe { libc::pthread_self() });
         let start = Instant::now();
         let interrupter = std::thread::spawn(move || {
+            let waiter = waiter;
             for at in [100, 180] {
                 let due = start + Duration::from_millis(at);
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 // SAFETY: the waiting thread outlives this one, which it joins.
-                unsafe { libc::pthread_kill(waiter, libc::SIGUSR1) };
+                unsafe { libc::pthread_kill(waiter.0, signal) };
             }
         });
         let mut nobufs = false;
@@ -462,8 +475,17 @@ mod tests {
         );
         let elapsed = start.elapsed();
         interrupter.join().unwrap();
+        // SAFETY: puts back the disposition this test replaced.
+        assert_eq!(
+            unsafe { libc::sigaction(signal, &raw const previous, std::ptr::null_mut()) },
+            0
+        );
         assert_eq!(result, None);
-        assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+        // Retried after both interrupts (not ended by the first), and within the deadline.
+        assert!(
+            elapsed >= Duration::from_millis(190) && elapsed < Duration::from_millis(300),
+            "{elapsed:?}"
+        );
         // SAFETY: closes the pair this test opened.
         unsafe {
             libc::close(fds[0]);
