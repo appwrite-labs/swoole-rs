@@ -2141,6 +2141,8 @@ impl<H: PoolHost> Pool<'_, H> {
                 return;
             }
             self.with_registry(|registry| registry.detach(pid));
+            // A detached worker no longer counts toward a reload.
+            _ = self.p.with_reload_task(|task| task.remove(pid));
         }
         self.set_read_message(false);
     }
@@ -2167,11 +2169,25 @@ impl<H: PoolHost> Pool<'_, H> {
         if crate::process::pool::bailout_pending() {
             return false;
         }
+        // onWorkerError may have stopped the pool: never fork a replacement then.
+        if !self.running() {
+            self.retire(worker, pid);
+            return true;
+        }
         if self.spawn(worker).is_err() {
             crate::process::pool::defer_bailout();
             return false;
         }
         true
+    }
+
+    /// A worker that exited as `pid` and won't be replaced: its pid forgotten, so
+    /// shutdown neither signals nor waits for it (`map_->erase`, `worker->pid = 0`).
+    fn retire(&mut self, worker: *mut WorkerRecord, pid: c_int) {
+        self.with_registry(|registry| registry.unregister(pid));
+        if let Some(worker) = self.record().own(worker) {
+            worker.set_pid(0);
+        }
     }
 
     /// `ProcessPool::wait`: reap and restart workers until the pool stops, then
@@ -2379,6 +2395,13 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
         }
     }
 
+    fn reaped_while_stopped(&mut self, pid: c_int) {
+        let worker = self.worker_by_pid(pid);
+        if !worker.is_null() {
+            self.retire(worker, pid);
+        }
+    }
+
     fn warn(&self) -> Warn {
         self.h.warn()
     }
@@ -2580,12 +2603,20 @@ mod tests {
         stop: Option<Callback>,
         /// The fixture's record, where `Op::KillTimer` arms the kill timer.
         record: Option<std::ptr::NonNull<PoolRecord>>,
+        /// The op that stops the pool, as `$pool->shutdown()` in its callback does.
+        stop_op: Option<Op>,
     }
 
     impl Script {
         /// Logs `op` and answers it from the script: 1 unless it says otherwise.
         fn ask(&mut self, op: Op, arg: u64) -> i64 {
             self.log.push((op, arg));
+            if self.stop_op == Some(op)
+                && let Some(record) = self.record
+            {
+                // SAFETY: the fixture's record, which outlives its pool.
+                unsafe { record.as_ref() }.running.set(false);
+            }
             if op == Op::KillTimer
                 && let Some(mut record) = self.record
             {
@@ -3007,6 +3038,28 @@ mod tests {
             libc::sigismember(&raw const pending, libc::SIGUSR1)
         };
         assert_eq!(pending, 0, "no signal reached the process group");
+    }
+
+    #[test]
+    fn a_worker_error_that_stops_the_pool_forks_no_replacement() {
+        let mut fixture = Fixture::new(1);
+        let mut script = Script {
+            stop_op: Some(Op::WorkerError),
+            ..Script::default()
+        };
+        script.answers.insert(Op::Fork, 4321);
+        let mut pool = fixture.pool(script);
+        pool.p.set_registry(Some(Box::default()));
+        let worker = pool.worker(0);
+        assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        pool.set_running(true);
+        pool.h.log.clear();
+        // Killed by SIGKILL: an abnormal exit runs onWorkerError, which stops the pool.
+        assert!(pool.reap(4321, libc::SIGKILL));
+        assert_eq!(ops(&pool), [Op::WorkerError], "no fork after the stop");
+        assert_eq!(pool.worker_at(0).pid(), 0, "forgotten");
+        assert!(pool.worker_by_pid(4321).is_null());
+        pool.destroy();
     }
 
     #[test]

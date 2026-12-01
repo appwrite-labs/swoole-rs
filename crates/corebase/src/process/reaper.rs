@@ -53,6 +53,9 @@ pub trait Reap {
     /// The reload completed: free it and run the after-reload callback.
     fn finish_reload(&mut self);
     fn warn(&self) -> Warn;
+    /// A [`Reap::leave_when_stopped`] manager reaped `pid` on the turn it stopped:
+    /// forget that worker, so its shutdown neither signals nor waits for the pid.
+    fn reaped_while_stopped(&mut self, _pid: c_int) {}
 }
 
 /// What one wait returned.
@@ -112,18 +115,22 @@ pub fn run(host: &mut impl Reap) -> Result<(), crate::process::pool::Bailed> {
         if host.bailed() {
             return Err(crate::process::pool::Bailed);
         }
+        // The wait may have reaped a worker before the stop it then dispatched.
+        if host.leave_when_stopped() && !host.running() {
+            if let Ok(Some(pid)) = pid {
+                host.reaped_while_stopped(pid);
+            }
+            break;
+        }
 
-        if let Err(error) = &pid {
-            if host.leave_when_stopped() && !host.running() {
-                break;
+        if let Err(error) = &pid
+            && host.with_reload(|_| ()).is_none()
+        {
+            let code = error.raw_os_error().unwrap_or(0);
+            if code > 0 && code != libc::EINTR {
+                host.wait_failed();
             }
-            if host.with_reload(|_| ()).is_none() {
-                let code = error.raw_os_error().unwrap_or(0);
-                if code > 0 && code != libc::EINTR {
-                    host.wait_failed();
-                }
-                continue;
-            }
+            continue;
         }
 
         if host.running() {
@@ -196,6 +203,8 @@ mod tests {
         skip_no_child: bool,
         escape_at: Option<&'static str>,
         bailed: bool,
+        /// The pool stops while servicing the wait that just returned.
+        stop_at_service: bool,
     }
 
     impl Reap for Script {
@@ -237,6 +246,7 @@ mod tests {
         }
         fn service(&mut self) {
             self.log.push("service".into());
+            self.running &= !self.stop_at_service;
             self.bailed |= self.escape_at == Some("service");
         }
         fn wait_failed(&mut self) {
@@ -262,6 +272,9 @@ mod tests {
         fn warn(&self) -> Warn {
             warn
         }
+        fn reaped_while_stopped(&mut self, pid: c_int) {
+            self.log.push(format!("forget {pid}"));
+        }
     }
 
     thread_local! {
@@ -276,6 +289,22 @@ mod tests {
         s.leave_when_stopped = leave_when_stopped;
         s.skip_no_child = skip_no_child;
         assert!(super::run(s).is_ok());
+    }
+
+    #[test]
+    fn a_worker_reaped_on_the_stopping_turn_is_forgotten_not_restarted() {
+        for (leave, expected) in [
+            (true, vec!["wait nonblock=false", "service", "forget 10"]),
+            (false, vec!["wait nonblock=false", "service"]),
+        ] {
+            let mut script = Script {
+                waits: VecDeque::from([(10, 0)]),
+                stop_at_service: true,
+                ..Script::default()
+            };
+            run(&mut script, leave, false);
+            assert_eq!(script.log, expected, "leave_when_stopped: {leave}");
+        }
     }
 
     #[test]
