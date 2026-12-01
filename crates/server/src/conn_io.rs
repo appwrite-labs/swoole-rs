@@ -364,7 +364,10 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
             del_id(timer);
             sock.edit(SocketFields::take_send_timer);
         } else if let Some(port) = port {
-            delay_held(Some(timer), port.max_idle_time.get().c_cast::<c_long>());
+            delay_held(
+                Some(timer),
+                (port.max_idle_time.get() * 1000.0).c_cast::<c_long>(),
+            );
         }
     }
     if !conn.peer_closed() && !removed && empty {
@@ -603,11 +606,14 @@ pub(crate) fn close_connection(
     {
         (crate::port_config::methods().destroy_http_request)(conn);
     }
-    if let Some(session) = state.session(conn.session_id()) {
-        session.set_fd(0);
+    {
+        let _guard_slot = conn.hold_slot();
+        if let Some(session) = state.session(conn.session_id()) {
+            session.set_fd(0);
+        }
+        conn.active().store(false, Release);
     }
     lower_max_fd(state, fd);
-    conn.active().store(false, Relaxed);
     conn.clear_object();
     // The slot's last write, after the socket leaves it and before close(fd): an
     // accept that gets the fd back acquires it before reusing the slot.

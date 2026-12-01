@@ -205,7 +205,7 @@ fn send(call: &Call) {
             let socket = if server_socket == -1 {
                 serv.dgram_socket(3)
             } else {
-                serv.server_socket(server_socket)
+                serv.server_socket(server_socket, 6)
             };
             let sent = socket_sendto(socket, path.bytes_with_nul(), 0, payload) > Some(0);
             return call.set_bool(sent);
@@ -254,7 +254,7 @@ fn sendto(call: &Call) {
     let socket = if server_socket < 0 {
         Some(socket)
     } else {
-        serv.server_socket(server_socket)
+        serv.server_socket(server_socket, socket.1)
     };
     call.set_bool(socket_sendto(socket, host, port, data).is_some());
 }

@@ -107,6 +107,8 @@ require the selected extension to pass every case; integrate/compare loops run
 both native and selected engines. Missing SSL support remains a failure of this
 required gate, never a passing capability exclusion.
 
+### Server startup and shutdown
+
 - `test_thread_startup.py` (ZTS variant) injects a throwing `__serialize` and a
   delayed `listen()` failure, checking the original exception and absence of
   worker bootstrap side effects. It also checks a throwing `__unserialize`
@@ -118,3 +120,37 @@ required gate, never a passing capability exclusion.
 - The unchanged `swoole_http2_server/header_block_send_failure.phpt` also covers
   response teardown after a BASE server returns to its enclosing Process worker:
   late response accounting must not access the released server.
+
+### Session queries and explicit listener sockets
+
+`session_validation.rs` runs in `cargo test -p swoole-rs-server --lib`.
+It covers TLS readiness, closing-state query results, bind/protect mutations,
+stale pause/resume requests, copied client metadata across an actual descriptor
+reuse, and rejection of accepted sockets or listeners of the wrong protocol.
+The reuse case runs in a child test process so parallel tests cannot take its fd.
+It uses the snapshot values from
+`core-tests/src/server/connection_state.cpp`'s
+`cached_reader_cannot_account_data_to_a_reused_descriptor` (100 queued bytes and
+last-dispatch time 123), but is a focused query regression, not a port of that
+TEST's receive-accounting assertions. A separate concurrent test alternates two
+session generations while three readers verify that each copied snapshot belongs
+to the requested generation. Heartbeat tests cover protected, TLS-unready,
+closing, and already-requested forced closes.
+
+Original PHPT coverage is run unchanged through `corpus/upstream/run.py`:
+`swoole_server/{pause_in_eof_callback,pause_with_pending_output,heartbeat,
+heartbeat_true,heartbeat_with_base,connection_iterator_offset_exists,
+sendto_invalid_server_socket}.phpt`.
+
+### Send cleanup and heartbeat delivery
+
+- `heartbeat_close.rs` ports v6.3.0 `ConnectionState.delayed_heartbeat_close_rechecks_activity_and_protection`:
+  a one-second idle limit, activity refreshed after the candidate, protection toggled before delivery,
+  and exactly one notification after unprotect. It also checks owner mismatch, reactor shutdown and retired sessions.
+- `queued_send.rs` exercises failed queued sendfile cleanup with an owned file truncated after enqueue and
+  data behind it: transport closure discards the data and removes the file. A blocked 1.25-second send timer
+  starts and rearms at 1250 ms, then disappears once output drains.
+- `send_waiters.rs` runs the production waiter drain with cancellation making no callback or queue change:
+  every waiter is attempted once, and a bailout stops draining without retaining a queue borrow.
+- The unchanged `swoole_server/bug_6196`, `send_after_peer_close`, heartbeat and sendfile PHPTs run through
+  the official upstream runner on the built extension.

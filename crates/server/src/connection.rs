@@ -137,13 +137,6 @@ pub fn add<'a>(
     } else {
         (fd % c_int::from(config.reactor_num.get())).c_cast::<u8>()
     };
-    // The fd's last connection, closed on a reactor thread, published the slot with
-    // its last write: acquire that before reusing it.
-    conn.closed().load(Acquire);
-    // Upstream zeroes the slot up to `closed`; other reactor threads read `active`.
-    conn.active().store(false, Relaxed);
-    state.tables_ref().reset_connection(fd);
-
     // `sw_spinlock`, with `SW_SPINLOCK_LOOP_N`.
     let cpus = u32::from(swoole_rs_corebase::swr_v1_core_cpu_num());
     swoole_rs_corebase::utilities::swr_v1_utils_spinlock(Some(&gs.spinlock), cpus, 1024);
@@ -174,7 +167,6 @@ pub fn add<'a>(
         return Err(sock);
     }
     gs.session_round.store(session_id, Relaxed);
-    conn.open_session(session_id);
     let buffer_size = ls.socket_buffer_size.get().cast_unsigned();
     let socket = sock.socket();
     socket.edit(|s| {
@@ -214,7 +206,13 @@ pub fn add<'a>(
     if !ls.ssl {
         socket.edit(SocketFields::allow_direct_send);
     }
+    let guard = conn.hold_slot();
+    conn.closed().load(Acquire);
+    conn.active().store(false, Relaxed);
+    state.tables_ref().reset_connection(fd);
+    conn.open_session(session_id);
     init(serv, conn, ls, sock, server_fd, reactor_id);
+    drop(guard);
 
     let bounds = state.fd_bounds(gs);
     state.locked.lock();
@@ -390,18 +388,28 @@ pub(crate) fn idle_timeout(serv: view::Server<'_>, reactor: Reactor, conn: Conne
     let active = conn
         .socket()
         .map_or_default(|s| s.read(|s| s.active_within(now, idle * 1000.0)));
-    if !active && begin_idle_close(serv, reactor, conn) {
+    if !active && begin_idle_close(serv, reactor, conn, None) {
         reactor.trigger_close(&mut conn.event(0, 0));
     }
 }
 
 /// Detach an expired (or over-budget) stream and signal EOF before dispatching its close
-/// notification.
+/// notification. A queued heartbeat rechecks its original generation, owner and
+/// current activity under the same slot lock as `protect()`, before publishing close.
 pub(crate) fn begin_idle_close(
     serv: view::Server<'_>,
     reactor: Reactor,
     conn: Connection<'_>,
+    heartbeat_session: Option<c_long>,
 ) -> bool {
+    let guard = conn.hold_slot();
+    if let Some(session) = heartbeat_session
+        && (!conn.current_session(session)
+            || u16::from(conn.reactor_id()) != reactor.handle().id()
+            || serv.healthy(swoole_rs_corebase::microtime(), conn))
+    {
+        return false;
+    }
     let Some(socket) = conn.socket() else {
         return false;
     };
@@ -419,6 +427,10 @@ pub(crate) fn begin_idle_close(
         || (conn.ssl() && !conn.ssl_ready())
         || socket.read(SocketFields::tls_handshaking)
     {
+        // Publish the close before releasing the lock shared with protect().
+        conn.set_close_force(true);
+        // Physical cleanup can call back into the server and reacquire this slot.
+        drop(guard);
         crate::conn_io::close_connection(serv, reactor, Some(socket));
         return false;
     }

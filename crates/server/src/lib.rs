@@ -101,3 +101,7 @@ pub use server_object::SharedServer;
 pub use tcp_info::tcp_fields;
 
 pub use reactor_ops::pool_bus_set_allocator;
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/session_validation.rs"]
+mod session_validation;
