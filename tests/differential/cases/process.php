@@ -2,6 +2,11 @@
 $pool = s('pool.new', fn() => new Swoole\Process\Pool(1));
 s('pool.stop', fn() => $pool->stop());
 s('pool.getProcess', fn() => $pool->getProcess());
+// A socket pool listens once: a second listen() warns and returns false.
+$listening = new Swoole\Process\Pool(1, SWOOLE_IPC_SOCKET);
+s('pool.listen', fn() => $listening->listen('127.0.0.1', 0));
+s('pool.listen.again', fn() => $listening->listen('127.0.0.1', 0));
+unset($listening);
 $process = new Swoole\Process(fn() => null);
 s('process.read.zero', fn() => $process->read(0));
 s('process.read.negative', fn() => $process->read(-1));

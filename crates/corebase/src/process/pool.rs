@@ -228,6 +228,8 @@ pub struct PoolIpc {
 struct Stream {
     listener: Option<Connection>,
     file: Option<CString>,
+    /// The listener is a unix stream socket, whose `file` is unlinked when freed.
+    unix: bool,
     port: c_int,
     connection: Option<Connection>,
     response: Option<Vec<u8>>,
@@ -733,6 +735,7 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
     let stream = listener.then_some(Stream {
         listener: None,
         file: None,
+        unix: false,
         port: 0,
         connection: None,
         response: None,
@@ -744,27 +747,35 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
 }
 
 /// Free the state, which the caller takes back from the handle [`pool_ipc_new`]
-/// leaked; `close` frees the listener. A listener's address is a socket file,
-/// unlinked as upstream does (a TCP host is unlinked too, harmlessly).
+/// leaked; `close` frees the listener. A unix listener's socket file is unlinked;
+/// a TCP listener's host is only an address, never a file to remove.
 pub fn pool_ipc_free(ipc: PoolIpc, close: impl FnOnce(Connection)) {
     if let Some(stream) = ipc.stream
         && let Some(listener) = stream.listener
     {
-        if let Some(file) = &stream.file {
+        if stream.unix
+            && let Some(file) = &stream.file
+        {
             _ = crate::sys::unlink(file);
         }
         close(listener);
     }
 }
 
-/// Record a stream listener's address before it is created: false when the pool
-/// has no stream socket.
-pub(crate) fn swr_v1_process_pool_ipc_address(ipc: &mut PoolIpc, host: &CStr, port: c_int) -> bool {
+/// Record a stream listener's address before it is created (`unix`: a socket file):
+/// false when the pool has no stream socket.
+pub(crate) fn swr_v1_process_pool_ipc_address(
+    ipc: &mut PoolIpc,
+    host: &CStr,
+    port: c_int,
+    unix: bool,
+) -> bool {
     let Some(stream) = ipc.stream.as_mut() else {
         return false;
     };
     stream.file = Some(host.to_owned());
     stream.port = port;
+    stream.unix = unix;
     true
 }
 
@@ -1077,7 +1088,9 @@ mod tests {
         let ipc = pool_ipc_new(false);
         // SAFETY: a live handle.
         unsafe {
-            assert!(!swr_v1_process_pool_ipc_address(&mut *ipc, c"/tmp/x", 1));
+            assert!(!swr_v1_process_pool_ipc_address(
+                &mut *ipc, c"/tmp/x", 1, true
+            ));
             assert!(pool_ipc_address(&*ipc).is_none());
             assert!(swr_v1_process_pool_ipc_listener(&*ipc).is_none());
             pool_ipc_free(*Box::from_raw(ipc), |_| {});
