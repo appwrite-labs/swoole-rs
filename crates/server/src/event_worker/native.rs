@@ -155,10 +155,23 @@ fn accept(serv: view::Server<'_>, worker: Worker<'_>, info: &DataHead, payload: 
             _ = crate::factory::end(serv, info.fd, 0);
         }
         Some(ServerEvent::Connect) => {
-            if info.len > 0 {
-                store_client_cert(serv, info, payload);
+            let fd = state
+                .session(info.fd)
+                .filter(|session| session.id() == info.fd)
+                .map(crate::records::Session::fd);
+            if let Some(fd) = fd
+                && state
+                    .tables_ref()
+                    .connection_at(fd)
+                    .is_some_and(|conn| conn.claim_connect(info.fd))
+            {
+                if info.len > 0 {
+                    payload.with(serv, |cert| {
+                        crate::records::store_session_cert(fd, info.fd, cert);
+                    });
+                }
+                callbacks.event(EventSlot::Connect, serv, info);
             }
-            callbacks.event(EventSlot::Connect, serv, info);
         }
         Some(ServerEvent::BufferFull) => callbacks.event(EventSlot::BufferFull, serv, info),
         Some(ServerEvent::BufferEmpty) => callbacks.event(EventSlot::BufferEmpty, serv, info),
@@ -227,13 +240,6 @@ fn run_task(
     if result.is_ok() {
         worker.add_request_count();
         serv.counters().request_count.fetch_add(1, Relaxed);
-    }
-}
-
-/// The session's client certificate, sent with its connect event.
-fn store_client_cert(serv: view::Server<'_>, info: &DataHead, payload: Payload<'_>) {
-    if let Some(conn) = serv.state().connection(info.fd, Lookup::Verified) {
-        payload.with(serv, |cert| conn.store_client_cert(cert));
     }
 }
 
@@ -746,12 +752,39 @@ pub(crate) fn send_to_reactor_thread(serv: view::Server<'_>, head: &DataHead) ->
     let (tables, config) = (serv.state().tables_ref(), serv.config());
     // `serv->get_reactor_pipe_socket(session_id, info->reactor_id)`.
     let pipes = c_long::from(tables.reactor_pipe_num.get());
+    let session = if head.event() == Some(ServerEvent::Incoming) {
+        0
+    } else {
+        head.fd
+    };
     let id = c_long::from(head.reactor_id)
-        + head.fd.checked_rem(pipes).unwrap_or(0) * c_long::from(config.reactor_num.get());
+        + session.checked_rem(pipes).unwrap_or(0) * c_long::from(config.reactor_num.get());
     let pipe = serv
         .worker_record(u16::try_from(id).unwrap_or(u16::MAX))
         .and_then(|worker| worker_pipe(worker, false));
     let pipe = pipe?;
+    // Accepted sockets originate on the master or a DTLS listener reactor. Each
+    // producer queues writes on its own wrapper, registered only in its event loop.
+    let producer = if head.event() == Some(ServerEvent::Incoming) {
+        let state = serv.state();
+        Some(
+            if swoole_rs_corebase::thread_kind() == crate::THREAD_MASTER {
+                state.message_bus()
+            } else {
+                state
+                    .tables_ref()
+                    .reactor_thread(usize::from(swoole_rs_corebase::thread_id()))?
+                    .message_bus()
+            },
+        )
+    } else {
+        None
+    };
+    let pipe = if let Some(bus) = producer.as_ref() {
+        bus.pipe_socket(*pipe)?
+    } else {
+        pipe
+    };
     let info = process::process_pool::head_view(head);
     if swoole_rs_corebase::reactor::event_api::swoole_event_is_available() {
         swoole_rs_corebase::reactor::event_api::event_write(pipe, &info)

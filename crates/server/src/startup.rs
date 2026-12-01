@@ -390,6 +390,9 @@ pub(crate) fn start_master_thread(serv: view::Server<'_>, reactor: Reactor) -> b
         );
     }
     reactor.hold_server(serv);
+    if mode != Mode::Base && !single {
+        crate::server_methods::init_pipe_sockets(serv, state.message_bus(), None);
+    }
     let accept: swoole_rs_corebase::reactor::Handler = crate::server_methods::accept_connection;
     reactor.set_handlers(FD_STREAM_SERVER, Some(accept), None, ConnectionDefault);
     if let Some(pipe) = config.command_pipe() {
@@ -928,7 +931,11 @@ mod tests {
 
     #[test]
     fn master_thread_by_mode() {
-        let live = LiveServer::new();
+        let mut live = LiveServer::new();
+        live.tables_mut().message_bus = Some(Box::new(crate::reactor_ops::PoolBus::std(
+            swoole_rs_bus::MessageBus::create(8192),
+        )));
+        live.counters().start.store(true, Relaxed);
         config(&live).reactor_num.set(4);
         let master = |mode: Mode| {
             set_mode(&live, mode);

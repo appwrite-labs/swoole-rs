@@ -479,6 +479,7 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
         return false;
     }
     c.set_closing(true);
+    c.prevent_connect(id);
     // `if_do_close_callback`: once, by whoever sets `closed`.
     let on_close = state.callbacks.slot(CallbackKind::Close);
     if on_close.is_set()

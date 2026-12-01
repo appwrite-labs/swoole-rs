@@ -106,3 +106,33 @@ the loaded production extension through PHP's official runner. Candidate loops
 require the selected extension to pass every case; integrate/compare loops run
 both native and selected engines. Missing SSL support remains a failure of this
 required gate, never a passing capability exclusion.
+
+The final v6.3.0 `core-tests/src/server/connection_state.cpp` handoff cases run as
+Rust server unit tests in `connection_handoff.rs` (`connection::handoff_tests`).
+They retain the original real TCP accepts, Unix datagram queue saturation, callback
+counts and counter/descriptor assertions. Descriptor-reclamation assertions run in
+isolated test processes so another parallel test cannot reuse the just-closed fd.
+The notification carries an fd key; a mutex-protected pending table owns the socket
+until its reactor takes it or shutdown discards it. No pointer is serialized.
+
+| Upstream fixture/test | Rust test |
+| --- | --- |
+| `ConnectionHandoff.accept_handoff_is_unpublished_until_the_owner_adopts_it` | same name |
+| `ConnectionHandoff.failed_accept_send_releases_the_unpublished_socket` | same name |
+| `ConnectionHandoff.kernel_queued_handoff_survives_the_sender_scope` | same name |
+| `ConnectionHandoff.discarded_unsent_handoff_closes_without_a_close_callback` | same name |
+| `ConnectionHandoff.unread_kernel_handoff_is_reclaimed_during_shutdown` | same name |
+| `ConnectionHandoff.process_factory_accounts_once_and_worker_consumes_once` | same name |
+| `ConnectionHandoff.process_factory_discard_keeps_the_session_and_does_not_count_a_dispatch` | same name |
+| `ConnectionHandoff.process_factory_rolls_back_accounting_when_pipe_write_fails` | same name |
+| `ConnectionHandoff.process_factory_does_not_count_connect_certificate_payloads` | same name |
+| `ConnectionState.connect_callback_is_claimed_once_and_late_events_are_discarded` | same name |
+| `ConnectionState.close_command_retry_cannot_reenable_connect_delivery` | same name; the session-tagged connect claim records that close has ruled out delivery, independently of the close callback claim |
+| `ConnectionState.published_abort_counts_only_as_a_close` | same name |
+
+Additional cases reject adoption after shutdown starts, fail TLS setup before
+publication, and balance a failed connect notification with one published close.
+The original `tests/swoole_server/accept_reactor_owner.phpt` and
+`tests/swoole_server/ssl/dtls_reactor_owner.phpt` exercise reactor ownership with
+multiple reactors; run them through the official runner using an `inventory.py`
+manifest for the `swoole_server` family.
