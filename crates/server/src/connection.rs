@@ -155,9 +155,9 @@ pub fn add<'a>(
             continue;
         };
         if session.fd() == 0 {
-            session.set_fd(fd);
             session.set_id(session_id);
             session.set_reactor_bits((session.reactor_bits() & !0xff) | u32::from(reactor_id));
+            session.set_fd(fd);
             found = true;
             break;
         }

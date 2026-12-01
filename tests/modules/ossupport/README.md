@@ -1,5 +1,16 @@
 # ossupport tests
 
+## AIO pool
+
+`cargo test -p swoole-rs-corebase --lib startup` covers failed core-worker
+startup (before any worker and after one worker), cleanup and retry, rejected
+completion-pipe registration, and pool acquisition failure after registration.
+The failure paths must leave no worker, registered socket or open pipe end behind.
+
+`ossupport::pool::tests::thread_starts_with_signals_blocked` ports
+`core-tests/src/os/async.cpp`'s `async.thread_starts_with_signals_blocked`,
+including both initially blocked and unblocked signal masks.
+
 ## Ported GoogleTests
 
 `core-tests/src/os/msg_queue.cpp` no longer builds: `include/swoole_msg_queue.h`
