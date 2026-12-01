@@ -907,21 +907,21 @@ fn wait_with(
         tv_sec: 0,
         tv_nsec: 1_000_000_000,
     };
-    let take_token = || {
-        a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    };
+    let take_token = || a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst);
     loop {
-        if take_token() {
+        if take_token().is_ok() {
             return true;
         }
         let left = deadline.map_or(Some(refused), |deadline| deadline.remaining().map(relative));
         if left.is_some_and(|left| left.tv_sec == 0 && left.tv_nsec == 0) {
             // A wakeup can publish after the first CAS while the clock is read.
-            if take_token() {
-                return true;
+            // A nonzero word cannot wait: preserve FUTEX_WAIT's EAGAIN even
+            // when the deadline expired before the first syscall.
+            match take_token() {
+                Ok(_) => return true,
+                Err(0) => crate::set_errno(ETIMEDOUT),
+                Err(_) => crate::set_errno(EAGAIN),
             }
-            crate::set_errno(ETIMEDOUT);
             return false;
         }
         let result = park(left.as_ref());
@@ -933,7 +933,7 @@ fn wait_with(
             }
             continue;
         }
-        return result == 0 && take_token();
+        return result == 0 && take_token().is_ok();
     }
 }
 

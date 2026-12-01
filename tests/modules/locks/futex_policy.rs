@@ -58,3 +58,21 @@ fn invalid_timeout_is_refused_unless_a_token_is_already_ready() {
     }));
     assert_eq!(crate::sys::errno(), libc::EINVAL);
 }
+
+#[test]
+fn an_expired_deadline_preserves_the_nonzero_word_result() {
+    let deadline = Deadline::from_futex_timeout(f64::MIN_POSITIVE);
+    assert!(deadline.unwrap().remaining().unwrap().is_zero());
+    for value in [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+        let word = AtomicU32::new(value);
+        crate::set_errno(libc::EDOM);
+        assert_eq!(super::wait(&word, deadline), value == 1, "word {value:#x}");
+        let expected = match value {
+            0 => libc::ETIMEDOUT,
+            1 => libc::EDOM,
+            _ => libc::EAGAIN,
+        };
+        assert_eq!(crate::sys::errno(), expected, "word {value:#x}");
+        assert_eq!(word.load(SeqCst), if value == 1 { 0 } else { value });
+    }
+}

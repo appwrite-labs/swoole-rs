@@ -16,7 +16,10 @@ are sent, and the signal handler is held past the original deadline to check the
 total timeout budget. A companion checks that a wakeup published while interrupted
 survives that deadline. `futex_policy.rs` injects syscall outcomes to cover the
 0/1-word EAGAIN race, EINTR retry, invalid timeouts and a late token after syscall
-failure. The existing wait-registry tests exercise the non-futex implementation.
+failure. An expired-deadline regression retains immediate EAGAIN for non-waitable
+words, a ready token for 1, and ETIMEDOUT for 0, including when a very short budget
+expires before the first syscall. The original oracle's timeout/word matrix stays
+unchanged. The existing wait-registry tests exercise the non-futex implementation.
 
 `gate.rs` and `constructor.rs` (the `locks_gate` and `locks_constructor` tests of `swoole-rs-corebase`,
 so they run in the PR tier's `rust` job and `corebase-unit`) are the former `gate.cc` and
