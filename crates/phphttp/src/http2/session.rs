@@ -161,6 +161,99 @@ impl Budgeted {
     }
 }
 
+/// A session's share of its connection's budget, which the session and its streams
+/// hold: what streams that went had charged is kept as a spare, up to one stream's
+/// charge ([`SPARE`]), for the next stream to take without touching the connection.
+/// The spare counts as held: the budget sees at most [`SPARE`] more per session than
+/// is allocated, never less, and the spare is refunded when the last holder goes.
+pub(crate) struct Pool {
+    budget: Budgeted,
+    spare: Spare,
+}
+
+/// The most a [`Pool`] keeps charged for streams to come: one stream and its block.
+const SPARE: usize = STREAM_FOOTPRINT + CHARGE_BLOCK;
+
+impl Pool {
+    fn new(budget: Budgeted) -> Self {
+        Self {
+            budget,
+            spare: Spare::default(),
+        }
+    }
+
+    /// Whether `more` bytes fit: taken from the spare when it holds them, else
+    /// charged to the connection.
+    #[inline]
+    fn take(&self, more: usize) -> bool {
+        self.spare.take(more, |more| self.budget.try_charge(more))
+    }
+
+    /// [`Self::take`], logging a refusal as `what`.
+    fn charge(&self, more: usize, what: &str) -> bool {
+        self.spare.take(more, |more| self.budget.charge(more, what))
+    }
+
+    /// `less` bytes a stream had charged come back to the spare; past [`SPARE`],
+    /// the rest is refunded to the connection.
+    #[inline]
+    fn give_back(&self, less: usize) {
+        self.spare
+            .give_back(less, |surplus| self.budget.refund(surplus));
+    }
+
+    /// The session's own charge goes with it.
+    fn refund(&self, less: usize) {
+        self.budget.refund(less);
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.budget.refund(self.spare.held());
+    }
+}
+
+/// What a [`Pool`] holds charged for no stream, at most [`SPARE`].
+#[derive(Default)]
+struct Spare(Cell<usize>);
+
+impl Spare {
+    /// Whether `more` bytes fit: from the spare when it holds them, else as
+    /// `charge` says.
+    #[inline]
+    fn take(&self, more: usize, charge: impl FnOnce(usize) -> bool) -> bool {
+        let spare = self.0.get();
+        if more <= spare {
+            self.0.set(spare - more);
+            return true;
+        }
+        charge(more)
+    }
+
+    /// `less` bytes come back; past [`SPARE`], the rest goes to `refund`.
+    #[inline]
+    fn give_back(&self, less: usize, refund: impl FnOnce(usize)) {
+        let spare = self.0.get() + less;
+        if spare <= SPARE {
+            self.0.set(spare);
+        } else {
+            self.overflow(spare, refund);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow(&self, spare: usize, refund: impl FnOnce(usize)) {
+        self.0.set(SPARE);
+        refund(spare - SPARE);
+    }
+
+    fn held(&self) -> usize {
+        self.0.get()
+    }
+}
+
 /// Session fds and stream ids are small native counters, never peer-chosen
 /// hash keys: hash them by a multiply instead of `SipHash`.
 #[derive(Default)]
@@ -227,8 +320,8 @@ pub(crate) struct SessionState {
     default_ctx: Hold,
     handle: Handler,
     /// The connection's budget, charged [`SESSION_FOOTPRINT`] for the session before
-    /// it was made, and refunded with it.
-    budget: Option<Budgeted>,
+    /// it was made, and refunded with it; its streams share it.
+    budget: Option<Rc<Pool>>,
     /// The last new stream the budget refused, whose header block is still
     /// decoded (the HPACK table is the connection's) with no stream to hold it.
     refused: Cell<u32>,
@@ -236,8 +329,8 @@ pub(crate) struct SessionState {
 
 impl Drop for SessionState {
     fn drop(&mut self) {
-        if let Some(budget) = self.budget {
-            budget.refund(SESSION_FOOTPRINT);
+        if let Some(pool) = &self.budget {
+            pool.refund(SESSION_FOOTPRINT);
         }
     }
 }
@@ -262,9 +355,9 @@ pub(crate) struct StreamState {
     pub(crate) request_cid: Cell<i64>,
     pub(crate) header_sender: Cell<Option<swoole_rs_phpcoroutines::Coroutine>>,
     waiting: swoole_rs_phpcoroutines::Waiter,
-    /// The connection's budget, and what the stream has charged it: refunded when
-    /// the stream goes.
-    budget: Option<Budgeted>,
+    /// The session's share of the connection's budget, and what the stream has
+    /// charged it: given back when the stream goes.
+    budget: Option<Rc<Pool>>,
     charge: Charge,
 }
 
@@ -326,8 +419,8 @@ impl Charge {
 
 impl Drop for StreamState {
     fn drop(&mut self) {
-        if let Some(budget) = self.budget {
-            budget.refund(self.charge.charged.get());
+        if let Some(pool) = &self.budget {
+            pool.give_back(self.charge.charged.get());
         }
     }
 }
@@ -365,6 +458,7 @@ impl SessionState {
         handle: Handler,
         budget: Option<Budgeted>,
     ) -> Self {
+        let budget = budget.map(|budget| Rc::new(Pool::new(budget)));
         // The peer need not send every setting: start from the defaults.
         let local = defaults();
         Self {
@@ -474,15 +568,13 @@ impl SessionState {
             return self.streams.with_taken(|streams| streams.get(&id).cloned());
         }
         // With a block of credit for its header fields when there is room for it.
-        let (charged, credit) = match self.budget {
+        let (charged, credit) = match self.budget.as_deref() {
             // Without a budget (a coroutine socket's session), no charge ever runs out.
             None => (0, usize::MAX),
-            Some(budget) if budget.try_charge(STREAM_FOOTPRINT + CHARGE_BLOCK) => {
+            Some(pool) if pool.take(STREAM_FOOTPRINT + CHARGE_BLOCK) => {
                 (STREAM_FOOTPRINT + CHARGE_BLOCK, CHARGE_BLOCK)
             }
-            Some(budget) if budget.charge(STREAM_FOOTPRINT, "HTTP/2 stream") => {
-                (STREAM_FOOTPRINT, 0)
-            }
+            Some(pool) if pool.charge(STREAM_FOOTPRINT, "HTTP/2 stream") => (STREAM_FOOTPRINT, 0),
             Some(_) => return None,
         };
         let hold = self.default_ctx().stream_context(self.fd, id);
@@ -498,7 +590,7 @@ impl SessionState {
             request_cid: Cell::default(),
             header_sender: Cell::default(),
             waiting: swoole_rs_phpcoroutines::Waiter::default(),
-            budget: self.budget,
+            budget: self.budget.clone(),
             charge: Charge {
                 charged: Cell::new(charged),
                 credit: Cell::new(credit),
@@ -555,11 +647,11 @@ impl StreamState {
     #[cold]
     #[inline(never)]
     fn charge_ahead(&self, more: usize, what: &str) -> bool {
-        let budget = self.budget;
+        let pool = self.budget.as_deref();
         self.charge.take_ahead(
             more,
-            |block| budget.is_none_or(|budget| budget.try_charge(block)),
-            |short| budget.is_none_or(|budget| budget.charge(short, what)),
+            |block| pool.is_none_or(|pool| pool.take(block)),
+            |short| pool.is_none_or(|pool| pool.charge(short, what)),
         )
     }
 
@@ -683,6 +775,41 @@ mod tests {
         assert_eq!(charge.credit.get(), 0);
         assert!(!charge.take(1, admit, admit), "past the budget");
         assert_eq!(charge.charged.get(), CHARGE_BLOCK + 110, "what is refunded");
+    }
+
+    /// A stream's charge comes back to the session's spare, which the next stream
+    /// takes without charging the connection; past one stream's charge the rest is
+    /// refunded.
+    #[test]
+    fn a_session_keeps_one_streams_charge_for_the_next() {
+        let spare = Spare::default();
+        let mut charged = 0;
+        let mut refunded = 0;
+        assert!(spare.take(SPARE, |more| {
+            charged += more;
+            true
+        }));
+        assert_eq!(
+            (charged, spare.held()),
+            (SPARE, 0),
+            "the first stream is charged"
+        );
+        spare.give_back(SPARE, |less| refunded += less);
+        assert_eq!((refunded, spare.held()), (0, SPARE), "kept for the next");
+        assert!(spare.take(SPARE, |_| unreachable!("taken from the spare")));
+        assert_eq!(spare.held(), 0);
+        spare.give_back(SPARE, |less| refunded += less);
+        spare.give_back(100, |less| refunded += less);
+        assert_eq!(
+            (refunded, spare.held()),
+            (100, SPARE),
+            "past one stream, refunded"
+        );
+        assert!(
+            !spare.take(SPARE + 1, |_| false),
+            "past the spare, the budget decides"
+        );
+        assert_eq!(spare.held(), SPARE, "a refusal takes nothing");
     }
 
     /// A compact Cookie of many pairs is charged what its `$cookie` entries and
