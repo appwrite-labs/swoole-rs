@@ -210,6 +210,19 @@ fn waits(nobufs: &mut bool) -> bool {
     swoole_rs_corebase::reactor::catch_error(errno(), nobufs) == Caught::Wait
 }
 
+/// A stream chunk's `readv` of `n` bytes after its header was peeked (#5959): the
+/// bytes, or how `read` stops. The peer's end is an error (`None`); a failed read
+/// is not the peeked chunk arriving, so it waits (`Some(0)`) when `catch_error`
+/// says to (nothing to read yet) and otherwise fails (`None`), as v6.3.0's
+/// `catch_read_error(errno) == SW_WAIT ? SW_OK : SW_ERR` does.
+fn chunk_read(n: Option<usize>, nobufs: &mut bool) -> Result<usize, Option<usize>> {
+    match n {
+        Some(0) => Err(None),
+        Some(n) => Ok(n),
+        None => Err(waits(nobufs).then_some(0)),
+    }
+}
+
 impl Bus {
     fn new(buffer_size: usize) -> Self {
         Self {
@@ -515,14 +528,14 @@ impl Bus {
                                     spare.readv_after(fd, header)
                                 })
                             });
-                            if n == Some(0) {
-                                state.event = Some(Event::ReadvClosed);
-                                break 'chunk Err(None);
+                            match chunk_read(n, nobufs) {
+                                Ok(n) => Some(n),
+                                Err(closed @ None) if n == Some(0) => {
+                                    state.event = Some(Event::ReadvClosed);
+                                    break 'chunk Err(closed);
+                                }
+                                Err(stop) => break 'chunk Err(stop),
                             }
-                            if n.is_none() && waits(nobufs) {
-                                break 'chunk Err(Some(0));
-                            }
-                            n
                         })
                     })
                 })
@@ -1154,6 +1167,31 @@ mod tests {
         (0..length)
             .map(|i| u8::try_from(i % 251).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_failed_chunk_read_stops_the_read() {
+        let mut nobufs = false;
+        assert_eq!(
+            chunk_read(Some(64), &mut nobufs),
+            Ok(64),
+            "the chunk's bytes"
+        );
+        assert_eq!(
+            chunk_read(Some(0), &mut nobufs),
+            Err(None),
+            "the peer's end"
+        );
+        for (errno, outcome) in [
+            (libc::EAGAIN, Some(0)),
+            // Upstream's catch_error has no EINTR case: it is an error there too.
+            (libc::EINTR, None),
+            (libc::EBADF, None),
+            (libc::ECONNRESET, None),
+        ] {
+            sys::set_errno(errno);
+            assert_eq!(chunk_read(None, &mut nobufs), Err(outcome), "errno {errno}");
+        }
     }
 
     #[test]

@@ -55,18 +55,17 @@ fn with_current<R>(f: impl FnOnce(&mut AsyncThreads) -> R) -> Option<R> {
     unsafe { current.as_mut() }.map(f)
 }
 
-/// A heap copy of an event, holding its own reference to the request, which only
-/// [`HeapEvent::copy`] makes, and whose `pipe_socket` is the live write end of the
-/// pipe the event goes back on: the dispatching thread's, or the default one. Whoever
+/// A heap event holding its own reference to the request. Its `pipe_socket` is the
+/// live write end of the dispatching thread's pipe, or the default one. Whoever
 /// holds this owns the copy. `dispatch` hands its address to the pool and to its
 /// caller, which only sets `canceled` (atomically) until the worker sends it back, so
 /// the copy is reached through its address, never a `Box`, until it is freed.
 struct HeapEvent(*mut AsyncEvent);
 
 impl HeapEvent {
-    /// A copy of `event` with its own reference to the request.
-    fn copy(event: &AsyncEvent) -> Self {
-        Self(Box::into_raw(Box::new(event.clone())))
+    /// Transfers the owned event to the heap for the completion pipe.
+    fn new(event: AsyncEvent) -> Self {
+        Self(Box::into_raw(Box::new(event)))
     }
 
     /// The copy whose address the pool or the pipe hands back as `token`: the worker,
@@ -197,7 +196,7 @@ extern "C" fn retire(key: usize) -> bool {
         Some(release_callback),
         pipe,
     );
-    HeapEvent::copy(&notice).send()
+    HeapEvent::new(notice).send()
 }
 
 extern "C" fn thread_init() {
@@ -345,7 +344,7 @@ pub fn dispatch(request: &AsyncEvent) -> *mut AsyncEvent {
         fields.timestamp = microtime();
         fields.pipe_socket = threads.pipe.raw_ends().0.cast();
         // The event stays live until a worker sends it back.
-        let event = HeapEvent::copy(&fields).into_raw();
+        let event = HeapEvent::new(fields).into_raw();
         if let Some(pool) = threads.pool {
             pool.dispatch(event.expose_provenance());
         }
@@ -490,7 +489,7 @@ mod tests {
                             Some(record_completion),
                             ptr::with_exposed_provenance_mut(address),
                         );
-                        assert!(HeapEvent::copy(&request).send());
+                        assert!(HeapEvent::new(request).send());
                     }
                 });
             }
