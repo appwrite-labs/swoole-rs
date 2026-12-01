@@ -106,3 +106,24 @@ the loaded production extension through PHP's official runner. Candidate loops
 require the selected extension to pass every case; integrate/compare loops run
 both native and selected engines. Missing SSL support remains a failure of this
 required gate, never a passing capability exclusion.
+
+### Session queries and explicit listener sockets
+
+`session_validation.rs` runs in `cargo test -p swoole-rs-server --lib`.
+It covers TLS readiness, closing-state query results, bind/protect mutations,
+stale pause/resume requests, copied client metadata across an actual descriptor
+reuse, and rejection of accepted sockets or listeners of the wrong protocol.
+The reuse case runs in a child test process so parallel tests cannot take its fd.
+It uses the snapshot values from
+`core-tests/src/server/connection_state.cpp`'s
+`cached_reader_cannot_account_data_to_a_reused_descriptor` (100 queued bytes and
+last-dispatch time 123), but is a focused query regression, not a port of that
+TEST's receive-accounting assertions. A separate concurrent test alternates two
+session generations while three readers verify that each copied snapshot belongs
+to the requested generation. Heartbeat tests cover protected, TLS-unready,
+closing, and already-requested forced closes.
+
+Original PHPT coverage is run unchanged through `corpus/upstream/run.py`:
+`swoole_server/{pause_in_eof_callback,pause_with_pending_output,heartbeat,
+heartbeat_true,heartbeat_with_base,connection_iterator_offset_exists,
+sendto_invalid_server_socket}.phpt`.

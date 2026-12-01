@@ -179,16 +179,31 @@ pub(crate) fn tasking(serv: Server<'_>) -> u32 {
     count
 }
 
-/// `Server::feedback(conn, event)`: a connection event from a worker to the master,
+/// `Server::feedback(session_id, event)`: a connection event from a worker to the master,
 /// through a reactor thread in process mode, else sent here.
 #[must_use]
-pub fn feedback(serv: Server<'_>, conn: crate::Connection<'_>, event: ServerEvent) -> bool {
+pub fn feedback(serv: Server<'_>, session_id: c_long, event: ServerEvent) -> bool {
+    use swoole_rs_error::ErrorCode as E;
+    let Some(conn) = serv.verified(session_id) else {
+        swoole_rs_corebase::log::set_last_error(E::SW_ERROR_SESSION_NOT_EXIST as c_int);
+        return false;
+    };
+    let guard = conn.hold_slot();
+    if !conn.current_session(session_id) || (conn.ssl() && !conn.ssl_ready()) {
+        swoole_rs_corebase::log::set_last_error(E::SW_ERROR_SESSION_NOT_EXIST as c_int);
+        return false;
+    }
+    if conn.close_requested() {
+        swoole_rs_corebase::log::set_last_error(E::SW_ERROR_SESSION_CLOSING as c_int);
+        return false;
+    }
     let info = swoole_rs_corebase::DataHead {
-        fd: conn.session_id(),
+        fd: session_id,
         reactor_id: conn.reactor_id().into(),
         kind: event.code(),
         ..Default::default()
     };
+    drop(guard);
     if serv.config().mode_ == Mode::Process {
         return crate::hybrid::hybrid().to_reactor_thread(serv, &info) > Some(0);
     }
@@ -652,9 +667,14 @@ mod tests {
         let conn = live.state().tables_ref().connection_at(10).unwrap();
         conn.set_session_id(7);
         conn.set_reactor_id(1);
+        conn.active()
+            .store(true, std::sync::atomic::Ordering::Release);
+        let session = live.server().session(7).unwrap();
+        session.set_id(7);
+        session.set_fd(10);
         calls();
         assert!(
-            feedback(live.server(), conn, ServerEvent::Connect),
+            feedback(live.server(), 7, ServerEvent::Connect),
             "process mode goes through the reactor thread"
         );
         assert_eq!(calls(), [Call::ToReactorThread(7, 1, 5)]);
