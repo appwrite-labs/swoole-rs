@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 # Runs are scripted per commit in FAKE_RUNS: {sha: [conclusion, ...]}, one entry
@@ -100,14 +101,29 @@ elif args[0] == 'api' and '/compare/' in args[1]:
 elif args[0] == 'api' and '/actions/artifacts?' in args[1]:
     for row in data.get('artifacts', []):
         print(json.dumps({'expired': False, 'head_branch': 'main', 'repository_id': 1, 'head_repository_id': 1, **row}))
-elif args[0] == 'api' and '/actions/workflows/merge.yml/runs?' in args[1]:
+elif args[0] == 'api' and '/actions/workflows/' in args[1] and '/runs?' in args[1]:
     params = urllib.parse.parse_qs(urllib.parse.urlsplit(args[1]).query)
-    assert params['branch'] == ['main']
-    print(json.dumps([row for row in data.get('history', [])
-                      if row.get('status') == params['status'][0]
-                      and row.get('event') == params['event'][0]][:int(params['per_page'][0])]))
+    rows = [row for row in data.get('history', [])
+            if ('branch' not in params or row.get('headBranch', 'main') == params['branch'][0])
+            and ('status' not in params or row.get('status', 'completed') == params['status'][0])
+            and ('event' not in params or row.get('event') == params['event'][0])]
+    size, page = int(params['per_page'][0]), int(params.get('page', ['1'])[0])
+    rows = rows[(page - 1) * size:page * size]
+    if '--jq' in args:
+        print(json.dumps(rows))
+    else:
+        print(json.dumps({'workflow_runs': [dict(
+            id=row['databaseId'], run_attempt=row['attempt'], head_sha=row.get('headSha', 'h' * 40),
+            head_branch=row.get('headBranch', 'main'), html_url=row.get('url', 'u'), event=row['event'],
+            created_at=row.get('createdAt', '2026-11-16T00:00:00Z'),
+            run_started_at=row.get('startedAt', '2026-11-16T00:00:10Z'),
+            updated_at=row.get('updatedAt', '2026-11-16T00:01:00Z'),
+            status=row.get('status', 'completed'), conclusion=row.get('conclusion', 'success')) for row in rows]}))
 elif args[0] == 'api':
     print('c' * 40)
+elif args[:2] == ['run', 'list'] and '--json' in args and 'attempt' in args[args.index('--json') + 1].split(','):
+    sys.stderr.write('Unknown JSON field: "attempt"')
+    sys.exit(1)
 elif args[:2] == ['run', 'list'] and '--commit' not in args:
     # History rows are completed runs unless they say otherwise.
     status = args[args.index('--status') + 1] if '--status' in args else None
@@ -557,7 +573,7 @@ class Ci(unittest.TestCase):
                 code, result, _ = self.ci('wait', '--workflow', 'bench.yml', '--latest', '--event', 'schedule',
                     runs={}, history=history, run_states={'8': ['running', state]})
                 self.assertEqual((code, result['run']), (expected, 8))
-                self.assertEqual(sum(call.startswith('run list') for call in self.gh_calls), 1)
+                self.assertEqual(sum('/actions/workflows/bench.yml/runs?' in call for call in self.gh_calls), 1)
 
     def test_latest_without_a_matching_run_does_not_substitute_main_or_another_event(self):
         history = [dict(databaseId=9, headSha='h' * 40, conclusion='success', event='workflow_dispatch',
@@ -625,13 +641,16 @@ class TimingTests(unittest.TestCase):
                     'startedAt': f'2026-11-15T12:{start}:00Z',
                     'completedAt': f'2026-11-15T12:{end}:00Z'}
 
-        runs = [{'databaseId': n, 'attempt': 2} for n in (5, 4, 3, 2, 1)]
+        runs = [dict(id=n, run_attempt=2, head_sha=f'sha{n}', head_branch='topic', html_url=f'u{n}',
+                     event='pull_request', created_at='2026-11-15T12:00:00Z',
+                     run_started_at='2026-11-15T12:01:00Z', updated_at='2026-11-15T12:10:00Z',
+                     status='completed', conclusion='success') for n in (5, 4, 3, 2, 1)]
         skipped = [job('phpt / cargo 1', '00', '00', 'skipped'), job('required', '01', '02')]
         missing_gate = [job('phpt / cargo 1', '00', '01')]
         first = [job('changes', '01', '02'), job('phpt / cargo 1', '03', '04'),
                  job('required', '04', '05'), job('informative', '02', '10')]
         second = [job('phpt / cargo 2', '02', '04'), job('required', '04', '08')]
-        with unittest.mock.patch.object(ci, 'gh', side_effect=[json.dumps(runs), *[
+        with unittest.mock.patch.object(ci, 'gh', side_effect=[json.dumps({'workflow_runs': runs}), *[
                 json.dumps({'jobs': jobs}) for jobs in (skipped, missing_gate, first, second)]]) as gh:
             result = ci.timings(2, 5)
         self.assertEqual(result['sample_count'], 2)
@@ -639,14 +658,13 @@ class TimingTests(unittest.TestCase):
         self.assertEqual([run['databaseId'] for run in result['runs']], [3, 2])
         self.assertEqual(result['runs'][0]['jobs'], first)
         self.assertEqual(gh.call_count, 5)
-        self.assertIn('--event', gh.call_args_list[0].args)
-        self.assertIn('pull_request', gh.call_args_list[0].args)
+        self.assertEqual(parse_qs(urlsplit(gh.call_args_list[0].args[1]).query)['event'], ['pull_request'])
         self.assertEqual(gh.call_args_list[1].args[3:5], ('--attempt', '2'))
 
     def test_empty_history_has_no_median(self):
         sys.path.insert(0, str(ROOT))
         from tools import ci
-        with unittest.mock.patch.object(ci, 'gh', return_value='[]'):
+        with unittest.mock.patch.object(ci, 'gh', return_value='{"workflow_runs": []}'):
             result = ci.timings(20, 100)
         self.assertEqual(result['sample_count'], 0)
         self.assertIsNone(result['median_seconds_to_required'])
@@ -654,14 +672,14 @@ class TimingTests(unittest.TestCase):
     def test_since_filters_by_creation_time(self):
         sys.path.insert(0, str(ROOT))
         from tools import ci
-        with unittest.mock.patch.object(ci, 'gh', return_value='[]') as gh:
+        with unittest.mock.patch.object(ci, 'gh', return_value='{"workflow_runs": []}') as gh:
             result = ci.timings(20, 100, '2026-11-15T17:13:42Z')
         self.assertEqual(result['since'], '2026-11-15T17:13:42Z')
         args = gh.call_args_list[0].args
-        self.assertEqual(args[args.index('--created') + 1], '>=2026-11-15T17:13:42Z')
-        with unittest.mock.patch.object(ci, 'gh', return_value='[]') as gh:
+        self.assertEqual(parse_qs(urlsplit(args[1]).query)['created'], ['>=2026-11-15T17:13:42Z'])
+        with unittest.mock.patch.object(ci, 'gh', return_value='{"workflow_runs": []}') as gh:
             ci.timings(20, 100)
-        self.assertNotIn('--created', gh.call_args_list[0].args)
+        self.assertNotIn('created', parse_qs(urlsplit(gh.call_args_list[0].args[1]).query))
 
 
 if __name__ == '__main__':
