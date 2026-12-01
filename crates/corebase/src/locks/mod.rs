@@ -907,14 +907,20 @@ fn wait_with(
         tv_sec: 0,
         tv_nsec: 1_000_000_000,
     };
-    loop {
-        if a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
+    let take_token = || {
+        a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
-        {
+    };
+    loop {
+        if take_token() {
             return true;
         }
         let left = deadline.map_or(Some(refused), |deadline| deadline.remaining().map(relative));
         if left.is_some_and(|left| left.tv_sec == 0 && left.tv_nsec == 0) {
+            // A wakeup can publish after the first CAS while the clock is read.
+            if take_token() {
+                return true;
+            }
             crate::set_errno(ETIMEDOUT);
             return false;
         }
@@ -927,9 +933,7 @@ fn wait_with(
             }
             continue;
         }
-        return result == 0
-            && a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok();
+        return result == 0 && take_token();
     }
 }
 

@@ -135,8 +135,16 @@ impl Waiter {
             && operation.is_some_and(|operation| operation.trailing_zeros() >= 7)
     }
 
+    fn finished(&self) -> bool {
+        self.state.done.load(SeqCst)
+    }
+
+    fn wake(&self) -> Option<u32> {
+        locks::wakeup(&self.state.word, 1)
+    }
+
     fn wait_until_blocked(&self) -> bool {
-        until(|| self.state.done.load(SeqCst) || self.blocked()) && !self.state.done.load(SeqCst)
+        until(|| self.finished() || self.blocked()) && !self.finished()
     }
 
     fn interrupt(&self) {
@@ -188,20 +196,13 @@ fn interrupted(timeout: f64) {
     let mut waiter = Waiter::new(timeout, 0);
     assert!(waiter.wait_until_blocked(), "waiter reached FUTEX_WAIT");
     waiter.interrupt();
-    assert!(
-        !waiter.state.done.load(SeqCst),
-        "the handler still holds the waiter"
-    );
+    assert!(!waiter.finished(), "the handler still holds the waiter");
     HOLD.store(false, SeqCst);
     assert!(
         waiter.wait_until_blocked(),
         "interruption must retry the wait"
     );
-    assert_eq!(
-        locks::wakeup(&waiter.state.word, 1),
-        Some(1),
-        "one blocked waiter woke"
-    );
+    assert_eq!(waiter.wake(), Some(1), "one blocked waiter woke");
     assert!(waiter.join().0, "wait consumed its wakeup token");
     assert_eq!(SIGNALS.load(SeqCst), 1, "one interruption");
 }
@@ -237,11 +238,8 @@ fn futex_interrupted_timeout_budget() {
     let end = *waiter.state.begin.get().unwrap() + Duration::from_millis(510);
     thread::sleep(end.saturating_duration_since(Instant::now()));
     HOLD.store(false, SeqCst);
-    assert!(until(|| waiter.state.done.load(SeqCst) || waiter.blocked()));
-    assert!(
-        waiter.state.done.load(SeqCst),
-        "the original deadline already passed"
-    );
+    assert!(until(|| waiter.finished() || waiter.blocked()));
+    assert!(waiter.finished(), "the original deadline already passed");
     assert_eq!(waiter.join(), (false, Some(libc::ETIMEDOUT)));
     assert_eq!(SIGNALS.load(SeqCst), 3);
 }
@@ -252,7 +250,7 @@ fn futex_wait_nonzero() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     for timeout in [3.0, 0.0, -1.0] {
         let mut waiter = Waiter::new(timeout, 2);
-        assert!(until(|| waiter.state.done.load(SeqCst)));
+        assert!(until(|| waiter.finished()));
         assert_eq!(waiter.join(), (false, Some(libc::EAGAIN)));
         assert_eq!(waiter.state.word.load(SeqCst), 2);
     }
@@ -266,11 +264,11 @@ fn a_wakeup_during_an_interrupt_survives_the_deadline() {
     let mut waiter = Waiter::new(0.5, 0);
     assert!(waiter.wait_until_blocked());
     waiter.interrupt();
-    assert_eq!(locks::wakeup(&waiter.state.word, 1), Some(0));
+    assert_eq!(waiter.wake(), Some(0));
     let end = *waiter.state.begin.get().unwrap() + Duration::from_millis(510);
     thread::sleep(end.saturating_duration_since(Instant::now()));
     HOLD.store(false, SeqCst);
-    assert!(until(|| waiter.state.done.load(SeqCst)));
+    assert!(until(|| waiter.finished()));
     assert!(
         waiter.join().0,
         "a published token wins before checking the deadline"
