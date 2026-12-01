@@ -1858,7 +1858,11 @@ impl<H: PoolHost> Pool<'_, H> {
         if self.on_start().is_some() {
             self.h.callback(Callback::Start, ptr::null_mut())?;
         }
+        // `onStart` may have stopped the pool before any worker exists.
         for index in 0..self.worker_num() {
+            if !self.running() {
+                break;
+            }
             if self.spawn(self.worker(index))?.is_none() {
                 return Ok(false);
             }
@@ -1966,10 +1970,15 @@ impl<H: PoolHost> Pool<'_, H> {
         Ok(())
     }
 
-    /// `ProcessPool::kill_all_workers`.
+    /// `ProcessPool::kill_all_workers`: the spawned workers only. A slot not yet
+    /// spawned (`reopen_logger` from a signal handler before `start` finished) holds
+    /// pid 0, and `kill(0, ...)` would signal the whole process group.
     pub(crate) fn kill_all_workers(&mut self, signo: c_int) {
         for index in 0..self.worker_num() {
-            _ = kill(self.worker_at(index).pid(), signo);
+            let pid = self.worker_at(index).pid();
+            if pid > 0 {
+                _ = kill(pid, signo);
+            }
         }
     }
 
@@ -2566,6 +2575,8 @@ mod tests {
         log: Vec<(Op, u64)>,
         callbacks: Vec<Callback>,
         bail: Option<Callback>,
+        /// The callback that stops the pool, as `$pool->shutdown()` in it does.
+        stop: Option<Callback>,
         /// The fixture's record, where `Op::KillTimer` arms the kill timer.
         record: Option<std::ptr::NonNull<PoolRecord>>,
     }
@@ -2644,6 +2655,12 @@ mod tests {
         }
         fn callback(&mut self, cb: Callback, _: *mut c_void) -> Result<isize, Bailed> {
             self.callbacks.push(cb);
+            if self.stop == Some(cb)
+                && let Some(record) = self.record
+            {
+                // SAFETY: the fixture's record, which outlives its pool.
+                unsafe { record.as_ref() }.running.set(false);
+            }
             if self.bail == Some(cb) {
                 Err(Bailed)
             } else {
@@ -2924,6 +2941,20 @@ mod tests {
         let mut pool = fixture.pool(script);
         record(&mut pool).on_start.set(Some(on_start));
         assert!(pool.start().is_err());
+        assert!(!ops(&pool).contains(&Op::Fork));
+    }
+
+    #[test]
+    fn a_shutdown_in_on_start_spawns_nothing() {
+        fn on_start(_: PoolRef<'_>) {}
+        let mut fixture = Fixture::new(2);
+        let script = Script {
+            stop: Some(Callback::Start),
+            ..Script::default()
+        };
+        let mut pool = fixture.pool(script);
+        record(&mut pool).on_start.set(Some(on_start));
+        assert_eq!(pool.start().ok(), Some(true));
         assert!(!ops(&pool).contains(&Op::Fork));
     }
 
