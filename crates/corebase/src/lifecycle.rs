@@ -453,16 +453,31 @@ mod tests {
                 assert_eq!(libc::setuid(65534), 0, "setuid nobody");
             }
         }
-        let none = libc::rlimit {
+        let mut previous = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &raw mut previous) },
+            0
+        );
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: previous.rlim_max,
         };
         // SAFETY: a live limit for this process alone.
         assert_eq!(
             unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) },
             0
         );
-        assert_eq!(fork_exec(|| Ok::<(), ()>(())), Ok(-1));
+        let result = fork_exec(|| Ok::<(), ()>(()));
+        // LeakSanitizer forks during process teardown; restore the limit before
+        // asserting so it can check this isolated process even on a failure.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const previous) },
+            0
+        );
+        assert_eq!(result, Ok(-1));
     }
 
     fn blocked(signo: c_int) -> bool {
