@@ -144,6 +144,56 @@ impl Drop for ConnectionRecord {
 }
 
 impl ConnectionRecord {
+    /// [`Connection::pending_bytes`].
+    #[inline]
+    fn pending_bytes(&self) -> usize {
+        self.recv_queued_bytes.load(Relaxed) as usize
+            + WorkerHeld::count(self.worker_held.load(Relaxed)) as usize
+    }
+
+    /// [`Connection::open_session`].
+    #[inline]
+    fn open_session(&self, session_id: libc::c_long) {
+        self.session_id.set(session_id);
+        self.worker_held
+            .store(WorkerHeld::pack(session_id, 0), Relaxed);
+    }
+
+    /// [`Connection::charge_worker`]. Relaxed: the count publishes no other memory,
+    /// and each change is one atomic step, so it stays exact; a concurrent charge seen
+    /// late errs by at most that charge.
+    #[inline]
+    fn charge_worker(
+        &self,
+        session_id: libc::c_long,
+        budget: swoole_rs_corebase::buffer::Budget,
+        more: usize,
+    ) -> bool {
+        let Ok(more) = u32::try_from(more) else {
+            return false;
+        };
+        let queued = self.recv_queued_bytes.load(Relaxed) as usize;
+        self.worker_held
+            .try_update(Relaxed, Relaxed, |packed| {
+                let held = WorkerHeld::of(packed, session_id)?;
+                budget
+                    .admits(held as usize + queued, more as usize)
+                    .then(|| Some(WorkerHeld::pack(session_id, held.checked_add(more)?)))
+                    .flatten()
+            })
+            .is_ok()
+    }
+
+    /// [`Connection::refund_worker`].
+    #[inline]
+    fn refund_worker(&self, session_id: libc::c_long, less: usize) {
+        let less = u32::try_from(less).unwrap_or(u32::MAX);
+        _ = self.worker_held.try_update(Relaxed, Relaxed, |packed| {
+            let held = WorkerHeld::of(packed, session_id)?;
+            Some(WorkerHeld::pack(session_id, held.saturating_sub(less)))
+        });
+    }
+
     /// Whether the slot holds a connection (`active`), whose fields `add` published.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -674,17 +724,13 @@ impl<'a> Connection<'a> {
     #[inline]
     #[must_use]
     pub fn pending_bytes(self) -> usize {
-        self.record.recv_queued_bytes.load(Relaxed) as usize
-            + WorkerHeld::count(self.record.worker_held.load(Relaxed)) as usize
+        self.record.pending_bytes()
     }
 
     /// `session_id`'s connection from now on: its session, and nothing its workers
     /// hold for it yet. A charge or refund for an earlier session of the slot fails.
     pub fn open_session(self, session_id: libc::c_long) {
-        self.record.session_id.set(session_id);
-        self.record
-            .worker_held
-            .store(WorkerHeld::pack(session_id, 0), Relaxed);
+        self.record.open_session(session_id);
     }
 
     /// Whether `budget` admits `more` bytes a worker holds for `session_id`'s
@@ -692,10 +738,6 @@ impl<'a> Connection<'a> {
     /// is made, and the worker [refunds](Self::refund_worker) it when it lets them go.
     /// Only while the slot is still that session's, in the same atomic step: a close
     /// and an accept of the slot for another session in between make it fail.
-    ///
-    /// Relaxed: the count publishes no other memory, and each change is one atomic
-    /// step, so it stays exact; a concurrent charge seen late errs by at most that
-    /// charge.
     #[must_use]
     pub fn charge_worker(
         self,
@@ -703,33 +745,13 @@ impl<'a> Connection<'a> {
         budget: swoole_rs_corebase::buffer::Budget,
         more: usize,
     ) -> bool {
-        let Ok(more) = u32::try_from(more) else {
-            return false;
-        };
-        let queued = self.record.recv_queued_bytes.load(Relaxed) as usize;
-        self.record
-            .worker_held
-            .try_update(Relaxed, Relaxed, |packed| {
-                let held = WorkerHeld::of(packed, session_id)?;
-                budget
-                    .admits(held as usize + queued, more as usize)
-                    .then(|| Some(WorkerHeld::pack(session_id, held.checked_add(more)?)))
-                    .flatten()
-            })
-            .is_ok()
+        self.record.charge_worker(session_id, budget, more)
     }
 
     /// A worker lets `less` bytes it charged for `session_id`'s connection go:
     /// nothing when the slot is another session's now, whose count starts from zero.
     pub fn refund_worker(self, session_id: libc::c_long, less: usize) {
-        let less = u32::try_from(less).unwrap_or(u32::MAX);
-        _ = self
-            .record
-            .worker_held
-            .try_update(Relaxed, Relaxed, |packed| {
-                let held = WorkerHeld::of(packed, session_id)?;
-                Some(WorkerHeld::pack(session_id, held.saturating_sub(less)))
-            });
+        self.record.refund_worker(session_id, less);
     }
 
     /// `Server::store_pipe_fd`: a pipe end's slot names its pipe, which nothing reads
