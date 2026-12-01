@@ -681,15 +681,17 @@ fn on(call: &Call) {
             return;
         }
     };
+    // `process_pool_set_callback`: the new callable first, so one that doesn't
+    // resolve fails the call and leaves the event's callback as it was.
     let Some(created) = Callable::create(callback) else {
         call.set_bool(false);
         return;
     };
-    // Validate first, so a rejected callable leaves the previous handler intact.
-    // The slot then lets go: a destructor that bails out leaves it empty.
+    // The slot lets go first: a destructor that bails out leaves it empty.
     if let Some(old) = slot.replace(None) {
         drop(old);
         if swoole_rs_zend::bailout::pending() {
+            drop(created);
             return;
         }
     }

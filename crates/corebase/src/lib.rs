@@ -184,29 +184,26 @@ pub fn atoi(input: &[u8]) -> c_int {
     strtol(input).0.c_cast::<c_int>()
 }
 
-/// The successful, representable portion of `std::stoi`: [`strtol`], none where
-/// `std::stoi` throws (no digits, or out of `int` range).
+/// v6.3.0's `swoole_get_env` parse: [`strtol`] of the whole text into an `int`,
+/// none when there are no digits, anything follows them, or the value is out of
+/// range (`end == e || *end != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX`).
 #[must_use]
-pub fn parse_stoi(input: &[u8]) -> Option<c_int> {
+pub fn parse_env_int(input: &[u8]) -> Option<c_int> {
     let (value, end) = strtol(input);
-    if end == 0 {
+    if end == 0 || end != input.len() {
         return None;
     }
     c_int::try_from(value).ok()
 }
 
-/// `swoole_get_env(name, &value)`: the variable as `std::stoi` reads it, or `None`
-/// when it is unset. Where `std::stoi` throws, which nothing above `swoole_get_env`
-/// catches, the process aborts as `std::terminate` does.
+/// `swoole_get_env(name, &value)`: the variable as [`parse_env_int`] reads it, or
+/// `None` when it is unset or not a whole `int`. v6.2's `std::stoi` took a numeric
+/// prefix and aborted the process on anything else; v6.3.0 returns false.
 #[must_use]
 pub fn get_env(name: &CStr) -> Option<c_int> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::OsStr::from_bytes(name.to_bytes());
-    let value = std::env::var_os(name)?;
-    let Some(output) = parse_stoi(value.as_bytes()) else {
-        crate::fatal("an environment variable that std::stoi can't parse");
-    };
-    Some(output)
+    parse_env_int(std::env::var_os(name)?.as_bytes())
 }
 
 /// `int swoole_type_size(char)`: the byte width of a pack-style length type, or 0.
@@ -622,17 +619,27 @@ mod tests {
     }
 
     #[test]
-    fn stoi_parser_publishes_only_representable_decimal_values() {
+    fn env_parser_takes_only_a_whole_int() {
         for (text, expected) in [
             ("0", 0),
-            ("+42tail", 42),
-            (" -2147483648x", i32::MIN),
+            ("+42", 42),
+            (" -2147483648", i32::MIN),
             ("2147483647", i32::MAX),
         ] {
-            assert_eq!(parse_stoi(text.as_bytes()), Some(expected));
+            assert_eq!(parse_env_int(text.as_bytes()), Some(expected));
         }
-        for text in ["", "x", "  ", "+", "2147483648", "-2147483649"] {
-            assert_eq!(parse_stoi(text.as_bytes()), None);
+        for text in [
+            "",
+            "x",
+            "  ",
+            "+",
+            "+42tail",
+            "12abc",
+            "12 ",
+            "2147483648",
+            "-2147483649",
+        ] {
+            assert_eq!(parse_env_int(text.as_bytes()), None, "{text:?}");
         }
     }
 

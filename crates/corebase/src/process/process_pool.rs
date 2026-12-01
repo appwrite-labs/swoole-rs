@@ -1858,7 +1858,11 @@ impl<H: PoolHost> Pool<'_, H> {
         if self.on_start().is_some() {
             self.h.callback(Callback::Start, ptr::null_mut())?;
         }
+        // `onStart` may have stopped the pool before any worker exists.
         for index in 0..self.worker_num() {
+            if !self.running() {
+                break;
+            }
             if self.spawn(self.worker(index))?.is_none() {
                 return Ok(false);
             }
@@ -1966,10 +1970,15 @@ impl<H: PoolHost> Pool<'_, H> {
         Ok(())
     }
 
-    /// `ProcessPool::kill_all_workers`.
+    /// `ProcessPool::kill_all_workers`: the spawned workers only. A slot not yet
+    /// spawned (`reopen_logger` from a signal handler before `start` finished) holds
+    /// pid 0, and `kill(0, ...)` would signal the whole process group.
     pub(crate) fn kill_all_workers(&mut self, signo: c_int) {
         for index in 0..self.worker_num() {
-            _ = kill(self.worker_at(index).pid(), signo);
+            let pid = self.worker_at(index).pid();
+            if pid > 0 {
+                _ = kill(pid, signo);
+            }
         }
     }
 
@@ -2566,6 +2575,8 @@ mod tests {
         log: Vec<(Op, u64)>,
         callbacks: Vec<Callback>,
         bail: Option<Callback>,
+        /// The callback that stops the pool, as `$pool->shutdown()` in it does.
+        stop: Option<Callback>,
         /// The fixture's record, where `Op::KillTimer` arms the kill timer.
         record: Option<std::ptr::NonNull<PoolRecord>>,
     }
@@ -2644,6 +2655,12 @@ mod tests {
         }
         fn callback(&mut self, cb: Callback, _: *mut c_void) -> Result<isize, Bailed> {
             self.callbacks.push(cb);
+            if self.stop == Some(cb)
+                && let Some(record) = self.record
+            {
+                // SAFETY: the fixture's record, which outlives its pool.
+                unsafe { record.as_ref() }.running.set(false);
+            }
             if self.bail == Some(cb) {
                 Err(Bailed)
             } else {
@@ -2925,6 +2942,64 @@ mod tests {
         record(&mut pool).on_start.set(Some(on_start));
         assert!(pool.start().is_err());
         assert!(!ops(&pool).contains(&Op::Fork));
+    }
+
+    #[test]
+    fn a_shutdown_in_on_start_spawns_nothing() {
+        fn on_start(_: PoolRef<'_>) {}
+        let mut fixture = Fixture::new(2);
+        let script = Script {
+            stop: Some(Callback::Start),
+            ..Script::default()
+        };
+        let mut pool = fixture.pool(script);
+        record(&mut pool).on_start.set(Some(on_start));
+        assert_eq!(pool.start().ok(), Some(true));
+        assert!(!ops(&pool).contains(&Op::Fork));
+    }
+
+    /// Unspawned slots hold pid 0, where `kill(0, sig)` reaches the whole process
+    /// group. Run in its own process and process group with SIGUSR1 blocked, so a
+    /// regression signals only that child and shows as a pending SIGUSR1.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no setpgid")]
+    fn kill_all_workers_skips_an_unspawned_slot() {
+        if crate::utilities::isolated_process::run_in_child(
+            "process::process_pool::tests::kill_all_workers_skips_an_unspawned_slot",
+        ) {
+            return;
+        }
+        let usr1 = || {
+            // SAFETY: an empty set, then one signal added to it.
+            unsafe {
+                let mut set: libc::sigset_t = core::mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                libc::sigaddset(&raw mut set, libc::SIGUSR1);
+                set
+            }
+        };
+        // SAFETY: this isolated child leaves the runner's group and blocks SIGUSR1
+        // in every thread it starts after this.
+        unsafe {
+            assert_eq!(libc::setpgid(0, 0), 0);
+            let set = usr1();
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, ptr::null_mut()),
+                0
+            );
+        }
+        let mut fixture = Fixture::new(2);
+        let mut pool = fixture.pool(Script::default());
+        assert_eq!(pool.worker_at(0).pid(), 0, "unspawned");
+        pool.kill_all_workers(libc::SIGUSR1);
+        // SAFETY: a set the call fills.
+        let pending = unsafe {
+            let mut pending = usr1();
+            libc::sigemptyset(&raw mut pending);
+            assert_eq!(libc::sigpending(&raw mut pending), 0);
+            libc::sigismember(&raw const pending, libc::SIGUSR1)
+        };
+        assert_eq!(pending, 0, "no signal reached the process group");
     }
 
     #[test]
