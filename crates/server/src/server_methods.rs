@@ -246,18 +246,20 @@ pub(crate) fn master_timer() -> Option<swoole_rs_corebase::timer::Held> {
 #[must_use]
 pub fn has_kernel_nobufs_error(serv: view::Server<'_>, session_id: c_long) -> bool {
     let state = serv.state();
-    let Some(session) = state
-        .session(session_id)
-        .filter(|session| session.fd() != 0 && session.id() == session_id)
-    else {
+    let Some(session) = state.session(session_id) else {
         return false;
     };
+    let fd = session.fd();
+    if fd == 0 || session.id() != session_id {
+        return false;
+    }
     let owner = session.reactor_bits() & 0xff;
     let config = state.config_ref();
     if config.mode_ != Mode::Process {
         if owner == swoole_rs_corebase::process::methods::swoole_get_worker_id() {
             return state
-                .connection(session_id, Lookup::Verified)
+                .connection(c_long::from(fd), Lookup::ByFd)
+                .filter(|conn| conn.is_active() && conn.session_id() == session_id)
                 .and_then(crate::Connection::socket)
                 .is_some_and(|socket| socket.take_kernel_nobufs());
         }

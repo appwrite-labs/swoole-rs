@@ -248,6 +248,7 @@ mod tests {
         conn.socket().unwrap().edit(|_| {
             each_connection(live.state(), |conn| sessions.push(conn.session_id()));
         });
+        sessions.sort_unstable();
         assert_eq!(sessions, [1, 2], "only active sessions, not the listener");
     }
 
