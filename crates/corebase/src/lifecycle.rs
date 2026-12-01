@@ -359,13 +359,13 @@ pub fn swoole_daemon(nochdir: c_int, noclose: c_int) -> Result<(), DaemonError> 
 }
 
 /// `swoole_fork_exec`: the child runs `child` and exits 0; the parent gets the
-/// pid, and 0 when fork fails (upstream returns `false`). A child error returns
-/// to its caller so a deferred native escape reaches its boundary.
+/// pid, and -1 when fork fails, as v6.3.0 returns (#5654 row 7.6). A child error
+/// returns to its caller so a deferred native escape reaches its boundary.
 /// # Errors
 /// The child callback stopped with an error.
 pub fn fork_exec<E>(child: impl FnOnce() -> Result<(), E>) -> Result<libc::pid_t, E> {
     match crate::sys::fork() {
-        pid if pid < 0 => Ok(0),
+        pid if pid < 0 => Ok(-1),
         0 => {
             child()?;
             // The child ends here, as upstream's exit(0).
@@ -433,6 +433,33 @@ mod tests {
             }
             Ok(_) => panic!("fork failed"),
         }
+    }
+
+    /// A fork that fails reaches the caller as -1, so a manager's start fails.
+    /// Run in its own process, whose `RLIMIT_NPROC` of 0 refuses the fork (root
+    /// ignores the limit, so it skips there).
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot fork a process")]
+    fn fork_exec_reports_a_failed_fork_as_minus_one() {
+        if crate::utilities::isolated_process::run_in_child(
+            "lifecycle::tests::fork_exec_reports_a_failed_fork_as_minus_one",
+        ) {
+            return;
+        }
+        // SAFETY: plain libc calls on this isolated process.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a live limit for this process alone.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) },
+            0
+        );
+        assert_eq!(fork_exec(|| Ok::<(), ()>(())), Ok(-1));
     }
 
     fn blocked(signo: c_int) -> bool {
