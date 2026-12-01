@@ -1,15 +1,19 @@
 <?php
 /** Wait for the backing registry, without retrying the resolver under test. */
-function swoole_tests_wait_for_nacos(string $url, string $service, string $ip, int $port): void
+function swoole_tests_wait_for_nacos(string $url, string $service, string $ip, int $port, float $timeout = 3.0): void
 {
     $url = rtrim($url, '/') . '/nacos/v1/ns/instance/list?' . http_build_query([
         'serviceName' => $service, 'namespaceId' => '', 'groupName' => 'DEFAULT_GROUP',
         'clusters' => 'DEFAULT', 'healthyOnly' => 'true',
     ]);
-    $deadline = hrtime(true) + 3_000_000_000;
+    $deadline = hrtime(true) + (int) ($timeout * 1_000_000_000);
+    // PHP's stream timeout polls whole milliseconds, truncated, so a request gives up
+    // up to a millisecond before its budget (a sub-millisecond one at once). Within
+    // this margin of the deadline, a request is the deadline's, not the endpoint's.
+    $slack = 10_000_000;
     do {
         $remaining = ($deadline - hrtime(true)) / 1_000_000_000;
-        if ($remaining <= 0) {
+        if ($remaining * 1_000_000_000 <= $slack) {
             break;
         }
         // This is the HTTP API's response, not NameResolver::getCluster(). Errors
@@ -19,7 +23,7 @@ function swoole_tests_wait_for_nacos(string $url, string $service, string $ip, i
         ]]));
         // A request cut off by the wait's own deadline is the deadline passing, not an
         // error of the endpoint's: only the last request can run into it.
-        if ($body === false && hrtime(true) >= $deadline) {
+        if ($body === false && hrtime(true) >= $deadline - $slack) {
             break;
         }
         if ($body === false || !preg_match('~^HTTP/\S+ 200(?: |$)~', $http_response_header[0] ?? '')) {
@@ -41,5 +45,5 @@ function swoole_tests_wait_for_nacos(string $url, string $service, string $ip, i
             usleep(20_000);
         }
     } while (hrtime(true) < $deadline);
-    throw new RuntimeException('Nacos registration was not visible within 3 seconds: ' . $service);
+    throw new RuntimeException(sprintf('Nacos registration was not visible within %g seconds: %s', $timeout, $service));
 }

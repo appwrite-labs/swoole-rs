@@ -141,14 +141,18 @@ class NacosFixture(unittest.TestCase):
         node = {'ip': '127.0.0.1', 'port': 12345, 'healthy': True, 'enabled': True}
         ready = (200, json.dumps({'hosts': [node]}))
         empty = (200, '{"hosts":[]}')
-        for responses, message in [
+        for case in [
                 ([empty, (200, json.dumps({'hosts': [{**node, 'port': 9999}]})), ready], None),
                 ([(503, 'unavailable'), ready], 'request failed'),
                 ([(200, 'not json'), ready], 'Syntax error'),
                 ([(200, '{}'), ready], 'invalid instance list'),
                 ([empty], 'not visible within 3 seconds'),
                 # A request still unanswered at the deadline is the deadline passing (#6000).
-                ([(*empty, 3.5)], 'not visible within 3 seconds')]:
+                ([(*empty, 3.5)], 'not visible within 3 seconds'),
+                # PHP's stream timeout gives up up to a millisecond early, so a request
+                # with the last few milliseconds fails just before the deadline (#6015).
+                ([(*empty, 1.0)], 'not visible within 0.0115 seconds', '0.0115')]:
+            responses, message, *timeout = case
             with self.subTest(responses=responses):
                 requests = []
                 class Handler(BaseHTTPRequestHandler):
@@ -172,10 +176,10 @@ class NacosFixture(unittest.TestCase):
                     thread.start()
                     try:
                         php = '''namespace Swoole { class Coroutine { static function getCid() { return -1; } } }
-namespace { require $argv[1]; swoole_tests_wait_for_nacos($argv[2], 'fixture.service', '127.0.0.1', 12345); }
+namespace { require $argv[1]; swoole_tests_wait_for_nacos($argv[2], 'fixture.service', '127.0.0.1', 12345, (float) ($argv[3] ?? 3.0)); }
 '''
                         result = subprocess.run(['php', '-r', php, str(run.HERE / 'nacos-ready.php'),
-                                                 f'http://127.0.0.1:{server.server_port}'],
+                                                 f'http://127.0.0.1:{server.server_port}', *timeout],
                                                 capture_output=True, text=True, timeout=6)
                     finally:
                         server.shutdown()
