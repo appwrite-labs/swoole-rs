@@ -1,12 +1,13 @@
 """Resource abuse sent to a whole server on the wire (#5707), judged against fixed bounds.
 
-Each case is one abusive peer on a fresh server at default limits (abuse.php). It passes when
+Each case is one abusive peer on a fresh server (abuse.php or nonreader.php). It passes when
 the server ends up in an expected state, its peak resident memory grows by at most RSS_BOUND
 over its idle size, and the connection is answered or closed within the case's time bound.
 No engine is the control: a bound comes from the limit that protects the case, and #5702's
 rule that well-formed traffic never reaches one.
 """
 import functools
+import json
 import os
 from pathlib import Path
 import socket
@@ -366,3 +367,86 @@ def test_budget(engine, name, mode):
         print(f'{name} {mode} {engine.name}: {outcome}')
         assert request(port)[0] == 200, 'the server stops serving after the attack'
     assert outcome in (base if mode == 'base' else process)
+
+
+def process_group(group):
+    """The isolated server group: process-mode output also lives outside the PHP worker."""
+    result = set()
+    for path in Path('/proc').glob('[0-9]*/stat'):
+        try:
+            fields = path.read_text().rsplit(')', 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if int(fields[2]) == group and fields[0] != 'Z':
+            result.add(int(path.parent.name))
+    return result
+
+
+@pytest.mark.parametrize('mode', ['base', 'process'])
+@pytest.mark.parametrize('protocol', ['http1', 'h2c'])
+def test_tcp_nonreader(engine, mode, protocol, tmp_path):
+    report = tmp_path / 'nonreader.json'
+    env = {**(SERVER_ENV or {}), 'TEST_MODE': mode, 'TEST_REPORT': str(report)}
+    with server(engine, Path(__file__).with_name('nonreader.php'), env) as (port, proc):
+        assert request(port, '/health')[0] == 200  # Warm the response path before measuring retention.
+        for _ in range(100):
+            time.sleep(.01)
+            status, _, body = request(port, '/health')
+            assert status == 200
+            baseline = json.loads(body)
+            if baseline['connections'] == 1 and baseline['coroutines'] == 1:
+                break  # Only this health request remains; the warm-up client has retired.
+        else:
+            pytest.fail('server did not settle after the warm-up request')
+        pids = process_group(engine.pid(proc))
+        assert baseline['pid'] in pids
+        idle = {pid: kib(pid, 'VmRSS') for pid in pids}
+        for _ in range(100):
+            time.sleep(.01)
+            settled = {pid: kib(pid, 'VmRSS') for pid in pids}
+            if settled == idle:
+                break
+            idle = settled
+        else:
+            pytest.fail('server RSS did not settle before the attack')
+        for pid in pids:
+            Path(f'/proc/{pid}/clear_refs').write_text('5')
+        with socket.socket() as conn:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            conn.settimeout(5)
+            conn.connect(('127.0.0.1', port))
+            start = time.monotonic()
+            if protocol == 'http1':
+                conn.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+            else:
+                # Twice the entire 64 MiB response, for both stream and connection. TCP,
+                # not HTTP/2 credit, must stop the writer. No response bytes are read here.
+                credit = 128 * MIB
+                conn.sendall(PREFACE + frame(4, 0, 0, struct.pack('!HI', 4, credit))
+                             + frame(8, 0, 0, struct.pack('!I', credit - 65535)) + frame(1, 5, 1, GET))
+            state = {}
+            while time.monotonic() - start < 3:
+                if report.exists():
+                    state = json.loads(report.read_text())
+                    if state['returned'] and state['retired'] and state['closes'] == 1:
+                        break
+                time.sleep(.01)
+            elapsed = time.monotonic() - start
+            growth = sum(max(0, kib(pid, 'VmHWM') - idle[pid]) for pid in pids)
+            print(f'nonreader {protocol} {mode} {engine.name}: {state}; {elapsed:.2f} s; '
+                  f'process-tree peak RSS +{growth / MIB:.1f} MiB')
+            assert state.get('max_queued', 0) > 64 * KIB, 'the response never reached TCP backpressure'
+            assert state['max_queued'] <= 4 * MIB, 'queued output exceeds the configured connection budget'
+            assert elapsed < 3 and state['returned'] and state['retired'] and state['closes'] == 1
+            assert state['failed'] and 0 < state['sent'] < 64 * MIB
+            assert state['queued'] == 0 and growth < RSS_BOUND
+            # Only after the server has independently retired the session may this peer
+            # read; draining here must not be what allows the server to meet its deadline.
+            _, closed = ending(conn, 2)
+            assert closed
+        status, _, body = request(port, '/health')
+        recovered = json.loads(body)
+        assert status == 200 and recovered['pid'] == baseline['pid']
+        assert recovered['connections'] == baseline['connections']
+        assert recovered['coroutines'] == baseline['coroutines']
+        assert process_group(engine.pid(proc)) == pids, 'worker replacement must not hide failed cleanup'
