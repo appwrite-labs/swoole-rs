@@ -83,6 +83,10 @@ The task packet and temporary-file GoogleTests from v6.2.6 run as Rust tests in
 | `server/task_packet.cpp` | `inline_lengths_must_fit_storage`, `file_header_lengths_must_match`, `file_paths_must_have_a_terminator`, `valid_file_packets_can_be_peeked_then_consumed` |
 | `server/task_tmpfile.cpp` | `failed_writes_leave_no_files`, `successful_inline_and_file_packets_preserve_bytes`, `creation_failure_preserves_the_error_and_leaves_no_files` |
 
+`public_packages_validate_lengths_before_unpacking` adds final v6.3 PHP package
+validation boundaries: truncated headers/payloads, the IPC size limit, and file
+descriptors whose declared length exceeds the descriptor stored in the package.
+
 `test_pool_diagnostics.py` checks final 6.3 `Pool::sendMessage` warnings for the
 unsupported IPC mode and negative/out-of-range worker IDs. `test_queue_diagnostic.py`
 uses a real SysV permission failure to check `MsgQueue::MsgQueue`'s key, effective

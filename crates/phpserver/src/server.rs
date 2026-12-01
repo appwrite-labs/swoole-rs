@@ -647,7 +647,7 @@ fn stats(call: &Call) {
         let idle = server_methods::get_idle_task_worker_num(serv);
         call.add_assoc_long(c"task_idle_worker_num", i64::from(idle));
         let tasking = server_methods::get_tasking_num(serv);
-        call.add_assoc_long(c"tasking_num", i64::from(tasking));
+        call.add_assoc_long(c"tasking_num", i64::from(tasking.cast_signed()));
         call.add_assoc_long(c"task_count", load(&gs.task_count));
     }
     let (num, peak) = swoole_rs_phpcoroutines::counts();

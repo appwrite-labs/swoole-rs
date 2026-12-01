@@ -254,6 +254,11 @@ Three upstream assertions have no code left to test, so the cases leave them out
   `Server::command`, which looks the command up first, so nothing can call it with an
   unknown id.
 
+`task_worker` follows final v6.3's inputs: one dispatched task and one completion.
+The older port's extra decrement and zero-clamping assertion are absent from the
+final pinned test. Counter snapshots and concurrent conservation are covered in
+the server unit regressions under `tests/modules/ports/`.
+
 `task_worker2` and `test_kill_worker` give their server 50 ms to replace a worker before it
 shuts down. Each one logs every fork, process exit and its own marks, with the thread's
 schedstat, to a shared log (`server/src/http1/timeline.rs`) and prints the log when its

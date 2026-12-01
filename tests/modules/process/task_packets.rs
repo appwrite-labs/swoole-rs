@@ -5,6 +5,40 @@ use std::path::{Path, PathBuf};
 
 const LARGE: usize = size_of::<TaskBuffer>() * 2;
 
+#[test]
+fn public_packages_validate_lengths_before_unpacking() {
+    let mut bytes = vec![0; size_of::<DataHead>() + IPC_PAYLOAD + 1];
+    let len_at = offset_of!(DataHead, len);
+    for len in [0, 1, IPC_PAYLOAD, IPC_PAYLOAD + 1] {
+        bytes[len_at..len_at + 4].copy_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
+        assert_eq!(Packed::from_package(&bytes).is_some(), len <= IPC_PAYLOAD);
+        if len <= IPC_PAYLOAD {
+            let size = size_of::<DataHead>() + len;
+            assert_eq!(Packed::from_package(&bytes).unwrap().bytes().len(), size);
+            assert!(Packed::from_package(&bytes[..size - 1]).is_none());
+        }
+    }
+    let flag_at = offset_of!(DataHead, ext_flags);
+    bytes[flag_at..flag_at + 2].copy_from_slice(&TaskFlag::SW_TASK_TMPFILE.bits().to_ne_bytes());
+    let descriptor = size_of::<PacketTask>();
+    let size = size_of::<DataHead>() + descriptor;
+    for len in [
+        descriptor - 1,
+        descriptor,
+        descriptor + 1,
+        IPC_PAYLOAD,
+        IPC_PAYLOAD + 1,
+    ] {
+        bytes[len_at..len_at + 4].copy_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
+        let package = Packed::from_package(&bytes[..size]);
+        assert_eq!(package.is_some(), (descriptor..=IPC_PAYLOAD).contains(&len));
+        if let Some(package) = package {
+            assert_eq!(package.payload().len(), descriptor);
+        }
+        assert!(Packed::from_package(&bytes[..size - 1]).is_none());
+    }
+}
+
 fn directory(case: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("swr-{case}-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();

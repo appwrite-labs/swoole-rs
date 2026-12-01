@@ -300,11 +300,11 @@ impl TaskBuffer {
     }
 }
 
-/// A packed task lent for `'a`: its `DataHead`, at any alignment, then the `len`
-/// bytes it counts (the payload, or a temporary file's `PacketTask`).
+/// A packed task lent for `'a`: its `DataHead`, at any alignment, then its inline
+/// payload or temporary file's `PacketTask`.
 #[derive(Clone, Copy)]
 pub struct Packed<'a> {
-    /// The head and exactly the `len` bytes it counts.
+    /// The head and the validated payload bytes.
     bytes: &'a [u8],
 }
 
@@ -346,6 +346,28 @@ impl<'a> Packed<'a> {
         Self::split(bytes).map(|(record, _)| record)
     }
 
+    /// PHP's task package: a bounded inline payload or one complete file descriptor.
+    /// Extra bytes are ignored, including a file packet's declared excess length.
+    #[must_use]
+    pub fn from_package(bytes: &'a [u8]) -> Option<Self> {
+        let head = DataHead::from_bytes(bytes.first_chunk()?);
+        let len = head.len as usize;
+        if len > IPC_PAYLOAD {
+            return None;
+        }
+        let payload = if TaskFlag::from_bits(head.ext_flags).contains(TaskFlag::SW_TASK_TMPFILE) {
+            if len < size_of::<PacketTask>() {
+                return None;
+            }
+            size_of::<PacketTask>()
+        } else {
+            len
+        };
+        Some(Self {
+            bytes: bytes.get(..size_of::<DataHead>() + payload)?,
+        })
+    }
+
     pub(super) fn split(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let len = bytes
             .get(offset_of!(DataHead, len)..)
@@ -369,12 +391,12 @@ impl<'a> Packed<'a> {
     pub fn head(self) -> DataHead {
         #[expect(
             clippy::expect_used,
-            reason = "both Packed constructors include the entire DataHead"
+            reason = "Packed constructors include the entire DataHead"
         )]
         DataHead::from_bytes(self.bytes.first_chunk().expect("validated task header"))
     }
 
-    /// The task's head and the `len` bytes after it.
+    /// The task's head and stored payload bytes.
     #[must_use]
     pub fn bytes(self) -> &'a [u8] {
         self.bytes

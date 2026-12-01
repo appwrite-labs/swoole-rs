@@ -33,6 +33,10 @@ use crate::objects::{Reactor, in_worker_bus, set_nonblock, worker_pipe};
 use crate::view;
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_ERROR, SW_LOG_WARNING};
 
+#[cfg(test)]
+#[path = "../../../../tests/modules/ports/task_worker_lifecycle.rs"]
+mod lifecycle_tests;
+
 /// `SW_FD_PIPE` and `SW_EVENT_WRITE`.
 const FD_PIPE: c_int = swoole_rs_corebase::constants::FdType::SW_FD_PIPE as c_int;
 /// `SW_LOG_WARNING`, `SW_LOG_ERROR`, `SW_ERROR_SOCKET_POLL_TIMEOUT` and
@@ -179,14 +183,16 @@ fn on_start(pool: PoolRef<'_>, worker: Worker<'_>) {
         log::error(c"TaskWorker_onStart", m);
         return;
     }
-    swoole_rs_corebase::swr_v1_core_set_enable_signalfd(coroutine);
+    if serv.config().mode_ != Mode::Thread {
+        swoole_rs_corebase::swr_v1_core_set_enable_signalfd(coroutine);
+    }
     if !coroutine {
         swoole_rs_corebase::reactor::set_thread_reactor(core::ptr::null_mut());
     }
-    signal_init(serv);
-    worker_start_callback(serv, worker);
     swr_v1_worker_init(worker);
     worker_set_max_request(pool.max_request(), pool.max_request_grace());
+    signal_init(serv);
+    worker_start_callback(serv, worker);
 }
 
 /// `Server::worker_signal_init`, leaving SIGPIPE to a task's own code; none in
@@ -197,7 +203,12 @@ fn signal_init(serv: view::Server<'_>) {
     }
     let none = crate::event_worker::SignalHandler::None;
     for (signo, handler) in crate::event_worker::signals(none) {
-        swr_workers_signal_set(signo, handler, worker_signal_handler);
+        if handler == crate::event_worker::SignalHandler::Own && signo != libc::SIGTERM {
+            use swoole_rs_corebase::process::signal_upstream::{self, Handler};
+            _ = signal_upstream::set(signo, Handler::new(worker_signal_handler), true);
+        } else {
+            swr_workers_signal_set(signo, handler, worker_signal_handler);
+        }
     }
 }
 
@@ -277,6 +288,13 @@ pub fn finish(
         return false;
     };
     let source = task.reactor_id.cast_unsigned();
+    if u32::from(source) >= serv.config().worker_num.get() {
+        log::warning(
+            c"Server::finish",
+            format_args!("invalid event worker id[{}]", task.reactor_id),
+        );
+        return false;
+    }
     let Some(worker) = serv.worker_record(source) else {
         log::warning(
             c"Server::finish",
