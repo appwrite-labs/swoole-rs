@@ -99,7 +99,9 @@ pub fn send_with_nobufs(
     (sent, nobufs)
 }
 
-#[inline]
+// Keep the direct result in the caller: its socket check needs the connection
+// already resolved here, without a call boundary and tuple return on every send.
+#[inline(always)]
 fn send_resolved<'a>(
     serv: Server<'a>,
     session_id: core::ffi::c_long,
