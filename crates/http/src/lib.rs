@@ -176,8 +176,17 @@ fn escape(input: &[u8], mut put: impl FnMut(u8)) {
     }
 }
 fn encoded_url(input: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(input.len());
-    escape(input, |byte| encoded.push(byte));
+    let length = input
+        .iter()
+        .map(|&byte| if unreserved(byte) { 1 } else { 3 })
+        .sum();
+    let mut encoded = vec![0; length];
+    let mut slots = encoded.iter_mut();
+    escape(input, |byte| {
+        if let Some(slot) = slots.next() {
+            *slot = byte;
+        }
+    });
     encoded
 }
 fn hex(byte: u8) -> Option<u8> {
