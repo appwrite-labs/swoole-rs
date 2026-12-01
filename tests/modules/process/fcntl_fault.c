@@ -2,6 +2,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,4 +50,14 @@ int fcntl(int fd, int command, ...) {
         return next(fd, command, value);
     }
     }
+}
+
+/* Deliver a stop after the worker has committed to waiting, before the kernel sleeps. */
+int poll(struct pollfd *fds, nfds_t count, int timeout) {
+    int (*next)(struct pollfd *, nfds_t, int) = dlsym(RTLD_NEXT, "poll");
+    if (timeout < 0 && getenv("SWR_TEST_STOP_BEFORE_POLL")) {
+        unsetenv("SWR_TEST_STOP_BEFORE_POLL");
+        raise(SIGTERM);
+    }
+    return next(fds, count, timeout);
 }

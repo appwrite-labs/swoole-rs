@@ -17,7 +17,7 @@ def main():
     parser.add_argument('--engine', action='append', required=True)
     parser.add_argument('--php', default='php')
     parser.add_argument('--php-extension', action='append', default=[])
-    parser.add_argument('--case', action='append', choices=['callback', 'pipe', 'listen', 'flags'])
+    parser.add_argument('--case', action='append', choices=['callback', 'pipe', 'listen', 'flags', 'worker-stop', 'message-worker-stop'])
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     report = dict(passed=False, engines=[], cases=[])
@@ -28,14 +28,14 @@ def main():
     directory = ROOT / 'target/process-failures'
     directory.mkdir(parents=True, exist_ok=True)
     fault = directory / 'fcntl_fault.so'
-    cases = args.case or ['callback', 'pipe', 'listen', 'flags']
+    cases = args.case or ['callback', 'pipe', 'listen', 'flags', 'worker-stop', 'message-worker-stop']
     subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
                     str(Path(__file__).with_name('fcntl_fault.c')), '-ldl', '-o', str(fault)], check=True)
     for engine in parse_engines(args.engine, args.php, args.php_extension):
         report['engines'].append(engine.metadata())
         for case in cases:
             env = dict(os.environ)
-            if case == 'flags':
+            if case in ('flags', 'worker-stop', 'message-worker-stop'):
                 env['SWR_TEST_FAULT_EXTENSION'] = str(engine.extension)
                 env['LD_PRELOAD'] = str(fault) + (':' + env['LD_PRELOAD'] if env.get('LD_PRELOAD') else '')
             result = run_isolated(engine.command(Path(__file__).with_suffix('.php'), case), timeout=20, env=env)
