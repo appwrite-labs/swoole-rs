@@ -681,17 +681,23 @@ fn on(call: &Call) {
             return;
         }
     };
+    // `process_pool_set_callback`: the new callable first, so one that doesn't
+    // resolve fails the call and leaves the event's callback as it was.
+    let Some(created) = Callable::create(callback) else {
+        call.set_bool(false);
+        return;
+    };
     // The slot lets go first: a destructor that bails out leaves it empty.
     if let Some(old) = slot.replace(None) {
         drop(old);
         if swoole_rs_zend::bailout::pending() {
+            drop(created);
             return;
         }
     }
-    let created = Callable::create(callback);
     // The old callable's destructor may have called on() for this event: this
     // call's callable replaces the one that stored, which drops.
-    drop(slot.replace(created));
+    drop(slot.replace(Some(created)));
     call.set_bool(true);
 }
 
