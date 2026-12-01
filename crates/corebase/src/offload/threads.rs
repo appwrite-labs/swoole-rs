@@ -9,7 +9,7 @@ use crate::offload::AsyncEvent;
 use crate::ossupport::{Pool, PoolHooks, pool_complete};
 use crate::reactor::event_api::{on_destroy, swr_v1_event_current};
 use crate::reactor::{Event, Running, Socket};
-use crate::tls::socket_pair::{SocketPair, close, drop, unix_socket_for};
+use crate::tls::socket_pair::{SocketPair, drop, unix_socket_for};
 use crate::tls::upstream::write_sync;
 use crate::{
     log, microtime, set_thread_async_threads, swoole_thread_clean, swoole_thread_init,
@@ -190,7 +190,7 @@ static HOOKS: PoolHooks = PoolHooks {
 /// The reactor's destroy callback: unregisters the pipe from `reactor` and frees
 /// the handle.
 fn destroyed(reactor: Running<'_>) {
-    let Some(mut threads) = THREADS.take() else {
+    let Some(threads) = THREADS.take() else {
         return;
     };
     set_thread_async_threads(ptr::null_mut());
@@ -198,12 +198,6 @@ fn destroyed(reactor: Running<'_>) {
     if let Some(read) = threads.pipe.worker_end() {
         _ = crate::reactor::reactor_upstream::reactor_del(reactor, *read);
     }
-    // The last reference this thread holds.
-    if let Some(pool) = threads.pool {
-        pool.release();
-    }
-    close(&mut threads.pipe, 0);
-    drop(&mut threads.pipe);
 }
 
 /// The reactor's exit condition: in-flight events keep it running.
@@ -232,35 +226,58 @@ fn create() -> *mut AsyncThreads {
         log::set_last_error(WRONG_OPERATION);
         return ptr::null_mut();
     }
+    create_with(unix_socket_for(FD_AIO, false, libc::SOCK_STREAM), || {
+        Pool::acquire(
+            HOOKS,
+            usize::from(swr_v1_core_cpu_num()),
+            swr_v1_core_aio_core_worker_num() as usize,
+            swr_v1_core_aio_worker_num() as usize,
+            swr_v1_core_aio_max_wait_time(),
+            swr_v1_core_aio_max_idle_time(),
+        )
+    })
+}
+
+impl Drop for AsyncThreads {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool {
+            pool.release();
+        }
+        drop(&mut self.pipe);
+    }
+}
+
+fn create_with(
+    pipe: SocketPair,
+    acquire: impl FnOnce() -> Option<&'static Pool>,
+) -> *mut AsyncThreads {
     let mut threads = Box::new(AsyncThreads {
         task_num: 0,
-        pipe: unix_socket_for(FD_AIO, false, libc::SOCK_STREAM),
+        pipe,
         pool: None,
     });
-    let (Some(_), Some(write)) = (threads.pipe.worker_end(), threads.pipe.master_end()) else {
-        drop(&mut threads.pipe);
+    // On any failure the handle drops its pipe, including a registered read end.
+    if threads.pipe.master_end().is_none()
+        || !threads
+            .pipe
+            .worker_event()
+            .is_some_and(|read| read.add(crate::reactor::Events::READ))
+    {
+        log::set_last_error(SYSTEM_CALL_FAIL);
+        return ptr::null_mut();
+    }
+    let Some(pool) = acquire() else {
         log::set_last_error(SYSTEM_CALL_FAIL);
         return ptr::null_mut();
     };
-    // The pipe owns its read end, which stays registered until `destroyed` frees the
-    // pipe with the reactor.
-    if let Some(read) = threads.pipe.worker_event() {
-        _ = read.add(crate::reactor::Events::READ);
-    }
+    threads.pool = Some(pool);
     on_destroy(destroyed);
     crate::reactor::swr_v1_event_set_exit_condition(
         crate::reactor::ExitCondition::AioTask,
         pending,
     );
-    threads.pool = Some(Pool::acquire(
-        HOOKS,
-        usize::from(swr_v1_core_cpu_num()),
-        swr_v1_core_aio_core_worker_num() as usize,
-        swr_v1_core_aio_worker_num() as usize,
-        swr_v1_core_aio_max_wait_time(),
-        swr_v1_core_aio_max_idle_time(),
-    ));
-    swr_v1_core_set_aio_default_socket(write.as_ptr().cast());
+    let write = threads.pipe.raw_ends().0;
+    swr_v1_core_set_aio_default_socket(write.cast());
     let address = ptr::from_mut(&mut *threads);
     set_thread_async_threads(address.cast());
     THREADS.set(Some(threads));
@@ -356,4 +373,44 @@ pub fn idle_worker_num() -> usize {
 pub fn pending_release_worker_num() -> usize {
     with_current(|threads| threads.pool.map_or(0, Pool::pending_release_worker_num))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_startup_unregisters_and_closes_both_pipe_ends() {
+        crate::register_upper_layer();
+        for registration_fails in [true, false] {
+            assert_eq!(crate::reactor::swoole_event_init(0), Ok(()));
+            let pipe = unix_socket_for(FD_AIO, false, libc::SOCK_STREAM);
+            let fds = pipe.socks;
+            if registration_fails {
+                assert!(
+                    pipe.worker_event()
+                        .unwrap()
+                        .add(crate::reactor::Events::READ)
+                );
+            }
+            assert!(
+                create_with(pipe, || {
+                    assert!(
+                        !registration_fails,
+                        "registration failure must not acquire a pool"
+                    );
+                    None
+                })
+                .is_null()
+            );
+            assert!(thread_async_threads().is_null());
+            assert_eq!(stats(), None);
+            assert_eq!(crate::reactor::event_api::swoole_event_num(), Some(0));
+            assert!(crate::reactor::swoole_event_free());
+            for fd in fds {
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+                assert_eq!(crate::sys::errno(), libc::EBADF);
+            }
+        }
+    }
 }

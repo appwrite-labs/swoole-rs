@@ -132,12 +132,20 @@ impl Pool {
         }
     }
 
-    fn start(&'static self) {
+    fn start(&'static self) -> bool {
+        self.start_with(|pool| pool.spawn(true))
+    }
+
+    fn start_with(&'static self, mut spawn: impl FnMut(&'static Self) -> bool) -> bool {
         lock(&self.state).running = true;
         self.task_id.store(0, Ordering::Relaxed);
         for _ in 0..self.config.core {
-            self.spawn(true);
+            if !spawn(self) {
+                self.shutdown();
+                return false;
+            }
         }
+        true
     }
 
     fn shutdown(&self) {
@@ -160,7 +168,7 @@ impl Pool {
     /// A new worker counts as idle from here, not from its first wait: it takes the
     /// next task, so a dispatch before it starts waiting must not grow the pool for it
     /// (upstream counts it only at its wait, so one task right after `start` can add a worker).
-    fn spawn(&'static self, core: bool) {
+    fn spawn(&'static self, core: bool) -> bool {
         let key = self.next_key.fetch_add(1, Ordering::Relaxed);
         self.waiting.fetch_add(1, Ordering::SeqCst);
         // Registered under the lock, so a worker can never retire before it is known.
@@ -175,9 +183,11 @@ impl Pool {
             threads.handles.insert(key, thread);
             threads.activity.created += 1;
             threads.activity.peak = threads.activity.peak.max(threads.handles.len());
+            true
         } else {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             (self.hooks.spawn_failed)();
+            false
         }
     }
 
@@ -281,6 +291,7 @@ static REFS: Mutex<usize> = Mutex::new(0);
 impl Pool {
     /// Takes a reference to the shared pool, creating it with this configuration
     /// and these hooks on first use and starting it if it is not running.
+    /// None when a core worker could not start, after joining those already started.
     pub fn acquire(
         hooks: PoolHooks,
         cpu: usize,
@@ -288,14 +299,15 @@ impl Pool {
         workers: usize,
         wait: f64,
         idle: f64,
-    ) -> &'static Self {
+    ) -> Option<&'static Self> {
         let mut refs = lock(&REFS);
         let pool = SHARED.get_or_init(|| Self::new(config(cpu, core, workers, wait, idle), hooks));
-        if !lock(&pool.state).running {
-            pool.start();
+        let running = lock(&pool.state).running;
+        if !running && !pool.start() {
+            return None;
         }
         *refs += 1;
-        pool
+        Some(pool)
     }
 
     /// Drops a reference `acquire` took; the last one shuts the pool down and
@@ -463,9 +475,36 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
+    fn startup_failure_joins_partial_workers_and_can_retry() {
+        let storage = Box::into_raw(Box::new(Pool::new(config(1, 2, 2, 0.0, 0.0), HOOKS)));
+        let pool: &'static Pool = unsafe { &*storage };
+        for before_failure in [0, 1] {
+            let mut started = 0;
+            assert!(!pool.start_with(|pool| {
+                if started == before_failure {
+                    return false;
+                }
+                started += 1;
+                pool.spawn(true)
+            }));
+            assert!(!lock(&pool.state).running);
+            assert_eq!(pool.worker_num(), 0);
+            assert_eq!(pool.idle_worker_num(), 0);
+            assert_eq!(pool.queue_size(), 0);
+        }
+        assert!(pool.start());
+        assert_eq!(pool.worker_num(), 2);
+        pool.shutdown();
+        assert_eq!(pool.idle_worker_num(), 0);
+        // Every started worker has been joined, including the failed startup's.
+        unsafe { drop(Box::from_raw(storage)) };
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
     fn grows_to_the_cap_retires_idle_workers_and_restarts() {
         // Exercise backlog growth independently of the first task's age.
-        let pool = Pool::acquire(HOOKS, 2, 1, 4, -1.0, 0.5);
+        let pool = Pool::acquire(HOOKS, 2, 1, 4, -1.0, 0.5).unwrap();
         assert_eq!(pool.worker_num(), 1, "core workers start eagerly");
         assert_eq!(pool.task_id(), 0, "task ids start at zero");
         pool.dispatch(0);
@@ -503,7 +542,7 @@ mod tests {
         assert_eq!(pool.queue_size(), 0, "the queue drains");
 
         // A second reference keeps the pool alive; the last one shuts it down.
-        let second = Pool::acquire(HOOKS, 0, 0, 0, 0.0, 0.0);
+        let second = Pool::acquire(HOOKS, 0, 0, 0, 0.0, 0.0).unwrap();
         pool.release();
         assert_eq!(second.worker_num(), 1, "another reference keeps it running");
         second.release();
@@ -514,7 +553,7 @@ mod tests {
 
         // Reacquiring restarts the same pool, with its original configuration.
         SLOW.store(false, Ordering::SeqCst);
-        let pool = Pool::acquire(HOOKS, 0, 0, 0, 0.0, 0.0);
+        let pool = Pool::acquire(HOOKS, 0, 0, 0, 0.0, 0.0).unwrap();
         assert_eq!(pool.task_id(), 0, "task ids restart");
         assert_eq!(pool.worker_num(), 1, "the original core size is kept");
         assert_eq!(
@@ -622,7 +661,7 @@ mod tests {
                 let storage = Box::into_raw(Box::new(Pool::new(config(1, 1, 2, 0.0, 0.0), hooks)));
                 let pool: &'static Pool = &*storage;
                 let before = RAN.load(Ordering::SeqCst);
-                pool.start();
+                assert!(pool.start());
                 pool.dispatch(0);
                 until(|| RAN.load(Ordering::SeqCst) > before);
                 pool.shutdown();
