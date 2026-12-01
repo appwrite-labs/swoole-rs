@@ -355,23 +355,66 @@ impl Pool {
     }
 }
 
-/// `AsyncThreads::callback`: reads up to `SW_AIO_EVENT_NUM` (128) completed event
-/// tokens from the pipe and hands each to `complete`. Returns how many, or none if
-/// the read failed (errno intact for native's warning).
-pub fn complete(fd: c_int, mut complete: impl FnMut(usize)) -> Option<usize> {
+/// Read completed tokens, keeping a trailing fragment for the next readiness event.
+/// EOF and permanent errors fail; interruption retries and a drained nonblocking
+/// pipe succeeds without completing anything.
+#[inline(always)]
+pub fn complete<'a>(
+    fd: c_int,
+    pending: &mut Vec<u8>,
+    events: &'a mut [u8],
+) -> Option<&'a [[u8; size_of::<usize>()]]> {
+    complete_with(pending, events, |bytes| crate::sys::read(fd, bytes))
+}
+
+#[inline(always)]
+fn complete_with<'a>(
+    pending: &mut Vec<u8>,
+    events: &'a mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
+) -> Option<&'a [[u8; size_of::<usize>()]]> {
     const TOKEN: usize = size_of::<usize>();
-    let mut events = [0_u8; 128 * TOKEN];
-    let count = crate::sys::read(fd, &mut events)? / TOKEN;
-    for token in events.as_chunks::<TOKEN>().0.iter().take(count) {
-        complete(usize::from_ne_bytes(*token));
+    let held = pending.len();
+    let (prefix, room) = events.split_at_mut_checked(held)?;
+    if held != 0 {
+        prefix.copy_from_slice(pending);
     }
-    Some(count)
+    let count = loop {
+        match read(room) {
+            Some(0) => {
+                crate::sys::set_errno(libc::EPIPE);
+                return None;
+            }
+            Some(count) => break held + count,
+            None if crate::sys::errno() == libc::EINTR => {}
+            None if crate::sys::errno() == libc::EAGAIN => return Some(&[]),
+            None => return None,
+        }
+    };
+    let (tokens, rest) = events.get(..count)?.as_chunks::<TOKEN>();
+    pending.clear();
+    if !rest.is_empty() {
+        pending.extend_from_slice(rest);
+    }
+    // Borrow only the caller's read buffer, so the reactor-state borrow ends
+    // before callbacks run, without allocating or copying a completion batch.
+    Some(tokens)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    fn completed(fd: c_int, pending: &mut Vec<u8>) -> Option<Vec<usize>> {
+        let mut events = [0; 128 * size_of::<usize>()];
+        super::complete(fd, pending, &mut events).map(|tokens| {
+            tokens
+                .iter()
+                .map(|token| usize::from_ne_bytes(*token))
+                .collect()
+        })
+    }
 
     // Each policy against the native expression it replaces (upstream v6.2.4),
     // over every combination of boundary values.
@@ -566,32 +609,65 @@ mod tests {
         pool.release();
     }
 
-    static COMPLETED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    fn complete(event: usize) {
-        lock(&COMPLETED).push(event);
+    #[test]
+    fn completions_retain_every_split_token_and_report_eof() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        for split in 1..size_of::<usize>() {
+            let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let tokens = [7_usize, 9, usize::MAX, 0x1234];
+            let bytes: Vec<_> = tokens
+                .iter()
+                .flat_map(|token| token.to_ne_bytes())
+                .collect();
+            let mut pending = Vec::new();
+            let boundary = size_of::<usize>() + split;
+            writer.write_all(&bytes[..boundary]).unwrap();
+            let mut result = completed(reader.as_raw_fd(), &mut pending).unwrap();
+            assert_eq!(result, [7]);
+            assert_eq!(pending, bytes[size_of::<usize>()..boundary]);
+            assert_eq!(
+                completed(reader.as_raw_fd(), &mut pending).unwrap().len(),
+                0
+            );
+            writer.write_all(&bytes[boundary..]).unwrap();
+            result.extend(completed(reader.as_raw_fd(), &mut pending).unwrap());
+            assert_eq!(result, tokens, "each token exactly once and in order");
+            assert_eq!(pending, Vec::<u8>::new());
+            drop(writer);
+            assert!(completed(reader.as_raw_fd(), &mut pending).is_none());
+            assert_eq!(crate::sys::errno(), libc::EPIPE);
+        }
+        let mut pending = vec![1];
+        assert!(completed(-1, &mut pending).is_none());
+        assert_eq!(pending, [1], "failed reads preserve the fragment");
     }
 
     #[test]
-    fn completions_are_read_whole_tokens_at_a_time() {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let (reader, mut writer) =
-            std::os::unix::net::UnixStream::pair().unwrap_or_else(|e| unreachable!("{e}"));
-        let mut bytes = Vec::new();
-        for token in [7_usize, 9] {
-            bytes.extend_from_slice(&token.to_ne_bytes());
-        }
-        bytes.push(1); // a torn trailing token is ignored, as upstream
-        writer
-            .write_all(&bytes)
-            .unwrap_or_else(|e| unreachable!("{e}"));
+    fn interrupted_completion_reads_keep_the_fragment() {
+        let bytes = 0x1234_usize.to_ne_bytes();
+        let mut pending = vec![bytes[0]];
+        let mut attempts = 0;
         assert_eq!(
-            super::complete(reader.as_raw_fd(), complete),
-            Some(2),
-            "two tokens"
+            complete_with(&mut pending, &mut [0; 128 * size_of::<usize>()], |room| {
+                attempts += 1;
+                if attempts == 1 {
+                    crate::sys::set_errno(libc::EINTR);
+                    None
+                } else {
+                    room[..bytes.len() - 1].copy_from_slice(&bytes[1..]);
+                    Some(bytes.len() - 1)
+                }
+            })
+            .map(|tokens| tokens
+                .iter()
+                .map(|token| usize::from_ne_bytes(*token))
+                .collect::<Vec<_>>()),
+            Some(vec![0x1234])
         );
-        assert_eq!(*lock(&COMPLETED), [7, 9], "in pipe order");
-        assert_eq!(super::complete(-1, complete), None, "read failure");
+        assert_eq!(attempts, 2);
+        assert_eq!(pending, Vec::<u8>::new());
     }
 
     const NSIG: c_int = if cfg!(target_os = "linux") { 65 } else { 32 };

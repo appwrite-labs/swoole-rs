@@ -1631,7 +1631,7 @@ fn clean_deferred(serv: *mut c_void) {
     let serv = Server(serv).view();
     // SAFETY: this process's worker.
     let worker = unsafe { Worker::from(&*(current_worker())) };
-    event_worker::native::clean_worker_connections(serv, worker);
+    event_worker::native::clean_worker_connections(serv);
     _ = native::shutdown(clean_client(), SHUT_RDWR);
     event_worker::native::stop_async_worker(serv, worker);
 }

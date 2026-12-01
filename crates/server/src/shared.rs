@@ -91,7 +91,7 @@ impl ServerShared {
 
     /// The record `state`'s server maps (`serv->gs`), once it has one.
     #[inline]
-    fn of_state(state: &crate::ServerState) -> Option<&Self> {
+    pub(crate) fn of_state(state: &crate::ServerState) -> Option<&Self> {
         state.config_ref().gs.records().first()
     }
     /// `serv->get_task_worker_pool()`.
@@ -217,6 +217,7 @@ mod tests {
         let mut connections: Vec<ConnectionRecord> =
             (0..3).map(|_| unsafe { core::mem::zeroed() }).collect();
         connections[2].server_fd.set(1);
+        connections[2].session_id.store(1, Relaxed);
         let mut sessions: Vec<SessionRecord> = (0..3)
             .map(|id| SessionRecord {
                 id: core::sync::atomic::AtomicI64::new(id),

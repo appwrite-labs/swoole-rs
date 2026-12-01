@@ -188,6 +188,7 @@ impl<E: Effects> Recv<'_, E> {
     /// upstream's leaves it, before the loop reads, fails or returns.
     /// A callback that closed the socket may have freed the buffer, which upstream
     /// leaves alone then, so nothing is removed.
+    #[inline(always)]
     fn settle(&mut self) {
         if self.flag(FLAG_REMOVED) && !self.flag(FLAG_PAUSED) {
             self.start = 0;

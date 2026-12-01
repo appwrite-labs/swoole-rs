@@ -36,7 +36,11 @@ $server->on('receive', static function ($server, $fd, $reactorId, $data) use ($p
             'finish-only' => $server->close($target),
             'resume' => $server->resume($target),
             'force' => $server->close($target, true),
-            'finish' => $server->close($target) && $server->resume($target),
+            'finish' => [
+                'closed' => $server->close($target),
+                'resumed' => $server->resume($target),
+                'closing_error' => swoole_last_error() === SWOOLE_ERROR_SESSION_CLOSING,
+            ],
             'send' => $server->send($target, $payload),
         };
         $server->send($fd, json_encode(['ok' => $ok]) . "\n");

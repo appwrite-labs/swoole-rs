@@ -19,6 +19,27 @@ use swoole_rs_corebase::reactor::{Heap, Socket};
 use swoole_rs_corebase::tls::socket_pair::SocketPair;
 use swoole_rs_corebase::worker_registry::WorkerRegistry;
 
+/// Copied connection metadata; no connection or socket borrow crosses into PHP.
+pub struct ClientInfo {
+    pub uid: u32,
+    pub worker_id: c_int,
+    pub websocket_status: Option<swoole_rs_corebase::WebSocketStatus>,
+    pub ssl_client_cert: Option<Vec<u8>>,
+    pub server_port: Option<c_int>,
+    pub server_fd: c_int,
+    pub socket_fd: c_int,
+    pub socket_type: c_int,
+    pub address: swoole_rs_corebase::net_types::SocketAddress,
+    pub reactor_id: u8,
+    pub connect_time: f64,
+    pub last_recv_time: f64,
+    pub last_send_time: f64,
+    pub last_dispatch_time: f64,
+    pub close_errno: u16,
+    pub recv_queued_bytes: u32,
+    pub send_queued_bytes: u32,
+}
+
 /// The head of every `Server`: Rust alone reads it, through [`ServerObject`]'s first
 /// field, so only that object fixes its place, not its own layout.
 pub(crate) struct Fields {
@@ -386,6 +407,109 @@ impl<'a> Server<'a> {
         self.state().connection(session_id, Lookup::Verified)
     }
 
+    /// Whether the current generation is TLS-ready and has no close request.
+    #[must_use]
+    pub fn session_exists(self, session_id: c_long) -> bool {
+        let Some(conn) = self.verified(session_id) else {
+            return false;
+        };
+        let _guard_slot = conn.hold_slot();
+        conn.current_session(session_id)
+            && (!conn.ssl() || conn.ssl_ready())
+            && !conn.close_requested()
+    }
+
+    /// Change heartbeat protection only while this generation is available.
+    #[must_use]
+    pub fn protect_session(self, session_id: c_long, value: bool) -> bool {
+        let Some(conn) = self.verified(session_id) else {
+            return false;
+        };
+        let _guard_slot = conn.hold_slot();
+        if !conn.current_session(session_id)
+            || (conn.ssl() && !conn.ssl_ready())
+            || conn.close_requested()
+        {
+            return false;
+        }
+        conn.set_protect(value);
+        true
+    }
+
+    /// Bind an unbound, TLS-ready generation; a closing generation remains bindable.
+    #[must_use]
+    pub fn bind_session(self, session_id: c_long, uid: u32) -> bool {
+        let Some(conn) = self.verified(session_id) else {
+            return false;
+        };
+        let _guard_slot = conn.hold_slot();
+        if !conn.current_session(session_id) || (conn.ssl() && !conn.ssl_ready()) || conn.uid() != 0
+        {
+            return false;
+        }
+        conn.set_uid(uid);
+        true
+    }
+
+    /// Pin the generation while copying metadata and this worker's certificate.
+    #[must_use]
+    pub fn client_info(self, session_id: c_long) -> Option<ClientInfo> {
+        let conn = self.verified(session_id)?;
+        let _guard_slot = conn.hold_slot();
+        if !conn.current_session(session_id) || (conn.ssl() && !conn.ssl_ready()) {
+            return None;
+        }
+        let port = self.port_of_server_fd(conn.server_fd());
+        Some(ClientInfo {
+            uid: conn.uid(),
+            worker_id: conn.worker_id(),
+            websocket_status: port
+                .filter(|port| port.open_websocket_protocol.get())
+                .map(|_| conn.websocket_status()),
+            ssl_client_cert: conn.with_client_cert(<[u8]>::to_vec),
+            server_port: port.map(|port| port.port.get()),
+            server_fd: conn.server_fd(),
+            socket_fd: conn.fd(),
+            socket_type: conn.socket_type().0,
+            address: conn.info(),
+            reactor_id: conn.reactor_id(),
+            connect_time: conn.connect_time(),
+            last_recv_time: conn.last_recv_time(),
+            last_send_time: conn.last_send_time(),
+            last_dispatch_time: conn.last_dispatch_time(),
+            close_errno: conn.close_errno(),
+            recv_queued_bytes: conn.recv_queued_bytes().load(Ordering::Relaxed),
+            send_queued_bytes: conn.send_queued_bytes(),
+        })
+    }
+
+    /// Copy expired sessions under their slot locks, marking forced closes for the caller to dispatch.
+    #[must_use]
+    pub fn heartbeat(self, now: f64, close: bool) -> Vec<c_long> {
+        let mut expired = Vec::new();
+        let bounds = self.fd_bounds();
+        let mut fd = bounds.min_fd();
+        while fd <= bounds.max_fd() {
+            if let Some(conn) = self.iterated(fd) {
+                let guard = conn.hold_slot();
+                let session_id = conn.session_id();
+                let idle = conn.current_session(session_id)
+                    && !conn.close_requested()
+                    && (!conn.ssl() || conn.ssl_ready())
+                    && !self.healthy(now, conn);
+                if idle && close {
+                    conn.set_close_force(true);
+                }
+                drop(guard);
+                if idle {
+                    expired.push(session_id);
+                }
+            }
+            fd += 1;
+        }
+        expired
+    }
+
     /// Whether this is the process's running server (`SwooleG.server`): a view kept
     /// past the server's end (its object freed, or another server made since) is
     /// not, and reads nothing of it.
@@ -407,8 +531,8 @@ impl<'a> Server<'a> {
         (conn.is_active() && conn.session_id() == session_id).then_some(conn)
     }
 
-    /// `Server::get_connection_by_session_id(session_id)`: the session's slot,
-    /// unverified.
+    /// `Server::get_connection_by_session_id(session_id)`: the matching generation,
+    /// including a closing connection whose slot has not been released.
     #[must_use]
     pub fn by_session(self, session_id: i64) -> Option<Connection<'a>> {
         self.state().connection(session_id, Lookup::BySession)
@@ -601,17 +725,18 @@ impl<'a> Server<'a> {
         self.state().task_pipe(worker_id.into())
     }
 
-    /// `Server::get_server_socket(fd)`: the fd and `swSocketType` of the
-    /// listening socket at `fd` (its slot names its port, which owns it), or of the
-    /// session socket a slot owns; `None` for neither.
+    /// The requested listener's descriptor and socket type. Session sockets and
+    /// listeners of another protocol cannot be used for an explicit sendto.
     #[must_use]
-    pub fn server_socket(self, fd: c_long) -> Option<(c_int, c_int)> {
-        let conn = self.state().connection(fd, Lookup::ByFd)?;
-        let read = |s: Heap<'_>| (s.fd(), s.read(|s| s.socket_type));
-        match conn.port() {
-            Some(port) => port.with_socket(read),
-            None => Some(read(conn.socket()?)),
-        }
+    pub fn server_socket(self, fd: c_long, expected_type: c_int) -> Option<(c_int, c_int)> {
+        let fd = c_int::try_from(fd).ok()?;
+        let port = self.find_last_port(|config| {
+            config.r#type == expected_type
+                && config
+                    .listening_socket()
+                    .is_some_and(|socket| socket.fd() == fd)
+        })?;
+        port.with_socket(|socket| (socket.fd(), socket.read(|socket| socket.socket_type)))
     }
 
     /// The fd and `swSocketType` of the server's own datagram socket of `kind`

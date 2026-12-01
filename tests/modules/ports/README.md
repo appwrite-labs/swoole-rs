@@ -38,6 +38,15 @@ swoole-rs-ports --all-features server_protocols`). The rest of server.cpp is
 
 ### Lifetimes
 
+`connection_scans.rs` and `admin_scans.rs` cover the server's descriptor scans:
+fixed bounds despite callback changes, concurrent bounds updates, closing a later
+slot from a callback, and fd-based ownership before any socket borrow in PROCESS
+and THREAD modes. Single-session admin queries reject foreign owners and stale
+generations. BASE scans visit their private table. These are Rust regressions
+for final v6.3.0 `foreach_connection`/`foreach_connection_on_reactor`, not GoogleTest
+ports. Run them with `cargo test -p swoole-rs-server --lib scan_tests` (also under
+ThreadSanitizer); original shutdown and heartbeat PHPT assertions remain intact.
+
 `ports-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build)
 runs `lifetimes/`: `ports_array.php` (a `Swoole\Server\Port` lives as long as its
 Server, whatever PHP writes to `$server->ports`, in base and process mode) and
@@ -107,6 +116,8 @@ require the selected extension to pass every case; integrate/compare loops run
 both native and selected engines. Missing SSL support remains a failure of this
 required gate, never a passing capability exclusion.
 
+### Server startup and shutdown
+
 - `test_thread_startup.py` (ZTS variant) injects a throwing `__serialize` and a
   delayed `listen()` failure, checking the original exception and absence of
   worker bootstrap side effects. It also checks a throwing `__unserialize`
@@ -118,6 +129,8 @@ required gate, never a passing capability exclusion.
 - The unchanged `swoole_http2_server/header_block_send_failure.phpt` also covers
   response teardown after a BASE server returns to its enclosing Process worker:
   late response accounting must not access the released server.
+
+### Receive callback transitions
 
 `core-tests/src/server/connection_state.cpp`'s
 `ConnectionState.dtls_read_without_a_session_retires_the_connection` is
@@ -131,6 +144,33 @@ DTLS empty/retry reads versus terminal errors; and length callbacks returning
 malformed, zero, valid or oversized lengths after closing their connection.
 `lifetimes/length_callback_close.php` exercises those length results through PHP
 in the existing `ports-lifetimes` gate, expecting one close and no receives.
+`lifetimes/length_callback_queued_close.php` checks the same return values with
+queued output: every byte drains, no input is dispatched, and close occurs once.
+`session_validation.rs::length_callback_state_rejects_closing_and_replaced_transports`
+checks that a callback retains paused input but rejects a pending close, a different
+socket, a successor session and an inactive slot before consulting pause state.
 `lifetimes/tls_connect_receive.php` completes real TLS handshakes and checks
 immediate confirm, Connect-triggered close, and pause followed by timer resume.
 It generates a temporary self-signed certificate and removes it after shutdown.
+
+### Session queries and explicit listener sockets
+
+`session_validation.rs` runs in `cargo test -p swoole-rs-server --lib`.
+It covers TLS readiness, active and peer-closed query results, bind/protect mutations,
+stale pause/resume requests, negative IDs at the session-table modulo boundary,
+copied client metadata across an actual descriptor
+reuse, and rejection of accepted sockets or listeners of the wrong protocol.
+The reuse case runs in a child test process so parallel tests cannot take its fd.
+It uses the snapshot values from
+`core-tests/src/server/connection_state.cpp`'s
+`cached_reader_cannot_account_data_to_a_reused_descriptor` (100 queued bytes and
+last-dispatch time 123), but is a focused query regression, not a port of that
+TEST's receive-accounting assertions. A separate concurrent test alternates two
+session generations while three readers verify that each copied snapshot belongs
+to the requested generation. Heartbeat tests cover protected, TLS-unready,
+closing, and already-requested forced closes.
+
+Original PHPT coverage is run unchanged through `corpus/upstream/run.py`:
+`swoole_server/{pause_in_eof_callback,pause_with_pending_output,heartbeat,
+heartbeat_true,heartbeat_with_base,connection_iterator_offset_exists,
+sendto_invalid_server_socket}.phpt`.

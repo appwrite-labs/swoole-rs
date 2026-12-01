@@ -520,7 +520,18 @@ pub mod exports {
     pub(crate) struct Port<'a>(pub(crate) Session<'a>, pub(crate) Route);
 
     impl Packages for Port<'_> {
+        // init_protocol installs only the built-in HTTP/2/WebSocket length parsers.
+        const LENGTH_CAN_CLOSE: bool = false;
         const HEAD: Option<u32> = None;
+        #[inline(always)]
+        fn length(&self, _: &Recv<'_, impl Source>, bytes: &[u8], _: &mut u32) -> Option<usize> {
+            let protocol = self.0.port.protocol.get();
+            let header = self
+                .dynamic_header(&protocol)
+                .unwrap_or(protocol.package_length_size);
+            let mut packet = PacketLength::new(bytes);
+            get_package_length(&protocol, Some(header), None, &mut packet)
+        }
         fn dynamic_header(&self, protocol: &Protocol) -> Option<u8> {
             protocol
                 .get_package_length_size
