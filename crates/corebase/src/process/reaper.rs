@@ -305,7 +305,7 @@ mod tests {
                 stop_at_service: true,
                 ..Script::default()
             };
-            run(&mut script, leave, false);
+            run(&mut script, leave);
             assert_eq!(script.log, expected, "leave_when_stopped: {leave}");
         }
     }
