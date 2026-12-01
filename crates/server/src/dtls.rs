@@ -125,11 +125,15 @@ fn accept<'a>(
     {
         return Some(socket);
     }
-    conn.active()
-        .store(false, core::sync::atomic::Ordering::Relaxed);
+    {
+        let _guard_slot = conn.hold_slot();
+        conn.active()
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
     // `*conn = {}` before `sock->free()`: the slot is zeroed, `closed` last with
     // Release, before the close can hand the fd to another thread's accept.
     conn.free_socket(|| {
+        let _guard_slot = conn.hold_slot();
         conn.clear();
         conn.set_server_fd(0);
         conn.closed()

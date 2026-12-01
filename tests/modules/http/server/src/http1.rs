@@ -268,7 +268,7 @@ impl Server {
     }
 
     fn feedback(self, conn: Connection<'_>, event: ServerEvent) -> bool {
-        server_methods::feedback(self.view(), conn, event)
+        server_methods::feedback(self.view(), conn.session_id(), event)
     }
 
     /// The crates' view of this server.

@@ -603,11 +603,14 @@ pub(crate) fn close_connection(
     {
         (crate::port_config::methods().destroy_http_request)(conn);
     }
-    if let Some(session) = state.session(conn.session_id()) {
-        session.set_fd(0);
+    {
+        let _guard_slot = conn.hold_slot();
+        if let Some(session) = state.session(conn.session_id()) {
+            session.set_fd(0);
+        }
+        conn.active().store(false, Release);
     }
     lower_max_fd(state, fd);
-    conn.active().store(false, Relaxed);
     conn.clear_object();
     // The slot's last write, after the socket leaves it and before close(fd): an
     // accept that gets the fd back acquires it before reusing the slot.

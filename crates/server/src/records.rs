@@ -2,7 +2,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use swoole_rs_corebase::constants::SocketTypeCode;
@@ -72,31 +72,31 @@ pub struct ConnectionRecord {
     pub active: AtomicBool,
     pub socket_type: Cell<SocketTypeCode>,
     pub fd: Cell<c_int>,
-    pub worker_id: Cell<c_int>,
+    pub worker_id: AtomicI32,
     /// The event worker that accepted the close notification, identified across restarts.
     close_worker: Cell<Option<(u16, c_int)>>,
     /// The process that started the close callback. A replacement may consume the original message.
     close_callback_pid: AtomicI32,
     /// One-based index in the owning reactor's pending close list.
     close_wait_index: Cell<usize>,
-    pub session_id: Cell<libc::c_long>,
-    pub ssl: Cell<bool>,
-    pub ssl_ready: Cell<bool>,
+    pub session_id: AtomicI64,
+    pub ssl: AtomicBool,
+    pub ssl_ready: AtomicBool,
     pub overflow: Cell<bool>,
     pub high_watermark: Cell<bool>,
     pub http_upgrade: Cell<bool>,
     pub http2_stream: Cell<bool>,
     pub websocket_compression: Cell<bool>,
-    pub close_actively: Cell<bool>,
+    pub close_actively: AtomicBool,
     pub close_queued: Cell<bool>,
-    pub closing: Cell<bool>,
+    pub closing: AtomicBool,
     pub close_reset: Cell<bool>,
     pub peer_closed: Cell<bool>,
-    pub protect: Cell<bool>,
+    pub protect: AtomicBool,
     pub close_notify: Cell<bool>,
-    pub close_force: Cell<bool>,
+    pub close_force: AtomicBool,
     pub reactor_id: Cell<u8>,
-    pub close_errno: Cell<u16>,
+    pub close_errno: AtomicU16,
     /// Explicit receive pause, independent of the queued-byte throttle timer.
     recv_paused: Cell<bool>,
     pub recv_queued_bytes: AtomicU32,
@@ -106,7 +106,7 @@ pub struct ConnectionRecord {
     /// Packed with the session it counts for ([`WorkerHeld`]): a charge or refund
     /// for another session changes nothing.
     worker_held: AtomicU64,
-    pub send_queued_bytes: Cell<u32>,
+    pub send_queued_bytes: AtomicU32,
     pub waiting_time: Cell<u16>,
     pub local_port: Cell<u16>,
     pub local_addr_index: Cell<u16>,
@@ -121,10 +121,10 @@ pub struct ConnectionRecord {
     /// process that accepted it (the master, or a base worker) reads or takes it.
     socket: Cell<Option<Heap<'static>>>,
     pub connect_time: Cell<f64>,
-    pub last_recv_time: Cell<f64>,
-    pub last_send_time: Cell<f64>,
-    pub last_dispatch_time: Cell<f64>,
-    pub uid: Cell<u32>,
+    pub last_recv_time: AtomicU64,
+    pub last_send_time: AtomicU64,
+    pub last_dispatch_time: AtomicU64,
+    pub uid: AtomicU32,
     /// The `WebSocketStatus` code, which every process sharing the table moves by
     /// compare-and-swap ([`ConnectionRecord::advance`]).
     pub websocket_status: AtomicU8,
@@ -157,7 +157,7 @@ impl ConnectionRecord {
     /// [`Connection::open_session`].
     #[inline]
     fn open_session(&self, session_id: libc::c_long) {
-        self.session_id.set(session_id);
+        self.session_id.store(session_id, Relaxed);
         self.worker_held
             .store(WorkerHeld::pack(session_id, 0), Relaxed);
     }
@@ -204,7 +204,7 @@ impl ConnectionRecord {
     }
 
     /// Upstream's `memset` of the slot from `socket_type` up to `closed`: every field
-    /// but `active`, `closed` and `server_fd` back to its zero value.
+    /// but `active`, `closed`, `lock` and `server_fd` back to its zero value.
     fn clear(&self) {
         debug_assert!(
             self.socket.get().is_none(),
@@ -212,36 +212,40 @@ impl ConnectionRecord {
         );
         self.socket_type.set(SocketTypeCode::default());
         self.fd.set(0);
-        self.worker_id.set(0);
+        self.worker_id.store(0, Relaxed);
         self.close_worker.set(None);
         self.close_callback_pid.store(0, Relaxed);
         self.close_wait_index.set(0);
-        self.session_id.set(0);
+        self.session_id.store(0, Relaxed);
         for flag in [
-            &self.ssl,
-            &self.ssl_ready,
             &self.overflow,
             &self.high_watermark,
             &self.http_upgrade,
             &self.http2_stream,
             &self.websocket_compression,
-            &self.close_actively,
             &self.close_queued,
-            &self.closing,
             &self.close_reset,
             &self.peer_closed,
             &self.recv_paused,
-            &self.protect,
             &self.close_notify,
-            &self.close_force,
         ] {
             flag.set(false);
         }
+        for flag in [
+            &self.ssl,
+            &self.ssl_ready,
+            &self.closing,
+            &self.protect,
+            &self.close_force,
+            &self.close_actively,
+        ] {
+            flag.store(false, Relaxed);
+        }
         self.reactor_id.set(0);
-        self.close_errno.set(0);
+        self.close_errno.store(0, Relaxed);
         self.recv_queued_bytes.store(0, Relaxed);
         self.worker_held.store(WorkerHeld::EMPTY, Relaxed);
-        self.send_queued_bytes.set(0);
+        self.send_queued_bytes.store(0, Relaxed);
         self.waiting_time.set(0);
         self.local_port.set(0);
         self.local_addr_index.set(0);
@@ -249,19 +253,18 @@ impl ConnectionRecord {
         self.info.set(SocketAddress::default());
         self.object.set(core::ptr::null_mut());
 
+        self.connect_time.set(0.0);
+        self.uid.store(0, Relaxed);
+        self.websocket_status
+            .store(WebSocketStatus::None.code(), Relaxed);
+        self.websocket_buffer.set(None);
         for time in [
-            &self.connect_time,
             &self.last_recv_time,
             &self.last_send_time,
             &self.last_dispatch_time,
         ] {
-            time.set(0.0);
+            time.store(0, Relaxed);
         }
-        self.uid.set(0);
-        self.websocket_status
-            .store(WebSocketStatus::None.code(), Relaxed);
-        self.websocket_buffer.set(None);
-        self.lock.store(0, Relaxed);
     }
 
     /// The stored WebSocket status.
@@ -367,6 +370,16 @@ macro_rules! field {
 
         pub fn $set(self, value: $ty) {
             self.record.$field.store(value, $store);
+        }
+    };
+    (float $field:ident, $set:ident) => {
+        #[must_use]
+        pub fn $field(self) -> f64 {
+            f64::from_bits(self.record.$field.load(Relaxed))
+        }
+
+        pub fn $set(self, value: f64) {
+            self.record.$field.store(value.to_bits(), Relaxed);
         }
     };
     (atomic $field:ident: $ty:ty) => {
@@ -490,8 +503,43 @@ pub fn free_http_request(
     own.edit(swoole_rs_corebase::reactor::SocketFields::release_request);
 }
 
+/// Pins a connection generation while copying metadata or changing worker state.
+pub(crate) struct SlotGuard<'a>(&'a AtomicU32);
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Release);
+    }
+}
+
 impl<'a> Connection<'a> {
-    /// Resets the slot for a new connection: every field but `active`, `closed` and
+    /// Hold only across native metadata access, never across callbacks, IPC or transport cleanup.
+    pub(crate) fn hold_slot(self) -> SlotGuard<'a> {
+        let lock = self.lock();
+        swoole_rs_corebase::utilities::swr_v1_utils_spinlock(
+            Some(lock),
+            u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()),
+            1024,
+        );
+        SlotGuard(lock)
+    }
+
+    /// Revalidate while holding the slot lock; an optimistic lookup does not pin it.
+    #[must_use]
+    pub(crate) fn current_session(self, session_id: libc::c_long) -> bool {
+        self.is_active() && self.session_id() == session_id
+    }
+
+    /// A close was requested, including the interval before physical release.
+    #[must_use]
+    pub fn close_requested(self) -> bool {
+        self.closed().load(Acquire) != 0
+            || self.closing()
+            || self.close_actively()
+            || self.close_force()
+    }
+
+    /// Resets the slot for a new connection: every field but `active`, `closed`, `lock` and
     /// `server_fd` back to zero, as `Server::add_connection`'s `memset`.
     pub(crate) fn clear(self) {
         self.record.clear();
@@ -501,28 +549,28 @@ impl<'a> Connection<'a> {
     field!(@[pub(crate)] close_wait_index = close_wait_index, set_close_wait_index: usize);
     field!(atomic close_callback_pid: AtomicI32);
     field!(fd, set_fd: c_int);
-    field!(worker_id, set_worker_id: c_int);
+    field!(atomic worker_id, set_worker_id: c_int, Relaxed, Relaxed);
     field!(@[pub(crate)] close_worker = close_worker, set_close_worker: Option<(u16, c_int)>);
-    field!(session_id, set_session_id: libc::c_long);
-    field!(ssl, set_ssl: bool);
-    field!(ssl_ready, set_ssl_ready: bool);
+    field!(atomic session_id, set_session_id: libc::c_long, Relaxed, Relaxed);
+    field!(atomic ssl, set_ssl: bool, Relaxed, Relaxed);
+    field!(atomic ssl_ready, set_ssl_ready: bool, Relaxed, Relaxed);
     field!(overflow, set_overflow: bool);
     field!(high_watermark, set_high_watermark: bool);
     field!(http_upgrade, set_http_upgrade: bool);
     field!(http2_stream, set_http2_stream: bool);
     field!(websocket_compression, set_websocket_compression: bool);
-    field!(close_actively, set_close_actively: bool);
+    field!(atomic close_actively, set_close_actively: bool, Relaxed, Relaxed);
     field!(close_queued, set_close_queued: bool);
-    field!(closing, set_closing: bool);
+    field!(atomic closing, set_closing: bool, Relaxed, Relaxed);
     field!(close_reset, set_close_reset: bool);
     field!(peer_closed, set_peer_closed: bool);
     field!(recv_paused, set_recv_paused: bool);
-    field!(protect, set_protect: bool);
+    field!(atomic protect, set_protect: bool, Relaxed, Relaxed);
     field!(close_notify, set_close_notify: bool);
-    field!(close_force, set_close_force: bool);
+    field!(atomic close_force, set_close_force: bool, Relaxed, Relaxed);
     field!(reactor_id, set_reactor_id: u8);
-    field!(close_errno, set_close_errno: u16);
-    field!(send_queued_bytes, set_send_queued_bytes: u32);
+    field!(atomic close_errno, set_close_errno: u16, Relaxed, Relaxed);
+    field!(atomic send_queued_bytes, set_send_queued_bytes: u32, Relaxed, Relaxed);
     field!(waiting_time, set_waiting_time: u16);
     field!(local_port, set_local_port: u16);
     field!(local_addr_index, set_local_addr_index: u16);
@@ -530,10 +578,10 @@ impl<'a> Connection<'a> {
     field!(info, set_info: SocketAddress);
     field!(private object, set_object: *mut c_void);
     field!(connect_time, set_connect_time: f64);
-    field!(last_recv_time, set_last_recv_time: f64);
-    field!(last_send_time, set_last_send_time: f64);
-    field!(last_dispatch_time, set_last_dispatch_time: f64);
-    field!(uid, set_uid: u32);
+    field!(float last_recv_time, set_last_recv_time);
+    field!(float last_send_time, set_last_send_time);
+    field!(float last_dispatch_time, set_last_dispatch_time);
+    field!(atomic uid, set_uid: u32, Relaxed, Relaxed);
 
     /// The connection's socket, if it holds one.
     #[must_use]
@@ -916,7 +964,7 @@ impl ServerTables {
         Some(self.connections().get(usize::try_from(fd).ok()?)?.into())
     }
 
-    /// Resets `fd`'s slot for reuse: every field but `active`, `closed` and
+    /// Resets `fd`'s slot for reuse: every field but `active`, `closed`, `lock` and
     /// `server_fd` back to zero, as upstream's `memset` up to `closed`.
     pub(crate) fn reset_connection(&self, fd: c_int) {
         if let Some(conn) = self.connection_at(fd) {
@@ -980,7 +1028,7 @@ impl Default for ServerTables {
 pub(crate) enum Lookup {
     /// `get_connection(fd)`: the fd's slot, active or not.
     ByFd,
-    /// `get_connection_by_session_id(id)`: the session's slot, unverified.
+    /// `get_connection_by_session_id(id)`: the matching generation, even while closing.
     BySession,
     /// `get_connection_verify_no_ssl(id)`: the session's active slot.
     Verified,
@@ -1035,14 +1083,15 @@ impl crate::ServerState {
         };
         let value = tables.connection_at(fd)?;
         let found = match kind {
-            Lookup::ByFd | Lookup::BySession => true,
+            Lookup::ByFd => true,
+            Lookup::BySession => key > 0 && session_id == key && value.session_id() == key,
             _ if !value.is_active() => false,
             Lookup::Verified | Lookup::VerifiedTls
                 if session_id != key || value.session_id() != key =>
             {
                 false
             }
-            Lookup::Iterated if value.closed().load(Relaxed) != 0 => false,
+            Lookup::Iterated if value.close_requested() => false,
             Lookup::VerifiedTls | Lookup::Iterated => !value.ssl() || value.ssl_ready(),
             Lookup::Verified => true,
         };
@@ -1107,7 +1156,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn clearing_a_slot_keeps_only_active_closed_and_server_fd() {
+    fn clearing_a_slot_preserves_publication_and_its_lock() {
         let record = ConnectionRecord::default();
         let conn = Connection::from(&record);
         record.active.store(true, Relaxed);
@@ -1132,7 +1181,11 @@ pub(crate) mod tests {
         assert!(!conn.close_force());
         assert_eq!(conn.last_recv_time().to_bits(), 0);
         assert!(matches!(conn.websocket(), WebSocket::Http));
-        assert_eq!(record.lock.load(Relaxed), 0);
+        assert_eq!(
+            record.lock.load(Relaxed),
+            1,
+            "reuse keeps the held slot lock"
+        );
     }
 
     #[test]
@@ -1252,7 +1305,7 @@ pub(crate) mod tests {
         ];
         let mut connections: [ConnectionRecord; 3] = Default::default();
         connections[2].active.store(true, Relaxed);
-        connections[2].session_id.set(1);
+        connections[2].session_id.store(1, Relaxed);
         let (session_at, connection_at) = (
             (&raw mut sessions).cast::<SessionRecord>(),
             (&raw mut connections).cast::<ConnectionRecord>(),
@@ -1307,7 +1360,7 @@ pub(crate) mod tests {
                     .map_or(core::ptr::null_mut(), Connection::as_ptr)
                     .is_null()
             );
-            (*expected).ssl.set(true);
+            (*expected).ssl.store(true, Relaxed);
             assert!(
                 state
                     .connection(1, Lookup::VerifiedTls)
@@ -1320,7 +1373,7 @@ pub(crate) mod tests {
                     .map_or(core::ptr::null_mut(), Connection::as_ptr),
                 expected
             );
-            (*expected).ssl_ready.set(true);
+            (*expected).ssl_ready.store(true, Relaxed);
             assert_eq!(
                 state
                     .connection(1, Lookup::VerifiedTls)

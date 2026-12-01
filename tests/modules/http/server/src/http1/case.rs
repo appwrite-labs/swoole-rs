@@ -435,7 +435,8 @@ pub(crate) unsafe fn length_connection(port: *mut c_void) -> ConnectionRecord {
         )
     };
     info.kind = port.config().r#type;
-    conn.session_id.set(2025);
+    conn.session_id
+        .store(2025, core::sync::atomic::Ordering::Relaxed);
     conn
 }
 

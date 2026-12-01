@@ -11,7 +11,7 @@ use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::process::worker_record::Worker;
 use swoole_rs_corebase::{DataHead, ServerEvent};
 use swoole_rs_phpstubs::server;
-use swoole_rs_server::{Connection, DispatchMode, SharedServer, TaskIpcMode, server_methods, view};
+use swoole_rs_server::{DispatchMode, SharedServer, TaskIpcMode, server_methods, view};
 use swoole_rs_zend::{
     Call, Class, Custom, CustomClass, E_WARNING, Minit, Value, report,
     sys::{ZEND_ACC_FINAL, ZEND_ACC_PRIVATE, ZEND_ACC_PUBLIC, zend_class_entry},
@@ -22,12 +22,6 @@ use swoole_rs_zend::{method_table, sys as z};
 pub(crate) const SW_ERROR_PHP_FATAL_ERROR: c_int =
     swoole_rs_error::ErrorCode::SW_ERROR_PHP_FATAL_ERROR as c_int;
 const SW_ERROR_NO_PAYLOAD: c_int = swoole_rs_error::ErrorCode::SW_ERROR_NO_PAYLOAD as c_int;
-const SW_ERROR_SESSION_NOT_EXIST: c_int =
-    swoole_rs_error::ErrorCode::SW_ERROR_SESSION_NOT_EXIST as c_int;
-/// `conn->closed`.
-fn closed(conn: Connection<'_>) -> bool {
-    conn.closed().load(Ordering::Relaxed) != 0
-}
 /// `SW_MAX_FIND_COUNT`.
 const MAX_FIND_COUNT: i64 = 100;
 /// `php_swoole_fatal_error(E_ERROR, "Invalid instance of %s", ...)` of an
@@ -561,16 +555,12 @@ fn feedback(call: &Call, pause: bool) {
     let Ok(fd) = call.arity(1, 1).and_then(|()| call.long(1, 0)) else {
         return call.set_bool(false);
     };
-    let Some(conn) = serv.verified(fd) else {
-        set_last_error(SW_ERROR_SESSION_NOT_EXIST);
-        return call.set_bool(false);
-    };
     let event = if pause {
         ServerEvent::PauseRecv
     } else {
         ServerEvent::ResumeRecv
     };
-    call.set_bool(server_methods::feedback(serv, conn, event));
+    call.set_bool(server_methods::feedback(serv, fd, event));
 }
 
 fn pause(call: &Call) {
@@ -696,21 +686,11 @@ fn heartbeat(call: &Call) {
     }
     call.set_array();
     let now = microtime();
-    // `foreach_connection`: `max_fd` is read afresh for each fd.
-    let bounds = serv.fd_bounds();
-    let mut fd = bounds.min_fd();
-    while fd <= bounds.max_fd() {
-        if let Some(conn) = serv.iterated(fd) {
-            let session_id = conn.session_id();
-            if session_id > 0 && !serv.healthy(now, conn) {
-                if close {
-                    conn.set_close_force(true);
-                    server_methods::close(serv, session_id, false);
-                }
-                call.add_next_index_long(session_id);
-            }
+    for session_id in serv.heartbeat(now, close) {
+        if close {
+            server_methods::close(serv, session_id, false);
         }
-        fd += 1;
+        call.add_next_index_long(session_id);
     }
 }
 
@@ -732,19 +712,7 @@ fn bind(call: &Call) {
         return call.set_bool(false);
     }
     let uid = uid.c_cast::<u32>();
-    let Some(conn) = serv.verified(fd) else {
-        return call.set_bool(false);
-    };
-    let cpus = u32::from(swoole_rs_corebase::swr_v1_core_cpu_num());
-    // The connection's lock word, which every holder takes this way (`sw_spinlock`,
-    // with `SW_SPINLOCK_LOOP_N`).
-    swoole_rs_corebase::utilities::swr_v1_utils_spinlock(Some(conn.lock()), cpus, 1024);
-    let bound = conn.uid() == 0;
-    if bound {
-        conn.set_uid(uid);
-    }
-    conn.lock().store(0, Ordering::Release);
-    call.set_bool(bound);
+    call.set_bool(serv.bind_session(fd, uid));
 }
 
 fn get_socket(call: &Call) {
@@ -767,52 +735,44 @@ fn get_client_info(call: &Call) {
     let Ok((fd, _, _)) = parsed else {
         return call.set_bool(false);
     };
-    let Some(conn) = serv.verified(fd) else {
+    let Some(info) = serv.client_info(fd) else {
         return call.set_bool(false);
     };
     let dispatch_mode = serv.config().dispatch_mode.get();
     call.set_array();
-    if conn.uid() > 0 || dispatch_mode == DispatchMode::UID_MOD {
-        call.add_assoc_long(c"uid", i64::from(conn.uid()));
+    if info.uid > 0 || dispatch_mode == DispatchMode::UID_MOD {
+        call.add_assoc_long(c"uid", i64::from(info.uid));
     }
-    if conn.worker_id() > 0 || dispatch_mode == DispatchMode::CO_CONN_LB {
-        call.add_assoc_long(c"worker_id", i64::from(conn.worker_id()));
+    if info.worker_id > 0 || dispatch_mode == DispatchMode::CO_CONN_LB {
+        call.add_assoc_long(c"worker_id", i64::from(info.worker_id));
     }
-    if serv
-        .port_of_fd(conn.fd())
-        .is_some_and(|port| port.open_websocket_protocol.get())
-    {
-        call.add_assoc_long(
-            c"websocket_status",
-            i64::from(conn.websocket_status().code()),
-        );
+    if let Some(status) = info.websocket_status {
+        call.add_assoc_long(c"websocket_status", i64::from(status.code()));
     }
-    conn.with_client_cert(|cert| call.add_assoc_stringl(c"ssl_client_cert", cert));
-    if let Some(server_socket) = serv.at(conn.server_fd()) {
-        let port = address_port(&server_socket.info());
+    if let Some(cert) = &info.ssl_client_cert {
+        call.add_assoc_stringl(c"ssl_client_cert", cert);
+    }
+    if let Some(port) = info.server_port {
         call.add_assoc_long(c"server_port", i64::from(port));
     }
-    call.add_assoc_long(c"server_fd", i64::from(conn.server_fd()));
-    call.add_assoc_long(c"socket_fd", i64::from(conn.fd()));
-    call.add_assoc_long(c"socket_type", i64::from(conn.socket_type().0));
-    let remote_port = address_port(&conn.info());
+    call.add_assoc_long(c"server_fd", i64::from(info.server_fd));
+    call.add_assoc_long(c"socket_fd", i64::from(info.socket_fd));
+    call.add_assoc_long(c"socket_type", i64::from(info.socket_type));
+    let remote_port = address_port(&info.address);
     call.add_assoc_long(c"remote_port", i64::from(remote_port));
-    with_host(&conn.info(), |ip| {
+    with_host(&info.address, |ip| {
         call.add_assoc_stringl(c"remote_ip", ip.to_bytes());
     });
-    call.add_assoc_long(c"reactor_id", i64::from(conn.reactor_id()));
-    call.add_assoc_long(c"connect_time", conn.connect_time().c_cast::<i64>());
-    call.add_assoc_long(
-        c"last_time",
-        i64::from(conn.last_recv_time().c_cast::<i32>()),
-    );
-    call.add_assoc_double(c"last_recv_time", conn.last_recv_time());
-    call.add_assoc_double(c"last_send_time", conn.last_send_time());
-    call.add_assoc_double(c"last_dispatch_time", conn.last_dispatch_time());
-    call.add_assoc_long(c"close_errno", i64::from(conn.close_errno()));
-    let recv_queued = conn.recv_queued_bytes().load(Ordering::Relaxed);
+    call.add_assoc_long(c"reactor_id", i64::from(info.reactor_id));
+    call.add_assoc_long(c"connect_time", info.connect_time.c_cast::<i64>());
+    call.add_assoc_long(c"last_time", i64::from(info.last_recv_time.c_cast::<i32>()));
+    call.add_assoc_double(c"last_recv_time", info.last_recv_time);
+    call.add_assoc_double(c"last_send_time", info.last_send_time);
+    call.add_assoc_double(c"last_dispatch_time", info.last_dispatch_time);
+    call.add_assoc_long(c"close_errno", i64::from(info.close_errno));
+    let recv_queued = info.recv_queued_bytes;
     call.add_assoc_long(c"recv_queued_bytes", i64::from(recv_queued));
-    call.add_assoc_long(c"send_queued_bytes", i64::from(conn.send_queued_bytes()));
+    call.add_assoc_long(c"send_queued_bytes", i64::from(info.send_queued_bytes));
 }
 
 fn get_client_list(call: &Call) {
@@ -882,8 +842,7 @@ fn exists(call: &Call) {
     let Ok(session_id) = call.arity(1, 1).and_then(|()| call.long(1, 0)) else {
         return call.set_bool(false);
     };
-    let conn = serv.verified(session_id);
-    call.set_bool(conn.is_some_and(|conn| !closed(conn) && !conn.closing()));
+    call.set_bool(serv.session_exists(session_id));
 }
 
 fn protect(call: &Call) {
@@ -894,13 +853,7 @@ fn protect(call: &Call) {
     let Ok((session_id, value)) = parsed else {
         return call.set_bool(false);
     };
-    match serv.verified(session_id) {
-        Some(conn) if !closed(conn) => {
-            conn.set_protect(value);
-            call.set_bool(true);
-        }
-        _ => call.set_bool(false),
-    }
+    call.set_bool(serv.protect_session(session_id, value));
 }
 
 fn get_worker_id(call: &Call) {
