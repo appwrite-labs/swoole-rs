@@ -27,9 +27,6 @@ pub trait Reap {
     /// `ProcessPool::wait` leaves as soon as a failed wait finds it stopped; the
     /// server's manager finishes that iteration first.
     fn leave_when_stopped(&self) -> bool;
-    /// The server's manager ignores a non-blocking wait that found no exited child
-    /// (pid 0); `ProcessPool::wait` hands it to `reap` like any other pid.
-    fn skip_no_child(&self) -> bool;
     fn running(&mut self) -> bool;
     /// A callback requested an escape; stop without running shutdown callbacks.
     fn bailed(&self) -> bool {
@@ -76,8 +73,8 @@ pub fn wait_child(nonblock: bool) -> Waited {
     Waited { pid, status }
 }
 
-/// Wait with a SIGCHLD handler installed. Block signals across the state check
-/// so a command arriving before the wait still wakes the manager.
+/// `wait_process(should_wait)`: block signals across the state check so a command
+/// arriving before the wait still wakes the manager.
 pub fn wait_manager_child(should_wait: impl FnOnce() -> bool) -> Waited {
     let mut all = crate::sys::zeroed();
     let mut previous = crate::sys::zeroed();
@@ -94,8 +91,20 @@ pub fn wait_manager_child(should_wait: impl FnOnce() -> bool) -> Waited {
         && !super::signal::pending()
         && should_wait()
     {
+        // Unlike waitpid, sigsuspend needs a handler to wake for SIGCHLD, and a
+        // standalone process pool may still have the default disposition.
+        extern "C" fn wake(_: c_int) {}
+        let restore = super::signal::sigaction(libc::SIGCHLD, None)
+            .filter(|action| action.sa_sigaction == libc::SIG_DFL)
+            .and_then(|mut wake_action| {
+                wake_action.sa_sigaction = (wake as *const ()).expose_provenance();
+                super::signal::sigaction(libc::SIGCHLD, Some(&wake_action))
+            });
         crate::sys::sigsuspend(&previous);
         child = wait_child(true);
+        if let Some(action) = restore {
+            super::signal::sigaction(libc::SIGCHLD, Some(&action));
+        }
     }
     crate::sys::sigprocmask(libc::SIG_SETMASK, Some(&previous), None);
     child
@@ -143,12 +152,7 @@ pub fn run(host: &mut impl Reap) -> Result<(), crate::process::pool::Bailed> {
                 return Err(crate::process::pool::Bailed);
             }
             let kill_next = reload == ReloadStart::KillOne;
-            let reaped_pid = match pid {
-                Ok(Some(pid)) => Some(pid),
-                Ok(None) if reload == ReloadStart::None && !host.skip_no_child() => Some(0),
-                _ => None,
-            };
-            if let Some(pid) = reaped_pid {
+            if let Ok(Some(pid)) = pid {
                 let reaped = host.reap(pid, status);
                 if host.bailed() {
                     return Err(crate::process::pool::Bailed);
@@ -204,7 +208,6 @@ mod tests {
         task: Option<Box<ReloadTask>>,
         log: Vec<String>,
         leave_when_stopped: bool,
-        skip_no_child: bool,
         escape_at: Option<&'static str>,
         bailed: bool,
         /// The pool stops while servicing the wait that just returned.
@@ -217,9 +220,6 @@ mod tests {
         }
         fn leave_when_stopped(&self) -> bool {
             self.leave_when_stopped
-        }
-        fn skip_no_child(&self) -> bool {
-            self.skip_no_child
         }
         fn running(&mut self) -> bool {
             self.running
@@ -288,10 +288,9 @@ mod tests {
         WARNED.with(|w| w.borrow_mut().push(pid));
     }
 
-    fn run(s: &mut Script, leave_when_stopped: bool, skip_no_child: bool) {
+    fn run(s: &mut Script, leave_when_stopped: bool) {
         s.running = true;
         s.leave_when_stopped = leave_when_stopped;
-        s.skip_no_child = skip_no_child;
         assert!(super::run(s).is_ok());
     }
 
@@ -339,7 +338,7 @@ mod tests {
             waits: VecDeque::from([(10, 0), (-1, libc::EINTR), (-1, libc::ECHILD), (11, 0)]),
             ..Script::default()
         };
-        run(&mut s, false, true);
+        run(&mut s, false);
         assert_eq!(
             s.log,
             [
@@ -372,7 +371,7 @@ mod tests {
             task: Some(Box::new(reload)),
             ..Script::default()
         };
-        run(&mut s, false, true);
+        run(&mut s, false);
         assert_eq!(
             s.log,
             [
@@ -400,7 +399,7 @@ mod tests {
             task: Some(Box::new(reload)),
             ..Script::default()
         };
-        run(&mut script, false, true);
+        run(&mut script, false);
         assert!(script.log.contains(&format!("reap {GONE} 9")));
         assert!(script.task.is_none());
     }
@@ -412,7 +411,7 @@ mod tests {
             task: Some(Box::new(task())),
             ..Script::default()
         };
-        run(&mut s, true, false);
+        run(&mut s, true);
         assert_eq!(
             s.log,
             ["wait nonblock=false", "service", "reap 13 9", "service"]
@@ -427,7 +426,7 @@ mod tests {
             start: VecDeque::from([ReloadStart::Skip]),
             ..Script::default()
         };
-        run(&mut s, false, true);
+        run(&mut s, false);
         assert_eq!(
             s.log,
             [
@@ -441,23 +440,18 @@ mod tests {
     }
 
     #[test]
-    fn pid_zero_is_reaped_only_by_the_pool() {
-        let mut reload = task();
-        reload.add(GONE, 1);
-        let mut manager = Script {
-            waits: VecDeque::from([(0, 0)]),
-            task: Some(Box::new(task())),
-            ..Script::default()
-        };
-        run(&mut manager, false, true);
-        assert!(!manager.log.iter().any(|line| line.starts_with("reap")));
-        let mut pool = Script {
-            waits: VecDeque::from([(0, 0)]),
-            task: Some(Box::new(reload)),
-            ..Script::default()
-        };
-        run(&mut pool, true, false);
-        assert!(pool.log.contains(&"reap 0 9".to_owned()));
+    fn a_wake_without_an_exited_child_reaps_nothing() {
+        for leave_when_stopped in [false, true] {
+            let mut reload = task();
+            reload.add(GONE, 1);
+            let mut script = Script {
+                waits: VecDeque::from([(0, 0)]),
+                task: Some(Box::new(reload)),
+                ..Script::default()
+            };
+            run(&mut script, leave_when_stopped);
+            assert!(!script.log.iter().any(|line| line.starts_with("reap")));
+        }
     }
 
     #[test]
@@ -466,14 +460,14 @@ mod tests {
             task: Some(Box::new(task())),
             ..Script::default()
         };
-        run(&mut s, true, false);
+        run(&mut s, true);
         assert_eq!(s.log, ["service"]);
         assert!(s.task.is_some());
         let mut manager = Script {
             task: Some(Box::new(task())),
             ..Script::default()
         };
-        run(&mut manager, false, true);
+        run(&mut manager, false);
         assert_eq!(manager.log, ["service", "finish"]);
     }
 }

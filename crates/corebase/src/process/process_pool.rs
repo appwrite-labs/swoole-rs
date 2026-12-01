@@ -27,7 +27,7 @@ use crate::process::pool::{
     Bailed, PoolCall, PoolIpc, PoolLoop, pool_ipc_free, pool_ipc_new, pool_ipc_prepare, pool_run,
     swr_v1_process_pool_ipc_listener,
 };
-use crate::process::reaper::{self, Reap, ReloadStart, Waited, wait_child};
+use crate::process::reaper::{self, Reap, ReloadStart, Waited};
 use crate::process::reload_task::{ReloadTask, Warn};
 use crate::process::worker_record::WorkerRecord;
 use crate::process::worker_registry::WorkerRegistry;
@@ -2105,6 +2105,7 @@ impl<H: PoolHost> Pool<'_, H> {
         if crate::process::pool::bailout_pending() {
             return;
         }
+        crate::swr_v1_core_set_signal_alarm(false);
         self.op(Op::TimerSelect, 0);
         if crate::process::pool::bailout_pending() {
             return;
@@ -2341,10 +2342,6 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
         true
     }
 
-    fn skip_no_child(&self) -> bool {
-        false
-    }
-
     fn running(&mut self) -> bool {
         Pool::running(self)
     }
@@ -2358,7 +2355,9 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
     }
 
     fn wait(&mut self, nonblock: bool) -> Waited {
-        wait_child(nonblock)
+        reaper::wait_manager_child(|| {
+            !nonblock && self.running() && !self.reload_init() && !self.read_message()
+        })
     }
 
     fn service(&mut self) {

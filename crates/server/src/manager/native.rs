@@ -310,10 +310,6 @@ impl Reap for Reaping<'_> {
         false
     }
 
-    fn skip_no_child(&self) -> bool {
-        true
-    }
-
     fn running(&mut self) -> bool {
         self.serv.state().running()
     }
