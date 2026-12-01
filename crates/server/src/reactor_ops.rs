@@ -7,11 +7,8 @@ use swoole_rs_corebase::TrustedAllocator;
 use swoole_rs_corebase::reactor::SocketRecord;
 
 use crate::reactor_handle::Reactor;
-use crate::records::Connection;
 use crate::view;
 
-/// `SW_FD_SESSION`.
-const FD_SESSION: c_int = swoole_rs_corebase::constants::FdType::SW_FD_SESSION as c_int;
 /// The objects a reactor-thread op acts on: a live server, the reactor the op runs
 /// under, and its thread record. The entry points (`reactor_entry`) build it;
 /// messages stay in the thread's bus.
@@ -38,15 +35,6 @@ impl<'a> ReactorContext<'a> {
 }
 
 pub(crate) use swoole_rs_corebase::ossupport::pthread_self;
-
-/// `Server::is_valid_connection`.
-pub(crate) fn valid(conn: Option<Connection<'_>>) -> bool {
-    let Some(conn) = conn.filter(|conn| conn.is_active()) else {
-        return false;
-    };
-    conn.socket()
-        .is_some_and(|socket| socket.read(|s| s.dispatches_to(FD_SESSION)))
-}
 
 /// `ReactorThread`. Its own thread writes it, so the fields it sets are cells behind a
 /// shared reference.

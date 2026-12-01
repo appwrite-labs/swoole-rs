@@ -2195,13 +2195,14 @@ impl<H: PoolHost> Pool<'_, H> {
         if self.max_wait_time() != 0 {
             self.op(Op::KillTimer, 0);
         }
-        // Upstream waits for the first worker only.
-        if self.worker_num() > 0 {
-            let pid = self.worker_at(0).pid();
+        for index in 0..self.worker_num() {
+            let pid = self.worker_at(index).pid();
             if pid > 0 && !self.h.waitpid(pid) {
                 self.op(Op::Log(Log::WaitpidFailed), u64::from(pid.cast_unsigned()));
             }
         }
+        // The kill timer covers only that wait (upstream's ON_SCOPE_EXIT).
+        self.set_kill_timer(None);
         self.set_started(false);
         result
     }
@@ -2765,9 +2766,9 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no process spawning or kill")]
-    fn the_kill_timer_stays_armed_for_workers_still_stopping_until_the_pool_goes() {
-        // Two workers: `wait` SIGTERMs both and reaps only the first (the script's
-        // `Op::Waitpid`), so the second may still be stopping when it returns.
+    fn shutdown_waits_for_every_worker_then_deletes_the_kill_timer() {
+        // Two workers: `wait` SIGTERMs both, reaps each (the script's `Op::Waitpid`)
+        // and deletes the kill timer once they are all reaped.
         let _children = crate::process::wait::tests::CHILDREN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2789,11 +2790,17 @@ mod tests {
         for child in &mut children {
             child.wait().unwrap();
         }
+        let waited: Vec<u64> = pool
+            .h
+            .log
+            .iter()
+            .filter(|(op, _)| *op == Op::Waitpid)
+            .map(|&(_, pid)| pid)
+            .collect();
+        let pids: Vec<u64> = children.iter().map(|child| u64::from(child.id())).collect();
+        assert_eq!(waited, pids, "every worker waited for");
         assert!(ops(&pool).contains(&Op::KillTimer));
-        assert!(record(&mut pool).kill_timer.get_mut().is_some());
-        assert_eq!(crate::process::armed_timer::tests::cancelled(), []);
-        drop(pool);
-        drop(fixture);
+        assert!(record(&mut pool).kill_timer.get_mut().is_none());
         assert_eq!(
             crate::process::armed_timer::tests::cancelled(),
             [KILL_TIMER_ID]

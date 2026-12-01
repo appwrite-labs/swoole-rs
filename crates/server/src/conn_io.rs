@@ -26,7 +26,6 @@ use crate::callbacks::CallbackKind;
 use crate::hybrid::hybrid;
 use crate::port_config::{PortConfig, ReadEvent};
 use crate::reactor_handle::Reactor;
-use crate::reactor_ops::valid;
 use crate::records::{Connection, Lookup};
 use crate::view;
 
@@ -676,7 +675,11 @@ fn lower_max_fd(state: &crate::ServerState, fd: c_int) {
     state.locked.lock();
     if fd == bounds.max_fd() {
         let mut find = fd - 1;
-        while !valid(state.connection(c_long::from(find), Lookup::ByFd)) && find > bounds.min_fd() {
+        while !state
+            .connection(c_long::from(find), Lookup::ByFd)
+            .is_some_and(Connection::is_active)
+            && find > bounds.min_fd()
+        {
             find -= 1;
         }
         bounds.max_fd.store(find, Relaxed);

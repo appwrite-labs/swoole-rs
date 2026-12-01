@@ -141,21 +141,35 @@ def seconds(job):
     return int((completed - started).total_seconds()) if started and completed else None
 
 
-def history(workflows, limit, since=None):
-    """The newest bounded window per workflow, with every attempt, not just its final outcome."""
-    fields = {'databaseId': 'id', 'headSha': 'head_sha', 'headBranch': 'head_branch', 'url': 'html_url',
+RUN_FIELDS = {'databaseId': 'id', 'headSha': 'head_sha', 'headBranch': 'head_branch', 'url': 'html_url',
               'event': 'event', 'attempt': 'run_attempt', 'createdAt': 'created_at',
               'startedAt': 'run_started_at', 'updatedAt': 'updated_at', 'status': 'status', 'conclusion': 'conclusion'}
+
+
+def workflow_runs(workflow, limit, **filters):
+    """A bounded REST window, including the actual attempt on gh versions that cannot list it."""
+    rows, page_size = [], min(limit, 100)
+    path = urllib.parse.quote(workflow, safe='')
+    for page in range(1, (limit + page_size - 1) // page_size + 1):
+        query = urllib.parse.urlencode({**filters, 'per_page': page_size, 'page': page})
+        runs = json.loads(gh('api', f'repos/{{owner}}/{{repo}}/actions/workflows/{path}/runs?{query}'))['workflow_runs']
+        rows.extend({name: run[key] for name, key in RUN_FIELDS.items()} for run in runs)
+        if len(runs) < page_size:
+            break
+    return rows[:limit]
+
+
+def history(workflows, limit, since=None):
+    """The newest bounded window per workflow, with every attempt, not just its final outcome."""
     rows, full = [], []
     for workflow in dict.fromkeys(workflows):
-        runs = json.loads(gh('run', 'list', '--workflow', workflow, '--limit', str(limit),
-                            *(('--created', f'>={since}') if since else ()), '--json', ','.join(fields)))
+        runs = workflow_runs(workflow, limit, **({'created': f'>={since}'} if since else {}))
         if len(runs) == limit:
             full.append(workflow)
         for run in runs:
             for attempt in range(1, run['attempt']):
                 prior = json.loads(gh('api', f'repos/{{owner}}/{{repo}}/actions/runs/{run["databaseId"]}/attempts/{attempt}'))
-                rows.append({'workflow': workflow, **{name: prior[key] for name, key in fields.items()}})
+                rows.append({'workflow': workflow, **{name: prior[key] for name, key in RUN_FIELDS.items()}})
             rows.append({'workflow': workflow, **run})
     return {'limit_per_workflow': limit, 'since': since, 'limit_reached': full,
             'runs': sorted(rows, key=lambda row: (row['createdAt'], row['databaseId'], row['attempt']))}
@@ -164,10 +178,8 @@ def history(workflows, limit, since=None):
 def timings(count, scan, since=None):
     """A bounded historical sample, of runs created at or after `since` when given; skipped PHPT
     jobs do not qualify a run."""
-    created = ('--created', f'>={since}') if since else ()
-    runs = json.loads(gh('run', 'list', '--workflow', 'pr.yml', '--event', 'pull_request',
-                         '--status', 'success', '--limit', str(scan), *created,
-                         '--json', 'databaseId,headSha,url,createdAt,attempt'))
+    runs = workflow_runs('pr.yml', scan, event='pull_request', status='success',
+                         **({'created': f'>={since}'} if since else {}))
     samples = []
     for run in runs:
         jobs = json.loads(gh('run', 'view', str(run['databaseId']), '--attempt', str(run['attempt']),
@@ -195,12 +207,19 @@ def status(workflow, sha, run=None):
     """The newest `workflow` run on sha (or run `run`), with its jobs and their annotations: one
     GraphQL query over the commit's check suites, where REST took a run list, a job list and a call
     per failed job's annotations."""
-    commit = graphql(RUNS_QUERY, rev=sha)[0]['object'] or {'checkSuites': {'nodes': []}}
-    # GraphQL returns null for a node (or its run's workflow) it could not resolve yet: skip it.
-    suites = [suite for suite in commit['checkSuites']['nodes'] if suite and suite['workflowRun']
-              and suite['workflowRun']['workflow']
-              and suite['workflowRun']['workflow']['resourcePath'].endswith('/' + workflow)
-              and run in (None, suite['workflowRun']['databaseId'])]
+    suites, cursor = [], None
+    while True:
+        variables = {'rev': sha, **({'after': cursor} if cursor else {})}
+        commit = graphql(RUNS_QUERY, **variables)[0]['object'] or {'checkSuites': {'nodes': []}}
+        page = commit['checkSuites']
+        # GraphQL returns null for a node (or its run's workflow) it could not resolve yet.
+        suites.extend(suite for suite in page['nodes'] if suite and suite['workflowRun']
+                      and suite['workflowRun']['workflow']
+                      and suite['workflowRun']['workflow']['resourcePath'].endswith('/' + workflow)
+                      and run in (None, suite['workflowRun']['databaseId']))
+        if (run is not None and suites) or not page.get('pageInfo', {}).get('hasNextPage'):
+            break
+        cursor = page['pageInfo']['endCursor']
     if not suites:
         return {'workflow': workflow, 'commit': sha, 'state': 'none'}
     suite = max(suites, key=lambda suite: suite['workflowRun']['databaseId'])
@@ -236,9 +255,7 @@ def conflicting(sha):
 
 def latest(workflow, event):
     """Select one run on main independently of its current head; never substitute another event."""
-    runs = json.loads(gh('run', 'list', '--workflow', workflow, '--branch', 'main', '--limit', '1',
-                         *(('--event', event) if event else ()),
-                         '--json', 'databaseId,headSha,url,event,attempt,createdAt'))
+    runs = workflow_runs(workflow, 1, branch='main', **({'event': event} if event else {}))
     if not runs:
         return {}
     run = runs[0]
@@ -447,8 +464,8 @@ def graphql(query, **variables):
 RESOLVE_QUERY = '''query($owner: String!, $repo: String!, $rev: String!) { repository(owner: $owner, name: $repo) {
   object(expression: $rev) { oid } } }'''
 # A commit's workflow runs (check suites), each with its jobs and their annotations.
-RUNS_QUERY = '''query($owner: String!, $repo: String!, $rev: String!) { repository(owner: $owner, name: $repo) {
-  object(expression: $rev) { ... on Commit { checkSuites(first: 20) { nodes {
+RUNS_QUERY = '''query($owner: String!, $repo: String!, $rev: String!, $after: String) { repository(owner: $owner, name: $repo) {
+  object(expression: $rev) { ... on Commit { checkSuites(first: 20, after: $after) { pageInfo { hasNextPage endCursor } nodes {
     status conclusion workflowRun { databaseId url workflow { resourcePath } }
     checkRuns(first: 100) { nodes { name databaseId status conclusion startedAt completedAt
       annotations(first: 50) { nodes { title message } } } } } } } } } }'''
