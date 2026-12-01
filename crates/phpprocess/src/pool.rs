@@ -681,17 +681,23 @@ fn on(call: &Call) {
             return;
         }
     };
+    // `process_pool_set_callback`: the new callable first, so one that doesn't
+    // resolve fails the call and leaves the event's callback as it was.
+    let Some(created) = Callable::create(callback) else {
+        call.set_bool(false);
+        return;
+    };
     // The slot lets go first: a destructor that bails out leaves it empty.
     if let Some(old) = slot.replace(None) {
         drop(old);
         if swoole_rs_zend::bailout::pending() {
+            drop(created);
             return;
         }
     }
-    let created = Callable::create(callback);
     // The old callable's destructor may have called on() for this event: this
     // call's callable replaces the one that stored, which drops.
-    drop(slot.replace(created));
+    drop(slot.replace(Some(created)));
     call.set_bool(true);
 }
 
@@ -745,12 +751,24 @@ fn listen(call: &Call) {
         port.c_cast::<c_int>(),
         backlog.c_cast::<c_int>(),
     );
-    if let Some(listener) = swoole_rs_server::view::pool_ipc_listener(view) {
-        _ = listener
-            .socket()
-            .edit(|record| record.set_fd_option_or_warn(0, 1));
+    if !listened {
+        call.set_bool(false);
+        return;
     }
-    call.set_bool(listened);
+    // `set_fd_option(0, 1)` on the listener just made, as upstream sets it before
+    // returning (the message is upstream's).
+    let set = swoole_rs_server::view::pool_ipc_listener(view).is_some_and(|listener| {
+        listener
+            .socket()
+            .edit(|record| record.set_fd_option_or_warn(0, 1))
+    });
+    if !set {
+        let errno = i64::from(crate::report::errno());
+        call.throw(exception(), c"failed to set socket nonblock", errno);
+        call.set_bool(false);
+        return;
+    }
+    call.set_bool(true);
 }
 
 fn write(call: &Call) {
@@ -783,7 +801,14 @@ fn send_message(call: &Call) {
         return;
     }
     if view.ipc_mode() != IpcMode::UnixSock {
-        return unsupported(call, view);
+        fatal(
+            E_WARNING,
+            &message!(
+                "unsupported ipc type[{}], sendMessage requires SWOOLE_IPC_UNIXSOCK",
+                view.ipc_mode().code()
+            ),
+        );
+        return call.set_bool(false);
     }
     let parsed = call
         .arity(2, 2)

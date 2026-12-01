@@ -229,7 +229,7 @@ fn receive(
         report(false, E_WARNING, &message)?;
     }
     if let Some(reply) = retval.bytes() {
-        server_methods::send(serv, fd, reply);
+        _ = server_methods::send(serv, fd, reply);
     }
     Ok(true)
 }

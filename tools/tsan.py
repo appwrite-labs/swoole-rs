@@ -144,6 +144,12 @@ def main():
     shutil.rmtree(reports / 'canary')
 
     failed = []
+    # The main request repeatedly activates its coroutine runtime while a worker
+    # compiles calls to the guarded internal functions (#5934).
+    if subprocess.run([php / 'bin/php', '-n', '-d', f'extension={engines["cargo"]}',
+                       ROOT / 'tests/modules/hooks/unsafe_function_threads.php'], cwd=ROOT,
+                      env={**run, **sanitized(reports, 'cargo-unsafe-functions')}, timeout=120).returncode:
+        failed.append('unsafe function guards')
     subprocess.run([sys.executable, 'corpus/upstream/inventory.py', '--output', OUT / 'phpt/manifest.json'], cwd=ROOT, check=True)
     for name, extension in engines.items():
         families = [arg for family in FAMILIES for arg in ['--module', family]]

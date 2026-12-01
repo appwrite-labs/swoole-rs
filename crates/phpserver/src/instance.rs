@@ -157,19 +157,13 @@ pub fn php_swoole_create_dir(path: &[u8]) -> bool {
     exists || swoole_rs_zend::mkdir_recursive(&path)
 }
 
-/// `php_swoole_server_check_kernel_nobufs`: in a coroutine, pause 10 ms after a
-/// send the kernel refused for lack of buffers.
-fn check_kernel_nobufs(serv: view::Server<'_>, session_id: c_long) {
-    if swoole_rs_phpcoroutines::in_coroutine()
-        && server_methods::has_kernel_nobufs_error(serv, session_id)
-    {
-        _ = swoole_rs_hooks::sleep::system_sleep(0.01);
-    }
-}
-
 /// `serv->send(fd, data)`, then the `send_yield` wait or the kernel-nobufs pause.
 pub(crate) fn send(serv: view::Server<'_>, fd: c_long, bytes: &[u8]) -> bool {
-    let sent = server_methods::send(serv, fd, bytes);
+    let (sent, nobufs) = if swoole_rs_phpcoroutines::in_coroutine() {
+        server_methods::send_with_nobufs(serv, fd, bytes)
+    } else {
+        (server_methods::send(serv, fd, bytes), false)
+    };
     if !sent
         && swoole_rs_corebase::log::last_error() == crate::lifecycle::SW_ERROR_OUTPUT_SEND_YIELD
     {
@@ -180,7 +174,9 @@ pub(crate) fn send(serv: view::Server<'_>, fd: c_long, bytes: &[u8]) -> bool {
             },
         );
     }
-    check_kernel_nobufs(serv, fd);
+    if nobufs {
+        _ = swoole_rs_hooks::sleep::system_sleep(0.01);
+    }
     sent
 }
 

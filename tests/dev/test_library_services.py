@@ -1,8 +1,13 @@
 """Library service startup preserves failures and only retries the observed Oracle race."""
 from pathlib import Path
+import json
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,6 +102,86 @@ class LibraryGate(unittest.TestCase):
     def test_failed_tests_exit_1_and_none_exit_0(self):
         self.assertEqual(self.run_main({'t': ('passed', '')}, {'t': ('failed', '')}), 1)
         self.assertEqual(self.run_main({'t': ('passed', '')}, {'t': ('passed', '')}), 0)
+
+
+class NacosFixture(unittest.TestCase):
+    def test_preparation_preserves_assertions_and_single_resolver_read(self):
+        original = '''<?php
+        $this->assertTrue($ns->join($service_name, $ip, $port));
+        $rs = $ns->getCluster($service_name);
+        $this->assertEquals(1, $rs->count());
+        $node = $rs->pop();
+        $this->assertNotEmpty($node);
+        $this->assertEquals($ip, $node['host']);
+        $this->assertEquals($port, $node['port']);
+        $this->assertTrue($ns->leave($service_name, $ip, $port));
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            path = source / 'tests/unit/NameResolverTest.php'
+            path.parent.mkdir(parents=True)
+            path.write_text(original)
+            with patch.object(run, 'SOURCE', source):
+                run.prepare_nacos_fixture()
+                prepared = path.read_text()
+                run.prepare_nacos_fixture()
+                self.assertEqual(path.read_text(), prepared)
+                self.assertEqual(prepared.count('$ns->getCluster('), 1)
+                self.assertEqual([line for line in prepared.splitlines() if '$this->assert' in line],
+                                 [line for line in original.splitlines() if '$this->assert' in line])
+                self.assertLess(prepared.index('swoole_tests_wait_for_nacos'), prepared.index('$ns->getCluster'))
+                self.assertEqual((source / 'nacos-ready.php').read_bytes(), (run.HERE / 'nacos-ready.php').read_bytes())
+                path.write_text('<?php // changed upstream fixture')
+                with self.assertRaisesRegex(RuntimeError, 'registration changed'):
+                    run.prepare_nacos_fixture()
+
+    @unittest.skipUnless(shutil.which('php'), 'PHP is required for the Nacos fixture protocol test')
+    def test_readiness_waits_for_the_endpoint_and_fails_closed(self):
+        node = {'ip': '127.0.0.1', 'port': 12345, 'healthy': True, 'enabled': True}
+        ready = (200, json.dumps({'hosts': [node]}))
+        empty = (200, '{"hosts":[]}')
+        for responses, message in [
+                ([empty, (200, json.dumps({'hosts': [{**node, 'port': 9999}]})), ready], None),
+                ([(503, 'unavailable'), ready], 'request failed'),
+                ([(200, 'not json'), ready], 'Syntax error'),
+                ([(200, '{}'), ready], 'invalid instance list'),
+                ([empty], 'not visible within 3 seconds')]:
+            with self.subTest(responses=responses):
+                requests = []
+                class Handler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        status, body = responses[min(len(requests), len(responses) - 1)]
+                        requests.append(self.path)
+                        self.send_response(status)
+                        self.end_headers()
+                        self.wfile.write(body.encode())
+
+                    def log_message(self, *_args):
+                        pass
+
+                with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+                    thread = threading.Thread(target=server.serve_forever)
+                    thread.start()
+                    try:
+                        php = '''namespace Swoole { class Coroutine { static function getCid() { return -1; } } }
+namespace { require $argv[1]; swoole_tests_wait_for_nacos($argv[2], 'fixture.service', '127.0.0.1', 12345); }
+'''
+                        result = subprocess.run(['php', '-r', php, str(run.HERE / 'nacos-ready.php'),
+                                                 f'http://127.0.0.1:{server.server_port}'],
+                                                capture_output=True, text=True, timeout=6)
+                    finally:
+                        server.shutdown()
+                        thread.join()
+                if message is None:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(len(requests), 3)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stdout + result.stderr)
+                    if len(responses) > 1:
+                        self.assertEqual(len(requests), 1, 'protocol errors must not be retried')
+                self.assertTrue(all('serviceName=fixture.service' in path and 'healthyOnly=true' in path
+                                    for path in requests))
 
 
 if __name__ == '__main__':

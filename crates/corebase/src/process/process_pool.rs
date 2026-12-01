@@ -2141,6 +2141,8 @@ impl<H: PoolHost> Pool<'_, H> {
                 return;
             }
             self.with_registry(|registry| registry.detach(pid));
+            // A detached worker no longer counts toward a reload.
+            _ = self.p.with_reload_task(|task| task.remove(pid));
         }
         self.set_read_message(false);
     }
@@ -2163,15 +2165,31 @@ impl<H: PoolHost> Pool<'_, H> {
         if !libc::WIFEXITED(status) {
             self.on(worker, Op::WorkerError, exited(pid, status));
         }
-        // Leave the callback bailout pending for the enclosing native boundary.
+        // Leave the callback bailout pending for the enclosing native boundary. The
+        // worker isn't replaced, so its reaped pid goes too.
         if crate::process::pool::bailout_pending() {
+            self.retire(worker, pid);
             return false;
+        }
+        // onWorkerError may have stopped the pool: never fork a replacement then.
+        if !self.running() {
+            self.retire(worker, pid);
+            return true;
         }
         if self.spawn(worker).is_err() {
             crate::process::pool::defer_bailout();
             return false;
         }
         true
+    }
+
+    /// A worker that exited as `pid` and won't be replaced: its pid forgotten, so
+    /// shutdown neither signals nor waits for it (`map_->erase`, `worker->pid = 0`).
+    fn retire(&mut self, worker: *mut WorkerRecord, pid: c_int) {
+        self.with_registry(|registry| registry.unregister(pid));
+        if let Some(worker) = self.record().own(worker) {
+            worker.set_pid(0);
+        }
     }
 
     /// `ProcessPool::wait`: reap and restart workers until the pool stops, then
@@ -2195,13 +2213,14 @@ impl<H: PoolHost> Pool<'_, H> {
         if self.max_wait_time() != 0 {
             self.op(Op::KillTimer, 0);
         }
-        // Upstream waits for the first worker only.
-        if self.worker_num() > 0 {
-            let pid = self.worker_at(0).pid();
+        for index in 0..self.worker_num() {
+            let pid = self.worker_at(index).pid();
             if pid > 0 && !self.h.waitpid(pid) {
                 self.op(Op::Log(Log::WaitpidFailed), u64::from(pid.cast_unsigned()));
             }
         }
+        // The kill timer covers only that wait (upstream's ON_SCOPE_EXIT).
+        self.set_kill_timer(None);
         self.set_started(false);
         result
     }
@@ -2375,6 +2394,13 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
         self.drop_reload_task();
         if self.on_after_reload().is_some() {
             self.op(Op::OnAfterReload, 0);
+        }
+    }
+
+    fn forget_reaped(&mut self, pid: c_int) {
+        let worker = self.worker_by_pid(pid);
+        if !worker.is_null() {
+            self.retire(worker, pid);
         }
     }
 
@@ -2579,12 +2605,20 @@ mod tests {
         stop: Option<Callback>,
         /// The fixture's record, where `Op::KillTimer` arms the kill timer.
         record: Option<std::ptr::NonNull<PoolRecord>>,
+        /// The op that stops the pool, as `$pool->shutdown()` in its callback does.
+        stop_op: Option<Op>,
     }
 
     impl Script {
         /// Logs `op` and answers it from the script: 1 unless it says otherwise.
         fn ask(&mut self, op: Op, arg: u64) -> i64 {
             self.log.push((op, arg));
+            if self.stop_op == Some(op)
+                && let Some(record) = self.record
+            {
+                // SAFETY: the fixture's record, which outlives its pool.
+                unsafe { record.as_ref() }.running.set(false);
+            }
             if op == Op::KillTimer
                 && let Some(mut record) = self.record
             {
@@ -2765,9 +2799,9 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no process spawning or kill")]
-    fn the_kill_timer_stays_armed_for_workers_still_stopping_until_the_pool_goes() {
-        // Two workers: `wait` SIGTERMs both and reaps only the first (the script's
-        // `Op::Waitpid`), so the second may still be stopping when it returns.
+    fn shutdown_waits_for_every_worker_then_deletes_the_kill_timer() {
+        // Two workers: `wait` SIGTERMs both, reaps each (the script's `Op::Waitpid`)
+        // and deletes the kill timer once they are all reaped.
         let _children = crate::process::wait::tests::CHILDREN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2789,11 +2823,17 @@ mod tests {
         for child in &mut children {
             child.wait().unwrap();
         }
+        let waited: Vec<u64> = pool
+            .h
+            .log
+            .iter()
+            .filter(|(op, _)| *op == Op::Waitpid)
+            .map(|&(_, pid)| pid)
+            .collect();
+        let pids: Vec<u64> = children.iter().map(|child| u64::from(child.id())).collect();
+        assert_eq!(waited, pids, "every worker waited for");
         assert!(ops(&pool).contains(&Op::KillTimer));
-        assert!(record(&mut pool).kill_timer.get_mut().is_some());
-        assert_eq!(crate::process::armed_timer::tests::cancelled(), []);
-        drop(pool);
-        drop(fixture);
+        assert!(record(&mut pool).kill_timer.get_mut().is_none());
         assert_eq!(
             crate::process::armed_timer::tests::cancelled(),
             [KILL_TIMER_ID]
@@ -3003,6 +3043,65 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_error_that_stops_the_pool_forks_no_replacement() {
+        let mut fixture = Fixture::new(1);
+        let mut script = Script {
+            stop_op: Some(Op::WorkerError),
+            ..Script::default()
+        };
+        script.answers.insert(Op::Fork, 4321);
+        let mut pool = fixture.pool(script);
+        pool.p.set_registry(Some(Box::default()));
+        let worker = pool.worker(0);
+        assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        pool.set_running(true);
+        pool.h.log.clear();
+        // Killed by SIGKILL: an abnormal exit runs onWorkerError, which stops the pool.
+        assert!(pool.reap(4321, libc::SIGKILL));
+        assert_eq!(ops(&pool), [Op::WorkerError], "no fork after the stop");
+        assert_eq!(pool.worker_at(0).pid(), 0, "forgotten");
+        assert!(pool.worker_by_pid(4321).is_null());
+        pool.destroy();
+    }
+
+    #[test]
+    fn a_worker_that_detaches_mid_reload_leaves_the_reload() {
+        let mut fixture = Fixture::new(1);
+        let mut script = Script::default();
+        script.answers.insert(Op::Fork, 4321);
+        let mut pool = fixture.pool(script);
+        pool.p.set_registry(Some(Box::default()));
+        let worker = pool.worker(0);
+        assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        pool.set_running(true);
+        pool.p.set_reload_task(Some(Box::default()));
+        pool.p.with_reload_task(|task| task.add(4321, 0));
+        // The worker's stop message: its pid at the start of the event's data.
+        pool.p
+            .set_message_box(SharedChannel::make(1024, 256, 0).expect("a box"));
+        let mut event = [0u8; EVENT_DATA + 4];
+        event[EVENT_TYPE] = WORKER_MESSAGE_STOP;
+        event[EVENT_DATA..].copy_from_slice(&4321_i32.to_ne_bytes());
+        let pushed = record(&mut pool)
+            .message_box
+            .get()
+            .is_some_and(|channel| channel.push(&event));
+        assert!(pushed, "queued");
+        pool.set_read_message(true);
+        pool.h.answers.insert(Op::Fork, 4322);
+        pool.service();
+        assert_eq!(pool.worker_at(0).pid(), 4322, "replaced");
+        assert_eq!(
+            pool.p.with_reload_task(|task| task.completed()),
+            Some(true),
+            "the detached pid left the reload"
+        );
+        pool.drop_reload_task();
+        record(&mut pool).message_box.free();
+        pool.destroy();
+    }
+
+    #[test]
     fn spawn_registers_the_new_pid() {
         let mut fixture = Fixture::new(1);
         let mut script = Script::default();
@@ -3197,7 +3296,7 @@ mod tests {
         record(&mut pool).use_socket.set(true);
         let ipc = pool_ipc_new(true);
         // SAFETY: a live handle.
-        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, 0);
+        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, 0, true);
         record(&mut pool).ipc.set(ipc);
         let mut event = [0u8; 64];
         event[EVENT_LEN] = 3;
@@ -3223,7 +3322,7 @@ mod tests {
         // A pool whose listener is gone fails.
         let ipc = pool_ipc_new(true);
         // SAFETY: as above.
-        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, 0);
+        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, 0, true);
         record(&mut pool).ipc.set(ipc);
         for blocking in [true, false] {
             assert!(!pool.dispatch(&event, None, blocking));
