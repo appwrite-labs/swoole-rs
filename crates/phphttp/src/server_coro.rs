@@ -1076,7 +1076,11 @@ fn http2(conn: &mut Connection, mut context: Ctx) -> Result<(), bailout::Bailout
         Ok(session) => session,
         Err(default_ctx) => {
             crate::http2::refuse_session(default_ctx.ctx());
-            return Ok(());
+            drop(default_ctx);
+            // As the connection's end below: no session was made, but the context still
+            // holds its request and response objects, which hold it.
+            context.state().detached = true;
+            return context::release_objects(context);
         }
     };
     loop {
