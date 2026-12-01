@@ -17,8 +17,8 @@ use swoole_rs_corebase::buffer::string::with_thread_buffer;
 use swoole_rs_corebase::constants::SW_SEND_BUFFER_SIZE;
 use swoole_rs_corebase::reactor::{Event, Heap, SendStall, Socket, SocketFields, what_event_want};
 use swoole_rs_corebase::timer::{del_id, delay_held};
-use swoole_rs_corebase::tls::Accept;
 use swoole_rs_corebase::tls::upstream as tls;
+use swoole_rs_corebase::tls::{Accept, DtlsRead};
 use swoole_rs_corebase::{CCast, CellExt, DataHead, microtime};
 
 use crate::base_factory::SendData;
@@ -66,6 +66,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
     else {
         return true;
     };
+    let session = conn.session_id();
     if conn.close_queued() {
         // The optional TLS drain may still need a readable event to finish its write.
         return !prequeue
@@ -85,15 +86,29 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
     let port = serv.port_by_server_fd(conn.server_fd());
     // A plain stream goes straight to its port reader. Only a datagram handler
     // or a TLS handshake can run before it and change the receive count.
-    let (datagram, secure, mark) =
-        sock.read(|s| (s.is_dgram(), !s.ssl().is_null(), s.receive_mark()));
+    let datagram = port.is_some_and(|port| port.config().ssl && port.config().is_dtls());
+    let (secure, mark) = sock.read(|s| (!s.ssl().is_null(), s.receive_mark()));
     let before = if datagram || secure {
         if let Some(config) = port.map(view::Port::config)
             && datagram
-            && hybrid().dtls_read(config, *sock, fd)
         {
-            crate::connection::abort(serv, reactor, sock);
-            return true;
+            match hybrid().dtls_read(config, *sock, fd) {
+                DtlsRead::Continue => {}
+                DtlsRead::Wait => return true,
+                DtlsRead::Abort => {
+                    crate::connection::abort(serv, reactor, sock);
+                    return true;
+                }
+                DtlsRead::Error(error) => {
+                    if sock.edit(|socket| socket.catch_error(error))
+                        == swoole_rs_corebase::reactor::Caught::Close
+                    {
+                        conn.set_close_errno(error.c_cast::<u16>());
+                        return reactor.trigger_close(event);
+                    }
+                    return true;
+                }
+            }
         }
         match verify_ssl(serv, reactor, port, *sock) {
             Handshake::Error => {
@@ -117,7 +132,10 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
     };
     // A readable event on the live connection of `fd`, of this server's port `port`.
     let retval = on_read(reactor.handle(), port, ReadEvent::new(serv, event, conn));
-    // Upstream reads the socket after the read too.
+    if !same_transport(conn, session, *sock) {
+        return retval;
+    }
+    // The same transport is still live after the callback.
     let (received, notified) = sock.read(|s| (s.received_since(before), s.close_reported()));
     if received.cast_signed() > 0 {
         let received = received as u64;
@@ -128,7 +146,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
             gs.total_recv_bytes.fetch_add(received, SeqCst);
         }
     }
-    if !conn.is_active() || prequeue && notified {
+    if prequeue && notified {
         return retval;
     }
     let config = state.config_ref();
@@ -179,23 +197,72 @@ fn verify_ssl(
     if fate == Certificate::Rejected {
         return Handshake::Error;
     }
+    let Some(held) = conn.socket().filter(|held| held.as_ptr() == sock.as_ptr()) else {
+        return Handshake::Wait;
+    };
+    complete_handshake(
+        reactor,
+        conn,
+        held,
+        state.config_ref().enable_delay_receive.get(),
+        || {
+            if fate == Certificate::Dispatched {
+                // The peer's certificate filled this thread's buffer: a copy, which the
+                // dispatch reads while the buffer is free to lend again.
+                let cert = with_thread_buffer(|buffer| buffer.view().to_vec());
+                let info = DataHead {
+                    fd: sock.fd().into(),
+                    kind: ServerEvent::Connect.code(),
+                    reactor_id: reactor.handle().id().cast_signed(),
+                    ..DataHead::default()
+                };
+                hybrid().factory_dispatch(serv, &mut SendData::new(info, &cert));
+            } else if state.callbacks.slot(CallbackKind::Connect).is_set() {
+                crate::server_methods::notify(serv, conn, ServerEvent::Connect);
+            }
+        },
+    )
+}
+
+fn same_transport(conn: Connection<'_>, session: c_long, sock: Socket<'_>) -> bool {
+    conn.is_active()
+        && conn.session_id() == session
+        && conn
+            .socket()
+            .is_some_and(|own| own.as_ptr() == sock.as_ptr())
+}
+
+/// Publish receive policy before Connect, then honor any close, pause or resume it performed.
+fn complete_handshake(
+    reactor: Reactor,
+    conn: Connection<'_>,
+    sock: Heap<'_>,
+    delayed: bool,
+    notify: impl FnOnce(),
+) -> Handshake {
+    let session = conn.session_id();
     conn.set_ssl_ready(true);
-    if fate == Certificate::Dispatched {
-        // The peer's certificate filled this thread's buffer: a copy, which the
-        // dispatch reads while the buffer is free to lend again.
-        let cert = with_thread_buffer(|buffer| buffer.view().to_vec());
-        let info = DataHead {
-            fd: sock.fd().into(),
-            kind: ServerEvent::Connect.code(),
-            reactor_id: reactor.handle().id().cast_signed(),
-            ..DataHead::default()
-        };
-        hybrid().factory_dispatch(serv, &mut SendData::new(info, &cert));
-    } else if state.callbacks.slot(CallbackKind::Connect).is_set() {
-        crate::server_methods::notify(serv, conn, ServerEvent::Connect);
+    if delayed {
+        conn.set_recv_paused(true);
     }
-    if state.config_ref().enable_delay_receive.get() && !reactor.del(sock) {
-        return Handshake::Error;
+    notify();
+    if !same_transport(conn, session, *sock) {
+        return Handshake::Wait;
+    }
+    if conn.recv_paused()
+        || conn.timer().is_some()
+        || conn.close_queued()
+        || conn.peer_closed()
+        || conn.closed().load(SeqCst) != 0
+        || sock.read(SocketFields::close_reported)
+    {
+        return if !sock.read(|s| s.registered_for(Events::READ))
+            || reactor.interest(sock, swoole_rs_corebase::reactor::Interest::RemoveRead)
+        {
+            Handshake::Wait
+        } else {
+            Handshake::Error
+        };
     }
     Handshake::Ready
 }
@@ -1082,20 +1149,141 @@ pub(crate) mod tests {
         assert_eq!(reads().len(), 3);
     }
 
+    // core-tests/src/server/connection_state.cpp: same published transport and missing DTLS session.
     #[test]
-    fn read_aborts_a_failed_dtls_handshake() {
-        let (live, _clients) = reading();
+    fn dtls_read_without_a_session_retires_the_connection() {
+        let (mut live, _clients) = reading();
+        live.port_mut().ssl = true;
         let conn = session(&live, 1);
-        let fd = conn.fd();
-        conn.socket().unwrap().edit(|s| s.socket_type = 2);
-        let event = &mut conn.event(0, 0);
-        assert!(read(live.server(), live.reactor(), event));
-        assert_eq!(calls(), [Call::DtlsRead(fd)]);
-        assert_eq!(reads(), [], "not read");
+        let id = conn.session_id();
+        let context = swoole_rs_corebase::tls::TlsContext::new();
+        context
+            .borrow_configuration()
+            .set_value(swoole_rs_corebase::tls::Value::Protocols(i64::from(
+                swoole_rs_corebase::tls::SslVersion::SW_SSL_DTLS.bits(),
+            )));
+        drop(live.port().ssl_context.replace(Some(context)));
+        live.reactor().hold_server(live.server());
+        crate::reactor_thread::init_reactor(live.server(), live.reactor());
+        let handler = swoole_rs_corebase::reactor::reactor_upstream::reactor_get_handler(
+            live.reactor().handle(),
+            swoole_rs_corebase::constants::FdType::SW_FD_SESSION as c_int,
+            Events::READ,
+        )
+        .expect("the session read handler is installed");
+        assert!(handler(live.reactor().handle(), &mut conn.event(0, 0)));
+        assert!(live.state().connection(id, Lookup::Verified).is_none());
         assert_eq!(live.counters().abort_count.load(SeqCst), 0);
         assert_eq!(live.port_counters().abort_count.load(SeqCst), 0);
         assert_eq!(live.counters().close_count.load(SeqCst), 1);
         assert_eq!(live.port_counters().close_count.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn dtls_read_errors_wait_or_request_one_close() {
+        for outcome in [
+            DtlsRead::Wait,
+            DtlsRead::Error(libc::EAGAIN),
+            DtlsRead::Error(libc::EINTR),
+            DtlsRead::Error(libc::ECONNRESET),
+        ] {
+            let (mut live, _clients) = reading();
+            live.port_mut().ssl = true;
+            let conn = session(&live, 1);
+            let context = swoole_rs_corebase::tls::TlsContext::new();
+            context
+                .borrow_configuration()
+                .set_value(swoole_rs_corebase::tls::Value::Protocols(i64::from(
+                    swoole_rs_corebase::tls::SslVersion::SW_SSL_DTLS.bits(),
+                )));
+            drop(live.port().ssl_context.replace(Some(context)));
+            live.reactor().hold_server(live.server());
+            crate::reactor_thread::init_reactor(live.server(), live.reactor());
+            live.reactor()
+                .set_error_handler(crate::reactor_entry::on_close);
+            live.server().config().disable_notify.set(true);
+            crate::hybrid::tests::DTLS_READ.set(Some(outcome));
+            assert!(read(live.server(), live.reactor(), &mut conn.event(0, 0)));
+            assert_eq!(reads(), []);
+            let terminal = outcome == DtlsRead::Error(libc::ECONNRESET);
+            assert_eq!(conn.is_active(), !terminal);
+            assert_eq!(
+                live.counters().close_count.load(SeqCst),
+                u64::from(terminal)
+            );
+            assert_eq!(live.counters().abort_count.load(SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn tls_delay_is_visible_to_connect_and_preserves_write_interest() {
+        let (live, _clients) = reading();
+        let conn = session(&live, 1);
+        let sock = conn.socket().unwrap();
+        assert!(
+            live.reactor()
+                .interest(sock, swoole_rs_corebase::reactor::Interest::AddWrite)
+        );
+        assert_eq!(
+            complete_handshake(live.reactor(), conn, sock, true, || {
+                assert!(conn.ssl_ready());
+                assert!(conn.recv_paused());
+                assert!(read(live.server(), live.reactor(), &mut conn.event(0, 0)));
+                assert!(reads().is_empty(), "a reentrant read observes the delay");
+            }),
+            Handshake::Wait
+        );
+        assert_eq!(sock.read(|s| s.events), Events::WRITE);
+    }
+
+    #[test]
+    fn tls_connect_resume_and_pause_control_the_completed_handshake() {
+        for resume in [true, false] {
+            let (live, _clients) = reading();
+            let conn = session(&live, 1);
+            let sock = conn.socket().unwrap();
+            let outcome = complete_handshake(live.reactor(), conn, sock, resume, || {
+                let info = DataHead {
+                    fd: conn.session_id(),
+                    kind: if resume {
+                        ServerEvent::ResumeRecv
+                    } else {
+                        ServerEvent::PauseRecv
+                    }
+                    .code(),
+                    ..DataHead::default()
+                };
+                assert!(crate::send::send_event_to_connection(
+                    live.server(),
+                    &info,
+                    &[]
+                ));
+            });
+            assert_eq!(
+                outcome,
+                if resume {
+                    Handshake::Ready
+                } else {
+                    Handshake::Wait
+                }
+            );
+            assert_eq!(sock.read(|s| s.registered_for(Events::READ)), resume);
+        }
+    }
+
+    #[test]
+    fn tls_connect_close_stops_before_touching_the_retired_transport() {
+        let (live, _clients) = reading();
+        let conn = session(&live, 1);
+        let sock = conn.socket().unwrap();
+        assert_eq!(
+            complete_handshake(live.reactor(), conn, sock, true, || {
+                assert!(close_connection(live.server(), live.reactor(), Some(sock)));
+            }),
+            Handshake::Wait
+        );
+        assert!(closed(conn));
+        assert_eq!(live.counters().close_count.load(SeqCst), 1);
     }
 
     // tests/modules/halfclose: a read event cached across a queued close.

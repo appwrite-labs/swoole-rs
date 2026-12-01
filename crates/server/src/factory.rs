@@ -468,7 +468,7 @@ impl crate::hybrid::Hybrid for Linked {
         _port: &crate::port_config::PortConfig,
         sock: swoole_rs_corebase::reactor::Socket<'_>,
         _fd: c_int,
-    ) -> bool {
+    ) -> swoole_rs_corebase::tls::DtlsRead {
         crate::dtls::on_read(sock)
     }
 

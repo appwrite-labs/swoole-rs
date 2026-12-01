@@ -217,3 +217,32 @@ fn concurrent_close_and_reuse_never_mix_client_info_generations() {
         }
     });
 }
+
+#[test]
+fn length_callback_state_rejects_closing_and_replaced_transports() {
+    let (live, _clients) = accepted();
+    let conn = session(&live, 1);
+    let socket = conn.socket().unwrap();
+    assert!(conn.read_callback_live(1, *socket));
+    conn.set_recv_paused(true);
+    assert!(
+        conn.read_callback_live(1, *socket),
+        "pause retains the input"
+    );
+    conn.set_close_queued(true);
+    assert!(
+        !conn.read_callback_live(1, *socket),
+        "queued output must drain"
+    );
+    conn.set_close_queued(false);
+    assert!(!conn.read_callback_live(1, *session(&live, 2).socket().unwrap()));
+    conn.set_session_id(3);
+    assert!(
+        !conn.read_callback_live(1, *socket),
+        "the old callback cannot inspect its successor"
+    );
+    conn.set_session_id(1);
+    conn.active().store(false, Relaxed);
+    assert!(!conn.read_callback_live(1, *socket));
+    conn.active().store(true, Relaxed);
+}

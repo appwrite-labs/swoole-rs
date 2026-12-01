@@ -13,6 +13,19 @@ native-TU gates.
 
 ## Registered gates
 
+The `name_resolver` unit tests cover per-thread registration and lookup, cleanup
+through `swoole_thread_clean`, and retained callback ownership across removal,
+context reset and drop. The isolation test fails on the former process-wide list
+because a new thread resolves through its parent's registration. Context tests
+also cover family changes and exhausted resolvers. Existing original
+`swoole_function/name_resolver_contract.phpt`, `name_resolver_lifetime.phpt`, and
+`swoole_thread/name_resolver.phpt` exercise the PHP contract, coroutine suspension,
+and ZTS request teardown without changing their assertions. Thread-context coroutines
+retain their activating thread's registry, including nested context capture and
+registration changes; independent OS threads still start empty. The socket-cancel
+gate asserts that its registered resolver actually ran before cancellation, so a
+canceled fallback DNS request cannot hide a missing registry.
+
 `system_random.rs` injects deterministic draws into the system-random rejection
 sampler: rejected tail values, signed endpoints, the complete 32-bit range,
 power-of-two widths and read failure after rejection. Existing environment-parser

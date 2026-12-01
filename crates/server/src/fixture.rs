@@ -197,6 +197,11 @@ impl LiveServer {
         self.state().ports.get(0).unwrap().config()
     }
 
+    /// Change fixture settings only while no server view is borrowed.
+    pub(crate) fn port_mut(&mut self) -> &mut PortConfig {
+        self.server.port_mut(0)
+    }
+
     /// This thread's reactor, which the fixture made.
     pub(crate) fn reactor(&self) -> crate::reactor_handle::Reactor {
         let made = self.reactor.as_ref();

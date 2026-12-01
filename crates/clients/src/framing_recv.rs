@@ -7,15 +7,15 @@
 use core::ffi::{CStr, c_int};
 
 use crate::client::ClientFraming;
-use crate::protocol::{Package, Protocol};
+use crate::protocol::{GetPackageLength, Package, Protocol};
 use swoole_rs_corebase::buffer::string::StringBuffer;
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_ERROR as LOG_ERROR, SW_LOG_WARNING as LOG_WARNING};
 use swoole_rs_corebase::net_types::{PacketLength, SocketAddress};
 use swoole_rs_corebase::reactor::{Caught, Socket, SocketFields, swr_v1_socket_reset_on_close};
 use swoole_rs_corebase::{log, swr_v1_core_pagesize};
 use swoole_rs_error::ErrorCode;
-use swoole_rs_framing::recv::{self, Buffer, Effects, Received, Status, recv};
-use swoole_rs_framing::recv::{FLAG_DYNAMIC, FLAG_WAIT, Mode, Op};
+use swoole_rs_framing::recv::{self, Buffer, Effects, Length, Received, Status, recv};
+use swoole_rs_framing::recv::{FLAG_DYNAMIC, FLAG_PAUSED, FLAG_REMOVED, FLAG_WAIT, Mode, Op};
 use swoole_rs_framing::{DefaultLength, default_length};
 
 /// One receive: the protocol and socket each effect acts on, live for the receive.
@@ -32,6 +32,11 @@ pub trait Source: Copy {
     fn protocol(self) -> Protocol;
     fn address(self) -> *const Protocol;
     fn length_owner(self) -> Option<std::rc::Rc<dyn core::any::Any>>;
+    /// Whether this receive still names an open transport after a user callback.
+    /// Clients use the socket's removal flag; server sources also pin their session.
+    fn is_live(self, _socket: Socket<'_>) -> bool {
+        true
+    }
     /// Whether the receive buffer of `socket` may grow to `size` bytes: a server
     /// connection's memory budget, which logs a refusal. A client's has none.
     fn admits_growth(self, _socket: Socket<'_>, _size: usize) -> bool {
@@ -46,20 +51,32 @@ pub trait Packages {
     fn dynamic_header(&self, _: &Protocol) -> Option<u8> {
         None
     }
-    /// `get_package_length` over the buffered `bytes`: `None` for malformed bytes,
-    /// `Some(0)` while the header is incomplete. The protocol's, `None` without one.
+    /// Measures the buffered bytes. After a user callback, `after_callback` refreshes
+    /// the socket state and reports whether it closed; that overrides its length.
     #[inline(always)]
-    fn length(&self, r: &Recv<'_, impl Source>, bytes: &[u8]) -> Option<usize> {
+    fn length(
+        &self,
+        r: &Recv<'_, impl Source>,
+        bytes: &[u8],
+        after_callback: impl FnOnce() -> bool,
+    ) -> Length {
         let mut pl = PacketLength::new(bytes);
         // A copy: the callback may run PHP that rewrites the protocol.
         let protocol = r.owner.protocol();
-        let get = protocol.get_package_length?;
+        let Some(get) = protocol.get_package_length else {
+            return Length::Malformed;
+        };
         let header = self.dynamic_header(&protocol);
-        let default: crate::protocol::GetPackageLength = default_length_func;
+        let default: GetPackageLength = default_length_func;
         if std::ptr::fn_addr_eq(get, default) {
-            return default_length_func(&protocol, header, None, &mut pl);
+            return measure_default(&protocol, header, &mut pl).into();
         }
-        get(&protocol, header, r.owner.length_owner(), &mut pl)
+        let length = get(&protocol, header, r.owner.length_owner(), &mut pl);
+        if after_callback() {
+            Length::Closed
+        } else {
+            length.into()
+        }
     }
     /// `onPackage` over a whole package; whether it succeeded. No reference to the
     /// protocol is held across it: the callback may run PHP that rewrites it.
@@ -107,7 +124,10 @@ impl<S: Source, K: Packages> With<'_, S, K> {
     /// closed it.
     #[inline(always)]
     fn refresh(&mut self, flags: &mut u32) {
-        *flags = self.0.socket.read(|s| s.framing_flags(|| self.2.paused()));
+        *flags = self
+            .0
+            .socket
+            .read(|s| s.framing_flags(|| self.0.owner.is_live(self.0.socket) && self.2.paused()));
         self.1 = *flags & FLAG_WAIT != 0;
     }
 
@@ -168,17 +188,23 @@ impl<S: Source, K: Packages> Effects for With<'_, S, K> {
         self.refresh(flags);
         received
     }
-    /// A length leaves the socket as it was; only a failed one refreshes `flags`.
+    /// Custom length callbacks refresh the socket state; built-in lengths cannot close it.
     #[inline(always)]
-    fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize> {
+    fn length(&mut self, from: usize, flags: &mut u32) -> Length {
         self.apply_wait(*flags);
-        let length = self
-            .2
-            .length(&self.0, self.3.view().get(from..).unwrap_or_default());
-        if length.is_none() {
-            self.refresh(flags);
-        }
-        length
+        self.2.length(
+            &self.0,
+            self.3.view().get(from..).unwrap_or_default(),
+            || {
+                let live = self.0.owner.is_live(self.0.socket);
+                *flags = self
+                    .0
+                    .socket
+                    .read(|s| s.framing_flags(|| live && self.2.paused()));
+                self.1 = *flags & FLAG_WAIT != 0;
+                !live || *flags & (FLAG_REMOVED | FLAG_PAUSED) == FLAG_REMOVED
+            },
+        )
     }
     #[inline(always)]
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {
@@ -286,7 +312,7 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
             return false;
         }
         if r.socket.read(SocketFields::has_left_reactor) {
-            if packages.paused() {
+            if r.owner.is_live(r.socket) && packages.paused() {
                 let end = start + length;
                 paused_at = Some(end);
                 if end < b.len() {
@@ -368,8 +394,9 @@ pub fn receive<'a, S: Source, K: Packages>(
         packages,
         buffer,
     );
-    let mut flags =
-        initial.unwrap_or_else(|| socket.read(|s| s.framing_entry_flags(|| r.2.paused())));
+    let mut flags = initial.unwrap_or_else(|| {
+        socket.read(|s| s.framing_entry_flags(|| owner.is_live(socket) && r.2.paused()))
+    });
     r.1 = flags & FLAG_WAIT != 0;
     let mut head = 0;
     if let Some(fixed) = K::HEAD {
@@ -398,12 +425,19 @@ pub(crate) fn client_receive(
 }
 
 /// `static ssize_t Protocol::default_length_func(const Protocol *, Socket *, PacketLength *)`.
+// Callback tables compare this address; the direct path inlines only the parser below.
+#[inline(never)]
 pub fn default_length_func(
     p: &Protocol,
     header: Option<u8>,
     _owner: Option<std::rc::Rc<dyn core::any::Any>>,
     pl: &mut PacketLength,
 ) -> Option<usize> {
+    measure_default(p, header, pl)
+}
+
+#[inline(always)]
+fn measure_default(p: &Protocol, header: Option<u8>, pl: &mut PacketLength) -> Option<usize> {
     let size = header.unwrap_or(p.package_length_size);
     let bytes = pl.bytes();
     match default_length(

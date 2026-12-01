@@ -520,7 +520,22 @@ pub mod exports {
     pub(crate) struct Port<'a>(pub(crate) Session<'a>, pub(crate) Route);
 
     impl Packages for Port<'_> {
+        // init_protocol installs only the built-in HTTP/2/WebSocket length parsers.
         const HEAD: Option<u32> = None;
+        #[inline(always)]
+        fn length(
+            &self,
+            _: &Recv<'_, impl Source>,
+            bytes: &[u8],
+            _: impl FnOnce() -> bool,
+        ) -> swoole_rs_framing::recv::Length {
+            let protocol = self.0.port.protocol.get();
+            let header = self
+                .dynamic_header(&protocol)
+                .unwrap_or(protocol.package_length_size);
+            let mut packet = PacketLength::new(bytes);
+            get_package_length(&protocol, Some(header), None, &mut packet).into()
+        }
         fn dynamic_header(&self, protocol: &Protocol) -> Option<u8> {
             protocol
                 .get_package_length_size
@@ -552,13 +567,19 @@ pub mod exports {
     impl Packages for Frames<'_> {
         const HEAD: Option<u32> = Some(WEBSOCKET_FRAME_HEADER_SIZE as u32);
         #[inline(always)]
-        fn length(&self, _: &Recv<'_, impl Source>, bytes: &[u8]) -> Option<usize> {
+        fn length(
+            &self,
+            _: &Recv<'_, impl Source>,
+            bytes: &[u8],
+            _: impl FnOnce() -> bool,
+        ) -> swoole_rs_framing::recv::Length {
             match swoole_rs_websocket::frame_length(bytes) {
                 // A frame longer than `ssize_t` holds is malformed.
                 Ok(frame) => isize::try_from(frame.total).ok().map(isize::cast_unsigned),
                 Err(swoole_rs_websocket::LengthError::IncompleteHeader { .. }) => Some(0),
                 Err(swoole_rs_websocket::LengthError::Overflow { .. }) => None,
             }
+            .into()
         }
         #[inline(always)]
         fn dispatch(&self, _: &Recv<'_, impl Source>, package: Package<'_>) -> bool {

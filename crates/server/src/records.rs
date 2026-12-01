@@ -8,7 +8,7 @@ use core::sync::atomic::{
 use swoole_rs_corebase::constants::SocketTypeCode;
 use swoole_rs_corebase::net_types::SocketAddress;
 use swoole_rs_corebase::process::worker_record::WorkerRecord;
-use swoole_rs_corebase::reactor::{Heap, OwnedSocket};
+use swoole_rs_corebase::reactor::{Heap, OwnedSocket, Socket};
 use swoole_rs_corebase::{CellExt, WebSocketStatus};
 
 use crate::reactor_ops::ThreadRecord;
@@ -589,6 +589,21 @@ impl<'a> Connection<'a> {
     #[must_use]
     pub(crate) fn current_session(self, session_id: libc::c_long) -> bool {
         self.is_active() && self.session_id() == session_id
+    }
+
+    /// On the owning reactor, revalidate a receive after user code before consulting
+    /// its pause state or processing more buffered input. Reuse cannot replace its
+    /// generation or transport while the slot is locked.
+    #[must_use]
+    pub fn read_callback_live(self, session_id: libc::c_long, socket: Socket<'_>) -> bool {
+        let _guard = self.hold_slot();
+        self.current_session(session_id)
+            && !self.close_requested()
+            && !self.close_queued()
+            && !self.close_reset()
+            && self
+                .socket()
+                .is_some_and(|own| own.as_ptr() == socket.as_ptr())
     }
 
     /// A close was requested, including the interval before physical release.
