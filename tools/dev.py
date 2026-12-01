@@ -223,6 +223,8 @@ def plan(args, reports):
         script('error-native', 'tests/modules/error/differential.py', '--source', ROOT / 'target/upstream/src',
                '--archive', archive, '--sanitize', *report('error-native'))
     if 'process' in modules:
+        pytest('process-pool-diagnostics', 'tests/modules/process/test_pool_diagnostics.py', *php, *engines)
+        pytest('process-queue-diagnostic', 'tests/modules/process/test_queue_diagnostic.py', *php, *engines)
         script('process-signals', 'tests/modules/process/signals.py',
                *php, *engines, *report('process-signals'))
     if 'error' in modules and integrate:
@@ -246,6 +248,7 @@ def plan(args, reports):
         # tokens.py runs inside coroutine-channel-state, with and without sanitizers.
         script('coroutine-rust-asan', 'tools/cargo_asan.py', '--package', 'swoole-rs-corebase', '--report', reports / 'coroutine-rust-asan.json')
     if 'clients' in modules:
+        pytest('clients-settings', 'tests/modules/clients/test_settings.py', *php_for('sockets'), *engines)
         script('clients-php-reentrant-close', 'tests/modules/clients/php_reentrant_close.py', *php_for('curl', 'sockets'),
                '--engine', f'cargo={cargo}', *report('clients-php-reentrant-close'))
         script('clients-php-property-array', 'tests/modules/clients/php_property_array.py', *php_for('curl', 'sockets'),
@@ -380,6 +383,7 @@ def plan(args, reports):
                 name = 'protocols-' + Path(runner).stem
                 script(name, runner, *php, *reference_first, *report(name))
     if 'timer' in modules:
+        pytest('timer-deadline-diagnostic', 'tests/modules/timer/test_deadline_diagnostic.py', *php, *engines)
         pytest('timer-benchmark-artifacts', 'tests/modules/timer/test_benchmark.py')
         pytest('timer-fork-active', 'tests/modules/timer/test_fork.py', *php, *engines)
         if integrate:

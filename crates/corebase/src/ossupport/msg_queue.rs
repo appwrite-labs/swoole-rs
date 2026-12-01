@@ -13,6 +13,8 @@ use libc::{IPC_CREAT, IPC_NOWAIT, c_int, c_long};
 // (`IPC_STAT` fills it, `IPC_SET` reads it, `IPC_RMID` takes none); the kernel
 // rejects a command that needs the one it wasn't given.
 unsafe extern "C" {
+    /// The calling process's effective uid; no caller memory is accessed.
+    safe fn geteuid() -> libc::uid_t;
     safe fn msgget(key: libc::key_t, flags: c_int) -> c_int;
     /// Reads the node's `long` type and `size` payload bytes after it, at most the
     /// count its lending gives.
@@ -91,7 +93,10 @@ impl QueueRecord {
         let perms = permissions(perms);
         let id = msgget(key, IPC_CREAT | perms);
         if id < 0 {
-            sys_warning(c"MsgQueue::MsgQueue", format_args!("msgget() failed"));
+            sys_warning(
+                c"MsgQueue::MsgQueue",
+                format_args!("msgget(key={key}, uid={}) failed", geteuid()),
+            );
         }
         let flags = if id < 0 {
             0

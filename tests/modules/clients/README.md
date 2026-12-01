@@ -204,3 +204,9 @@ The HTTP connection fixture also splits response headers across writes, receives
 response. Existing callback-close and callback-throw cases cover response-buffer
 ownership while the parser invokes PHP. A local WebSocket handshake includes its
 first frame in the same write, checking that upgrade retains the received tail.
+
+`test_settings.py` checks final 6.3 size exceptions for synchronous/coroutine clients
+and sockets, conversion exception identity and ordering, boundary quantities, and
+retained framing after a failed conversion. It supplements the unchanged upstream
+`tests/swoole_server/parse_option_to_size.phpt` and
+`tests/swoole_coroutine/settings_exception.phpt`.

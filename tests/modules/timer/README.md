@@ -41,3 +41,7 @@ The throwing branch and the two tests `callback_exception_restores_removal_state
 and `callback_exception_allows_retry` have no Rust equivalent. The callback ABI
 does not return a recoverable C++ exception. Zend bailout abandons the selection
 and is covered by `escaped_callback_keeps_active_metadata_and_stops_later_timers`.
+
+`test_deadline_diagnostic.py` supplements unchanged upstream
+`tests/swoole_timer/deadline_overflow.phpt`: the exact overflow log, PHP warning,
+retained live timer metadata/count, and no consumed timer ID.

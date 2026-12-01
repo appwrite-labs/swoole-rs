@@ -87,6 +87,9 @@ pub fn setting_callable(
 
 /// Parse a PHP size setting, including ini quantities such as "64M".
 pub fn php_swoole_parse_to_size(value: &Value) -> Option<i64> {
+    if !setting_ok() {
+        return None;
+    }
     if let Some(string) = value.str() {
         return string
             .parse_quantity()
@@ -268,7 +271,7 @@ fn apply(options: &Array) -> Option<()> {
         if !setting_ok() {
             return None;
         }
-        swoole_rs_http2::set_max_headers(limit.clamp(0, i64::from(u32::MAX)).c_cast::<u32>());
+        swoole_rs_http2::set_max_headers(limit.min(i64::from(u32::MAX)).c_cast::<u32>());
     }
     Some(())
 }
