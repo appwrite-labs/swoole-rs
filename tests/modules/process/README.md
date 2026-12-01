@@ -45,7 +45,9 @@ pipe-construction failure/retry under a temporary descriptor limit, Unix listen
 failure/retry and double-listen checks against both engines in the merge tier.
 The Cargo `process-listener-rollback` gate injects an `F_GETFL` failure
 on a listening socket and checks the exception, immediate Unix path cleanup and
-successful retry on the same pool. Both gates load POSIX when PHP builds it as a module.
+successful retry on the same pool. The Linux Cargo `process-worker-stop` gate
+delivers SIGTERM at the entry to an idle worker’s poll and checks the stop callback,
+reap, restart and parent shutdown. The gates load POSIX when PHP builds it as a module.
 Immediate rollback after descriptor-option failure is a Cargo guarantee, not a
 reference-parity assertion. The same fixture assertions run in the candidate and
 merge tiers; original process/pool PHPTs still run against both engines.

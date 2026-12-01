@@ -98,11 +98,10 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         'statement); Python 3 rejects it with a SyntaxError on every engine (#1974); companion: '
         'tests/modules/integration/companion.py --case process_exec (#5358)',
         'tests/swoole_process_pool/getprocess_3.phpt':
-        "v6.3.0's version SIGTERMs worker 1 and waits up to 10 s for the restarted worker to "
-        "signal an Atomic; a SIGTERM that lands just after the worker installs its handler is "
-        "swallowed, so worker 1 keeps polling, the master never restarts it, the wait throws, and "
-        "the master stays up until the runner's deadline. With four parallel loops on 12-01 it "
-        'hung upstream v6.3.0 in 119 of 200 runs and cargo in about 0.5% (#5928)',
+        "worker 1 announces readiness inside WorkerStart, before the pool installs its SIGTERM "
+        "handler. An early stop can restart the worker with an abnormal-exit warning instead "
+        "of the expected empty output. The Cargo process-worker-stop gate covers delivery "
+        "with the handler installed and the pipe about to sleep (#6020)",
         'tests/swoole_server/dispatch_mode_9.phpt':
         "it asserts the standard deviation of per-worker request counts is below 5, which the "
         "scheduler's interleaving decides: in 258 merge-tier runs on 11-11 the first run missed "
