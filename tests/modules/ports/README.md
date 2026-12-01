@@ -176,6 +176,60 @@ Original PHPT coverage is run unchanged through `corpus/upstream/run.py`:
 heartbeat_true,heartbeat_with_base,connection_iterator_offset_exists,
 sendto_invalid_server_socket}.phpt`.
 
+### Close claims and worker recovery (6.3)
+
+`close_claims.rs` and `close_recovery.rs` run in the server library tests. They
+exercise the production claim, worker event, pending-close and transport-release
+paths. The recovery fixture uses a real worker datagram pipe; the claim fixture
+records outgoing IPC and explicitly consumes the successful close command.
+Active closes from non-owner workers first reach the transport's reactor, which
+registers recovery before sending CLOSE to the selected logical callback worker.
+Additional regressions consume that real pipe message without claiming it, publish
+a replacement PID and verify one active-close callback, retained reset policy and
+transport retirement. They also cover failed handoff cleanup and active requests
+arriving after an exit scan while replacement publication is still pending.
+
+The following focused ports map to the same-named `ConnectionState` TESTs in
+`core-tests/src/server/connection_state.cpp`, preserving their callback counts,
+retry outcomes, and protocol flags:
+
+- `failed_close_command_can_retry_without_another_callback`
+- `late_close_cleans_worker_resources_without_replaying_the_callback`
+- `close_callback_receives_protocol_context_captured_with_the_claim`
+
+`close_recovery.rs` maps to `ConnectionHandoff` scenarios in that file:
+
+| Rust test | Upstream TEST |
+| --- | --- |
+| `consumed_unclaimed_close_is_resent_after_replacement_publication` | `consumed_unclaimed_close_is_resent_after_replacement_publication` |
+| `unclaimed_close_is_resent_even_while_the_old_reload_worker_is_alive` | `unclaimed_close_is_resent_even_while_the_old_reload_worker_is_alive` |
+| `unpublished_worker_pid_preserves_close_and_retries_after_publication` | `unpublished_worker_pid_preserves_close_and_retries_after_publication` |
+| `old_callback_owner_exit_is_detected_even_when_the_dispatch_target_is_alive` | `old_callback_owner_exit_is_detected_even_when_the_dispatch_target_is_alive` |
+| `replacement_claim_preserves_a_live_callback_when_the_original_target_exits` | `replacement_claim_preserves_a_live_callback_when_the_original_target_exits` |
+| `ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning` | `ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning` |
+| `late_claimed_registration_is_checked_even_when_the_map_is_nonempty` | `late_claimed_registration_is_checked_even_when_the_map_is_nonempty` |
+
+These focused recovery ports substitute an already-reaped child PID and a live
+parent PID for the upstream worker fixtures, retaining the original session,
+pending-count and retry assertions. Additional regressions cover original plus
+resent CLOSE delivery, duplicate and late CONNECT certificates, shutdown followed
+by RESUME_RECV, a stale waiting entry after a generation change, and closed queued
+data preserving the last error. They do not claim to port every ConnectionState
+or ConnectionHandoff TEST.
+
+`invalid_active_close_worker_releases_the_transport` checks that an active close
+targeting an absent worker or an out-of-range worker ID retires the transport
+without queuing a callback or leaving recovery state, while retaining other sessions.
+
+The unchanged PHPTs `swoole_server/close_callback_once.phpt`,
+`swoole_thread/server/close_callback_once.phpt`,
+`swoole_server/close_after_worker_exit.phpt`, and
+`swoole_server/close_after_worker_exit_multiple_reactors.phpt` exercise the real
+process/thread workers, forwarded closes and replacement workers through the
+official runner.
+
+The close-command retry regression also checks that `getClientInfo()` retains the original close errno after `onClose`, as v6.3.0 `finish_close_callback` does until transport retirement.
+
 ### Send cleanup and heartbeat delivery
 
 - `heartbeat_close.rs` ports v6.3.0 `ConnectionState.delayed_heartbeat_close_rechecks_activity_and_protection`:

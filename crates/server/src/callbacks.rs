@@ -43,6 +43,7 @@ pub enum CallbackKind {
     UserWorkerStart,
     Finish,
     DispatchFunc,
+    CleanupConnection,
 }
 
 /// `void (Server *)`.
@@ -97,6 +98,7 @@ pub enum Callback {
     UserWorkerStart(UserWorkerFn),
     Finish(TaskFn),
     DispatchFunc(DispatchFn),
+    CleanupConnection(EventFn),
 }
 
 impl Callback {
@@ -126,6 +128,7 @@ impl Callback {
             Self::UserWorkerStart(_) => CallbackKind::UserWorkerStart,
             Self::Finish(_) => CallbackKind::Finish,
             Self::DispatchFunc(_) => CallbackKind::DispatchFunc,
+            Self::CleanupConnection(_) => CallbackKind::CleanupConnection,
         }
     }
 }
@@ -245,6 +248,7 @@ impl<F: Signature> Slot<F> {
 pub(crate) struct ServerCallbacks {
     connect: Slot<EventFn>,
     close: Slot<EventFn>,
+    cleanup_connection: Slot<EventFn>,
     buffer_full: Slot<EventFn>,
     buffer_empty: Slot<EventFn>,
     task: Slot<TaskFn>,
@@ -272,6 +276,7 @@ impl ServerCallbacks {
         Self {
             connect: Slot::new(),
             close: Slot::new(),
+            cleanup_connection: Slot::new(),
             buffer_full: Slot::new(),
             buffer_empty: Slot::new(),
             task: Slot::new(),
@@ -300,6 +305,7 @@ impl ServerCallbacks {
         match callback {
             Callback::Connect(f) => self.connect.set(f),
             Callback::Close(f) => self.close.set(f),
+            Callback::CleanupConnection(f) => self.cleanup_connection.set(f),
             Callback::BufferFull(f) => self.buffer_full.set(f),
             Callback::BufferEmpty(f) => self.buffer_empty.set(f),
             Callback::Task(f) => self.task.set(f),
@@ -329,6 +335,7 @@ impl ServerCallbacks {
         match kind {
             CallbackKind::Connect => &self.connect.raw,
             CallbackKind::Close => &self.close.raw,
+            CallbackKind::CleanupConnection => &self.cleanup_connection.raw,
             CallbackKind::BufferFull => &self.buffer_full.raw,
             CallbackKind::BufferEmpty => &self.buffer_empty.raw,
             CallbackKind::Task => &self.task.raw,
@@ -398,6 +405,7 @@ pub(crate) enum ServerSlot {
 pub(crate) enum EventSlot {
     Connect,
     Close,
+    CleanupConnection,
     BufferFull,
     BufferEmpty,
 }
@@ -418,6 +426,7 @@ impl ServerCallbacks {
         let slot = match slot {
             EventSlot::Connect => &self.connect,
             EventSlot::Close => &self.close,
+            EventSlot::CleanupConnection => &self.cleanup_connection,
             EventSlot::BufferFull => &self.buffer_full,
             EventSlot::BufferEmpty => &self.buffer_empty,
         };

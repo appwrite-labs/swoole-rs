@@ -277,6 +277,7 @@ pub(crate) fn resume_read(
     sock: swoole_rs_corebase::reactor::Heap<'_>,
 ) -> bool {
     if conn.recv_paused()
+        || conn.recv_shutdown()
         || conn.timer().is_some()
         || conn.closed().load(core::sync::atomic::Ordering::Relaxed) != 0
         || conn.peer_closed()
@@ -418,12 +419,8 @@ fn to_connection(
         log::set_last_error(E::SW_ERROR_SESSION_CLOSING as c_int);
         return false;
     }
-    if close && i32::from(info.ext_flags) & crate::factory::CLOSE_RESET != 0 {
-        conn.set_close_reset(true);
-    }
-    if close && (conn.close_reset() || conn.close_force() || conn.peer_closed()) {
-        crate::conn_io::close_connection(serv, reactor, Some(sock));
-        return true;
+    if close {
+        return close_on_owner(serv, conn, sock, info.ext_flags);
     }
     if matches!(kind, Some(ServerEvent::PauseRecv | ServerEvent::ResumeRecv)) {
         if kind == Some(ServerEvent::PauseRecv) {
@@ -447,10 +444,6 @@ fn to_connection(
         )
     });
     if out_empty {
-        if close {
-            crate::conn_io::close_connection(serv, reactor, Some(sock));
-            return true;
-        }
         if !file && direct && direct_send(conn, *sock, &mut data, first) {
             return true;
         }
@@ -459,24 +452,18 @@ fn to_connection(
         }
     }
     let port = serv.port_by_server_fd(conn.server_fd());
-    if !close {
-        // A file is charged its request's footprint, not its bytes.
-        let more = if file {
-            queue_file.footprint(data)
-        } else {
-            data.len()
-        };
-        let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
-        let pending = conn.pending_bytes();
-        if !sock.read(|s| budget.admits(s.held_bytes() + pending, more)) {
-            return over_budget(serv, reactor, conn, budget);
-        }
+    // A file is charged its request's footprint, not its bytes.
+    let more = if file {
+        queue_file.footprint(data)
+    } else {
+        data.len()
+    };
+    let budget = port.map_or(Budget::DEFAULT, |port| port.config().budget());
+    let pending = conn.pending_bytes();
+    if !sock.read(|s| budget.admits(s.held_bytes() + pending, more)) {
+        return over_budget(serv, reactor, conn, budget);
     }
-    if close {
-        if !queue_close(reactor, conn, sock) {
-            return false;
-        }
-    } else if file {
+    if file {
         if !queue_file.queue(*sock, data, core::mem::DropGuard::dismiss(cleanup)) {
             return false;
         }
@@ -506,13 +493,55 @@ fn to_connection(
         }
     }
     let idle = port.map_or(0.0, |port| port.config().max_idle_time.get());
+    watch_output(reactor, conn, sock, idle);
+    true
+}
+
+/// Apply a CLOSE already validated on its owning reactor. Base workers have the
+/// revalidated connection after `onClose`; forwarded commands use the same policy.
+pub(crate) fn close_on_owner(
+    serv: Server<'_>,
+    conn: Connection<'_>,
+    sock: swoole_rs_corebase::reactor::Heap<'_>,
+    flags: u16,
+) -> bool {
+    let reactor = Reactor::thread();
+    if i32::from(flags) & crate::factory::CLOSE_RESET != 0 {
+        conn.set_close_reset(true);
+    }
+    if i32::from(flags) & crate::factory::CLOSE_ABORT != 0 {
+        conn.set_close_force(true);
+    }
+    if conn.close_reset()
+        || conn.close_force()
+        || conn.peer_closed()
+        || sock.read(SocketFields::output_drained)
+    {
+        crate::conn_io::close_owned_connection(serv, reactor, conn, sock);
+        return true;
+    }
+    if !queue_close(reactor, conn, sock) {
+        return false;
+    }
+    let idle = serv
+        .port_by_server_fd(conn.server_fd())
+        .map_or(0.0, |port| port.config().max_idle_time.get());
+    watch_output(reactor, conn, sock, idle);
+    true
+}
+
+fn watch_output(
+    reactor: Reactor,
+    conn: Connection<'_>,
+    sock: swoole_rs_corebase::reactor::Heap<'_>,
+    idle: f64,
+) {
     if idle > 0.0 && sock.read(|s| s.send_timer().is_none()) {
         idle_timer(conn, *sock, idle);
     }
     if !sock.read(|s| s.registered_for(Events::WRITE)) {
         reactor.interest(sock, Interest::AddWrite);
     }
-    true
 }
 
 /// Output past the connection's memory budget: the peer has stopped reading, so the

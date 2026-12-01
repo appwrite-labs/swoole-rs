@@ -4,7 +4,6 @@
 //! is crates/bus', the methods are this crate's and `corebase::process`' and
 //! crates/ports', reached under their upstream symbols.
 use crate::Mode;
-use crate::factory::CLOSE_ACTIVELY;
 use crate::reactor_thread::{each_connection, send_event};
 use core::ffi::{c_int, c_long};
 use swoole_rs_corebase::ServerEvent;
@@ -430,7 +429,11 @@ fn pipe_read(ctx: &ReactorContext<'_>, event: &Event) -> Option<c_int> {
                 crate::reactor_thread::close(serv, reactor, session);
             }
             Some(ServerEvent::CloseForward) => {
-                factory::end(serv, session, CLOSE_ACTIVELY);
+                if serv.config().mode_ == Mode::Process {
+                    crate::conn_io::forward_close(serv, reactor, &head);
+                } else {
+                    factory::end(serv, session, c_int::from(head.ext_flags));
+                }
             }
             _ => {
                 bus.with_message(&head, |message| {
@@ -482,6 +485,7 @@ pub(crate) fn shutdown(ctx: &ReactorContext<'_>) -> Option<()> {
         }
     }
     crate::reactor_thread::each_connection_on_reactor(state, id, |conn| {
+        conn.set_recv_shutdown(true);
         let Some(sock) = conn.socket() else {
             return;
         };

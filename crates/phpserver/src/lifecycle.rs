@@ -853,6 +853,9 @@ fn construct(call: &Call) {
     // A supported mode.
     let share = SharedServer::new(c_int::try_from(mode).unwrap_or_default());
     let server = share.view();
+    server.set_callback(swoole_rs_server::callbacks::Callback::CleanupConnection(
+        crate::dispatch::cleanup_connection,
+    ));
     if server_mode == Mode::Base {
         server.config().reactor_num.set(1);
         server.config().worker_num.set(1);

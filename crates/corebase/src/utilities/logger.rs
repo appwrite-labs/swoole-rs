@@ -492,6 +492,7 @@ pub fn swr_v1_utils_log(
         log::set_last_error(code);
     }
     let (level, line) = match kind {
+        log::LogKind::Trace if level >= threshold => (level, [origin, b"(): ", message].concat()),
         log::LogKind::SysWarning if SW_LOG_ERROR >= threshold => (LOG_WARNING, failed()),
         log::LogKind::Warning if LOG_WARNING >= threshold => {
             (LOG_WARNING, [origin, b"(): ", message].concat())
@@ -511,7 +512,11 @@ pub fn swr_v1_utils_log(
         log::LogKind::Fatal => (SW_LOG_ERROR, [origin, b"(): ", message].concat()),
         _ => return,
     };
-    let length = swoole_rs_error::set_last_error_msg(&line);
+    let length = if kind == log::LogKind::Trace {
+        line.len()
+    } else {
+        swoole_rs_error::set_last_error_msg(&line)
+    };
     if let Some(logger) = process_logger() {
         logger.put(level, line.get(..length).unwrap_or(&line));
     }
@@ -762,6 +767,20 @@ pub(crate) mod tests {
             swr_v1_utils_log(kind, level, code, origin, c"x");
         };
         run(log::LogKind::Error, 6, 1015, c"Socket::ssl_verify");
+        assert_eq!(log::last_error(), 1015);
+        assert_eq!(last(), c"Socket::ssl_verify() (ERRNO 1015): x");
+        run(log::LogKind::Trace, 6, 0, c"trace");
+        assert_eq!(
+            log::last_error(),
+            1015,
+            "visible trace keeps the error code"
+        );
+        assert_eq!(
+            last(),
+            c"Socket::ssl_verify() (ERRNO 1015): x",
+            "visible trace keeps the error message"
+        );
+        run(log::LogKind::Trace, 0, 0, c"filtered trace");
         assert_eq!(log::last_error(), 1015);
         assert_eq!(last(), c"Socket::ssl_verify() (ERRNO 1015): x");
         run(log::LogKind::SysWarning, 0, libc::ENOENT, c"f");

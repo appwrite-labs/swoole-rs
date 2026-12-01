@@ -137,12 +137,22 @@ fn accept(serv: view::Server<'_>, worker: Worker<'_>, info: &DataHead, payload: 
             );
             if super::discard(closed, notify, timeout) {
                 let (len, session) = (info.len, info.fd);
-                log::error_log(
-                    WARNING,
-                    SESSION_DISCARD_TIMEOUT_DATA,
-                    c"Worker_discard_data",
-                    format_args!("[2] ignore data[{len} bytes] received from session#{session}"),
-                );
+                if closed == Some(true) {
+                    log::trace(
+                        1 << 1, // SW_TRACE_SERVER
+                        c"Worker_discard_data",
+                        format_args!("discard queued data for closing session#{session}"),
+                    );
+                } else {
+                    log::error_log(
+                        WARNING,
+                        SESSION_DISCARD_TIMEOUT_DATA,
+                        c"Worker_discard_data",
+                        format_args!(
+                            "[2] ignore data[{len} bytes] received from session#{session}"
+                        ),
+                    );
+                }
             } else {
                 run_task(serv, worker, recv, ReceiveSlot::Receive);
             }
@@ -152,25 +162,26 @@ fn accept(serv: view::Server<'_>, worker: Worker<'_>, info: &DataHead, payload: 
         }),
         Some(ServerEvent::Close) => {
             free_client_cert(serv, info);
-            _ = crate::factory::end(serv, info.fd, 0);
+            // A callback can reuse the message bus buffer; retain the old session's event.
+            let event = *info;
+            if !crate::factory::end(serv, event.fd, c_int::from(event.ext_flags))
+                && serv.verified(event.fd).is_none()
+            {
+                callbacks.event(EventSlot::CleanupConnection, serv, &event);
+            }
         }
         Some(ServerEvent::Connect) => {
-            let fd = state
-                .session(info.fd)
-                .filter(|session| session.id() == info.fd)
-                .map(crate::records::Session::fd);
-            if let Some(fd) = fd
-                && state
-                    .tables_ref()
-                    .connection_at(fd)
-                    .is_some_and(|conn| conn.claim_connect(info.fd))
-            {
-                if info.len > 0 {
-                    payload.with(serv, |cert| {
-                        crate::records::store_session_cert(fd, info.fd, cert);
-                    });
+            if let Some(conn) = serv.verified(info.fd) {
+                let certificate = (info.len > 0).then(|| payload.with(serv, <[u8]>::to_vec));
+                let guard = conn.hold_slot();
+                let claimed = conn.current_session(info.fd) && conn.claim_connect(info.fd);
+                if claimed && let Some(certificate) = certificate {
+                    conn.store_client_cert(&certificate);
                 }
-                callbacks.event(EventSlot::Connect, serv, info);
+                drop(guard);
+                if claimed {
+                    callbacks.event(EventSlot::Connect, serv, info);
+                }
             }
         }
         Some(ServerEvent::BufferFull) => callbacks.event(EventSlot::BufferFull, serv, info),
@@ -219,6 +230,10 @@ fn accept(serv: view::Server<'_>, worker: Worker<'_>, info: &DataHead, payload: 
 /// the server closed it.
 fn received(serv: view::Server<'_>, info: &DataHead) -> Option<bool> {
     let conn = serv.state().connection(info.fd, Lookup::VerifiedTls)?;
+    let _guard = conn.hold_slot();
+    if !conn.current_session(info.fd) {
+        return None;
+    }
     if info.len > 0 {
         conn.recv_queued_bytes().fetch_sub(info.len, Relaxed);
     }
@@ -246,8 +261,13 @@ fn run_task(
 /// Frees the session's client certificate, if this worker stored it.
 fn free_client_cert(serv: view::Server<'_>, info: &DataHead) {
     if let Some(conn) = serv.state().connection(info.fd, Lookup::Verified) {
-        conn.free_client_cert();
+        let _guard = conn.hold_slot();
+        if conn.current_session(info.fd) {
+            conn.free_client_cert();
+            return;
+        }
     }
+    crate::Connection::free_retired_client_cert(info.fd);
 }
 
 /// `Server::finish_task(result)`: in process mode a result a callback or coroutine of
@@ -453,6 +473,7 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
                 serv.state(),
                 reactor.handle().id(),
                 |conn| {
+                    conn.set_recv_shutdown(true);
                     if readable(conn)
                         && let Some(sock) = conn.socket()
                     {
@@ -484,6 +505,7 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
             // Only reads stop; sends may still be in flight until the reactor is
             // destroyed.
             crate::reactor_thread::each_connection_on_reactor(serv.state(), me, |conn| {
+                conn.set_recv_shutdown(true);
                 if readable(conn)
                     && let Some(sock) = conn.socket()
                 {
@@ -826,3 +848,7 @@ fn set_cpu_affinity(config: &crate::ServerConfig, worker_id: u32) {
         Ok(()) => {}
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/modules/ports/close_claims.rs"]
+mod close_claims;

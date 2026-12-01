@@ -70,6 +70,8 @@ pub enum LogKind {
     SysError,
     /// `swoole_error`; it exits the process.
     Fatal,
+    /// A diagnostic trace, which does not set the last error.
+    Trace,
 }
 
 /// Whether `swoole_init` has run; Rust logs before it are dropped. `swoole_clean`
@@ -133,6 +135,19 @@ pub fn sys_error(origin: &CStr, message: fmt::Arguments<'_>) {
 /// `swoole_error` from `origin`; the process exits.
 pub fn error(origin: &CStr, message: fmt::Arguments<'_>) {
     emit(LogKind::Fatal, 0, 0, origin, message);
+}
+
+/// A diagnostic trace selected by the runtime trace mask, without changing the last error.
+pub fn trace(what: i64, origin: &CStr, message: fmt::Arguments<'_>) {
+    if crate::swr_v1_core_trace_flags() & what != 0 {
+        emit(
+            LogKind::Trace,
+            LogLevel::SW_LOG_TRACE as c_int,
+            0,
+            origin,
+            message,
+        );
+    }
 }
 
 /// `swoole_error_log(level, code, ...)` from `origin`.

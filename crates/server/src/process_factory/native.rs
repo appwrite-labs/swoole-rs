@@ -9,7 +9,6 @@ use swoole_rs_corebase::process::methods::{
     ExitStatus, kill_all_workers, set_worker_type, swoole_set_worker_id, swoole_set_worker_pid,
     worker_report_error,
 };
-use swoole_rs_corebase::process::pool::PIPE_MASTER;
 use swoole_rs_corebase::process::worker_record::{Worker, WorkerType};
 use swoole_rs_corebase::waits::wait_upstream::swoole_waitpid;
 
@@ -246,19 +245,6 @@ pub(crate) fn send(serv: view::Server<'_>, to: Pipe, send: &mut SendData) -> boo
                 return false;
             };
             send.send(bus.rust(), pipe)
-        }
-        Pipe::Close(id) => {
-            let Some(target) = serv.worker_record(id) else {
-                return false;
-            };
-            let head = swoole_rs_corebase::process::process_pool::head_view(send.info());
-            let sent = swoole_rs_corebase::process::methods::send_pipe_message(
-                crate::process_pool_native(),
-                target,
-                &head,
-                PIPE_MASTER,
-            );
-            sent.is_some_and(|sent| sent > 0)
         }
     }
 }
