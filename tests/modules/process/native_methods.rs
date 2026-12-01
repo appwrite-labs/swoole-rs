@@ -3,25 +3,39 @@ use crate::process::methods;
 use crate::process::process_pool::{IpcMode, Op, PoolRecord, PoolRef, Protocol};
 use crate::process::worker_record::WorkerType;
 
-fn socket_pool() -> PoolRecord {
-    let record = PoolRecord::empty();
-    record.ipc_mode.set(IpcMode::Socket);
-    record.ipc.set(super::pool_ipc_new(true));
-    record
+/// An `SW_IPC_SOCKET` pool whose IPC state (and listener) is freed when it drops,
+/// so a failed assertion's unwind reclaims it too (#6009).
+struct SocketPool(PoolRecord);
+
+impl SocketPool {
+    fn new() -> Self {
+        let record = PoolRecord::empty();
+        record.ipc_mode.set(IpcMode::Socket);
+        record.ipc.set(super::pool_ipc_new(true));
+        Self(record)
+    }
 }
 
-fn destroy_socket_pool(record: &PoolRecord) {
-    let ipc = record.ipc.replace(std::ptr::null_mut());
-    super::pool_ipc_free(*unsafe { Box::from_raw(ipc) }, drop);
+impl Drop for SocketPool {
+    fn drop(&mut self) {
+        let ipc = self.0.ipc.replace(std::ptr::null_mut());
+        if !ipc.is_null() {
+            super::pool_ipc_free(*unsafe { Box::from_raw(ipc) }, drop);
+        }
+    }
 }
+
+/// Port 0, the kernel's choice: the gates run these suites concurrently, and a fixed
+/// port one of them holds would fail the other's first listen (#6009).
+const ANY_PORT: core::ffi::c_int = 0;
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri has no Unix sockets")]
 fn failed_unix_listen_can_retry() {
     let mut template = *b"/tmp/swoole-process-pool-listen-XXXXXX\0";
     let file = crate::ossupport::TempFile::create(&mut template).unwrap();
-    let mut record = socket_pool();
-    let pool = PoolRef::from(&mut record);
+    let mut socket_pool = SocketPool::new();
+    let pool = PoolRef::from(&mut socket_pool.0);
     assert!(!methods::listen_unix(pool, file.path(), 128));
     assert!(pool.ipc_listener().is_none());
     assert!(
@@ -32,16 +46,19 @@ fn failed_unix_listen_can_retry() {
     assert!(crate::sys::access(file.path(), libc::F_OK).is_ok());
     assert!(crate::sys::unlink(file.path()).is_ok());
     assert!(methods::listen_unix(pool, file.path(), 128));
-    destroy_socket_pool(&record);
+    drop(socket_pool);
     assert!(crate::sys::access(file.path(), libc::F_OK).is_err());
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri has no TCP sockets")]
 fn listen_only_once() {
-    let mut record = socket_pool();
-    let pool = PoolRef::from(&mut record);
-    let port = 9501 + 132;
+    // The refusal's code reaches last_error only through the log, which a test
+    // binary turns on itself; don't depend on an earlier test having done it.
+    crate::log::capture::install();
+    let mut socket_pool = SocketPool::new();
+    let pool = PoolRef::from(&mut socket_pool.0);
+    let port = ANY_PORT;
     assert!(methods::listen_socket(pool, 1, c"127.0.0.1", port, 128));
     let listener = pool.ipc_listener().unwrap();
     let address = pool
@@ -52,7 +69,8 @@ fn listen_only_once() {
         pool,
         1,
         c"127.0.0.1",
-        port + 1,
+        // Upstream's next port: refused before any bind, so it never collides.
+        9501 + 133,
         128
     ));
     assert_eq!(crate::log::last_error(), 509);
@@ -66,7 +84,6 @@ fn listen_only_once() {
         assert_eq!(kept.1, port);
     });
     drop(listener);
-    destroy_socket_pool(&record);
 }
 
 #[test]
@@ -83,15 +100,15 @@ fn tcp_listener_destroy_does_not_unlink_address() {
     let cwd = std::env::current_dir().unwrap();
     assert!(crate::sys::chdir(directory).is_ok());
     std::fs::write("127.0.0.1", b"").unwrap();
-    let mut record = socket_pool();
+    let mut socket_pool = SocketPool::new();
     assert!(methods::listen_socket(
-        PoolRef::from(&mut record),
+        PoolRef::from(&mut socket_pool.0),
         1,
         c"127.0.0.1",
-        9501 + 160,
+        ANY_PORT,
         128
     ));
-    destroy_socket_pool(&record);
+    drop(socket_pool);
     assert!(std::path::Path::new("127.0.0.1").exists());
     std::fs::remove_file("127.0.0.1").unwrap();
     std::env::set_current_dir(cwd).unwrap();
