@@ -219,12 +219,14 @@ mod tests {
         connections[2].server_fd.set(1);
         let mut sessions: Vec<SessionRecord> = (0..3)
             .map(|id| SessionRecord {
-                id: core::cell::Cell::new(id),
-                fd: core::cell::Cell::new(0),
-                reactor_bits: core::cell::Cell::new(0),
+                id: core::sync::atomic::AtomicI64::new(id),
+                fd: core::sync::atomic::AtomicI32::new(0),
+                reactor_bits: core::sync::atomic::AtomicU32::new(0),
             })
             .collect();
-        sessions[1].fd.set(2);
+        sessions[1]
+            .fd
+            .store(2, core::sync::atomic::Ordering::Relaxed);
         let mut server = TestServer::new();
         server.config_mut().gs = crate::table::Table::calloc(1);
         let tables = server.tables_mut();

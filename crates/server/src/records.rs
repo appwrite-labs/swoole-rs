@@ -2,7 +2,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use swoole_rs_corebase::constants::SocketTypeCode;
@@ -19,10 +19,13 @@ pub(crate) type ResultWords =
     [AtomicU32; swoole_rs_corebase::constants::SW_IPC_MAX_SIZE as usize / 4];
 
 /// A shared session-table slot; reactor bits preserve the native reserved bits.
+/// Closing and reusing a slot overlaps lookups on other threads, so every field
+/// is atomic. The descriptor publishes the identity and reactor bits; verified
+/// lookups still validate the connection's identity and active state.
 pub struct SessionRecord {
-    pub id: Cell<libc::c_long>,
-    pub fd: Cell<c_int>,
-    pub reactor_bits: Cell<u32>,
+    pub id: AtomicI64,
+    pub fd: AtomicI32,
+    pub reactor_bits: AtomicU32,
 }
 
 // The status was a `#[repr(u8)]` enum in a `Cell`; its atomic keeps the record's layout.
@@ -338,7 +341,7 @@ impl<T> Slot<'_, T> {
     }
 }
 
-/// A getter and a setter for a cell field, or a getter for an atomic one.
+/// A getter and a setter for a cell or atomic field, or a reference to an atomic.
 macro_rules! field {
     (@[$($vis:tt)*] $get:ident = $field:ident, $set:ident: $ty:ty) => {
         #[must_use]
@@ -355,6 +358,16 @@ macro_rules! field {
     };
     ($field:ident, $set:ident: $ty:ty) => {
         field!(@[pub] $field = $field, $set: $ty);
+    };
+    (atomic $field:ident, $set:ident: $ty:ty, $load:ident, $store:ident) => {
+        #[must_use]
+        pub fn $field(self) -> $ty {
+            self.record.$field.load($load)
+        }
+
+        pub fn $set(self, value: $ty) {
+            self.record.$field.store(value, $store);
+        }
     };
     (atomic $field:ident: $ty:ty) => {
         #[must_use]
@@ -460,9 +473,9 @@ impl Open<'_> {
 }
 
 impl Session<'_> {
-    field!(id, set_id: libc::c_long);
-    field!(fd, set_fd: c_int);
-    field!(reactor_bits, set_reactor_bits: u32);
+    field!(atomic id, set_id: libc::c_long, Relaxed, Relaxed);
+    field!(atomic fd, set_fd: c_int, Acquire, Release);
+    field!(atomic reactor_bits, set_reactor_bits: u32, Relaxed, Relaxed);
 }
 
 /// A read on `own` frees its HTTP request (dispatched, or its connection closed):
@@ -1009,8 +1022,9 @@ impl crate::ServerState {
         ) {
             // Session ids are positive; a negative key names no session.
             let session = self.session(key)?;
+            let fd = session.fd();
             session_id = session.id();
-            session.fd()
+            fd
         } else {
             // Native's parameter is int for fd-based lookups; preserve its low bits.
             c_int::from_ne_bytes(
@@ -1164,26 +1178,61 @@ pub(crate) mod tests {
         let mut server = TestServer::new();
         let mut sessions: Vec<_> = (0..1_048_576)
             .map(|id| SessionRecord {
-                id: Cell::new(id),
-                fd: Cell::new(23),
-                reactor_bits: Cell::new(0x5a12_3402),
+                id: core::sync::atomic::AtomicI64::new(id),
+                fd: core::sync::atomic::AtomicI32::new(23),
+                reactor_bits: core::sync::atomic::AtomicU32::new(0x5a12_3402),
             })
             .collect();
-        sessions[0].reactor_bits.set(0x5a12_3401);
-        sessions[1_048_575].reactor_bits.set(0x5a12_3401);
+        sessions[0]
+            .reactor_bits
+            .store(0x5a12_3401, core::sync::atomic::Ordering::Relaxed);
+        sessions[1_048_575]
+            .reactor_bits
+            .store(0x5a12_3401, core::sync::atomic::Ordering::Relaxed);
         *server.tables_mut().session_list_mut() = naming(&mut sessions);
         server.state().retire_sessions(257);
-        assert!(sessions.iter().all(|slot| slot.fd.get() == 23));
+        assert!(sessions.iter().all(|slot| slot.fd.load(Relaxed) == 23));
         server.state().retire_sessions(1);
         for (index, slot) in sessions.iter().enumerate() {
             let edge = index == 0 || index == 1_048_575;
-            assert_eq!(slot.id.get(), i64::try_from(index).unwrap());
+            assert_eq!(slot.id.load(Relaxed), i64::try_from(index).unwrap());
             assert_eq!(
-                slot.reactor_bits.get(),
+                slot.reactor_bits.load(Relaxed),
                 if edge { 0x5a12_3401 } else { 0x5a12_3402 }
             );
-            assert_eq!(slot.fd.get(), if edge { 0 } else { 23 });
+            assert_eq!(slot.fd.load(Relaxed), if edge { 0 } else { 23 });
         }
+    }
+
+    #[test]
+    fn sessions_can_retire_while_another_thread_resolves_them() {
+        let record = SessionRecord {
+            id: AtomicI64::new(1),
+            fd: AtomicI32::new(23),
+            reactor_bits: AtomicU32::new(7),
+        };
+        let session = Session::from(&record);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for id in 2..10_000 {
+                    session.set_fd(0);
+                    session.set_id(id);
+                    session.set_reactor_bits(7);
+                    session.set_fd(23);
+                }
+                session.set_fd(0);
+            });
+            start.wait();
+            for _ in 0..10_000 {
+                assert!(matches!(session.fd(), 0 | 23));
+                assert!((1..10_000).contains(&session.id()));
+                assert_eq!(session.reactor_bits(), 7);
+            }
+        });
+        assert_eq!(session.fd(), 0);
+        assert_eq!(session.id(), 9_999);
     }
 
     #[test]
@@ -1191,14 +1240,14 @@ pub(crate) mod tests {
         let mut server = TestServer::new();
         let mut sessions = [
             SessionRecord {
-                id: Cell::new(0),
-                fd: Cell::new(0),
-                reactor_bits: Cell::new(0),
+                id: core::sync::atomic::AtomicI64::new(0),
+                fd: core::sync::atomic::AtomicI32::new(0),
+                reactor_bits: core::sync::atomic::AtomicU32::new(0),
             },
             SessionRecord {
-                id: Cell::new(1),
-                fd: Cell::new(2),
-                reactor_bits: Cell::new(7),
+                id: core::sync::atomic::AtomicI64::new(1),
+                fd: core::sync::atomic::AtomicI32::new(2),
+                reactor_bits: core::sync::atomic::AtomicU32::new(7),
             },
         ];
         let mut connections: [ConnectionRecord; 3] = Default::default();
@@ -1321,10 +1370,10 @@ pub(crate) mod tests {
         tables.map_connections(connections());
         tables.map_sessions(sessions());
         slot.fd.set(7);
-        session.fd.set(9);
+        session.fd.store(9, Relaxed);
         assert_eq!(tables.connections()[1].fd.get(), 7, "the first list stays");
         assert_eq!(
-            tables.session_slot(1).unwrap().fd.get(),
+            tables.session_slot(1).unwrap().fd.load(Relaxed),
             9,
             "so do the sessions"
         );
