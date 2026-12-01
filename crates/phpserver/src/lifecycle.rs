@@ -1369,13 +1369,23 @@ fn before_start(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), 
         bailout.defer();
         return Err(Stop);
     }
+    if !swoole_rs_phpswoole::setting_ok() {
+        return Err(Stop);
+    }
     if !swoole_rs_phpswoole::enable_library() {
         return Ok(());
     }
     let zserv = crate::dispatch::zserv();
+    let name = Owned::string(ZString::new(br"\Swoole\Server\Helper::onBeforeStart"));
+    let retval = Owned::default();
     let called =
-        swoole_rs_zend::host::named_call(br"\Swoole\Server\Helper::onBeforeStart", &[&zserv]);
-    trapped(called.is_err())
+        swoole_rs_zend::host::user_call(&name, swoole_rs_zend::Zvals::one(&zserv), &retval);
+    drop(retval);
+    drop(name);
+    trapped(called.is_err())?;
+    (matches!(called, Ok(0)) && swoole_rs_phpswoole::setting_ok())
+        .then_some(())
+        .ok_or(Stop)
 }
 
 fn start(call: &Call) {

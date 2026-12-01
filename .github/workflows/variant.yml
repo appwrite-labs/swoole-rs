@@ -163,6 +163,12 @@ jobs:
       - name: Run and gate PHPTs
         run: corpus/upstream/families.sh "target/phpt/$VARIANT" target/phpt/upstream.so target/phpt/cargo.so $FAMILIES $RUN
       - if: inputs.variant == 'zts'
+        name: Thread server startup failures
+        run: >
+          python3 -m pytest -q tests/modules/ports/test_thread_startup.py
+          --basetemp target/phpt/zts/startup-failures --php "$PHP"
+          --engine cargo=target/phpt/cargo.so
+      - if: inputs.variant == 'zts'
         name: Thread server exit lifecycle companion
         run: >
           python3 tests/modules/integration/server_exit.py --checkout "$PWD" --source target/upstream/src

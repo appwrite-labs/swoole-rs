@@ -13,7 +13,7 @@ use swoole_rs_server::Mode;
 use swoole_rs_server::thread_mode::set_worker_thread_start;
 use swoole_rs_server::{SharedServer, view};
 use swoole_rs_zend::{
-    Key, Owned, OwnedArray, Value,
+    Key, OwnedArray, Value,
     bailout::{self, Bailout},
 };
 
@@ -105,15 +105,19 @@ fn run_worker(object: ServerObject<'_>, serv: view::Server<'_>) -> Result<(), Ba
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let text = text.as_deref().unwrap_or_default();
-    // `$this->setting`, which upstream releases and unserializes in place: it is
-    // released first, and nothing is written once the unserialize bailed out.
-    Props::own(object).set(c"setting", &Owned::null());
-    let (setting, bailed) = swoole_rs_phpswoole::unserialize(text);
+    let (setting, restored, bailed) =
+        swoole_rs_phpswoole::unserialize_from(c"php_swoole_unserialize", text);
     bailed?;
+    let Some(options) = setting
+        .array()
+        .filter(|_| restored && swoole_rs_phpswoole::setting_ok())
+    else {
+        swoole_rs_phpswoole::invalid_setting(c"failed to restore worker settings");
+        return bailout::outcome(());
+    };
     Props::own(object).set(c"setting", &setting);
     // The coroutine options are thread-local: each worker thread sets them once.
-    if let Some(options) = setting.array()
-        && !swoole_rs_phpcoroutines::set_coroutine_option(options)
+    if !swoole_rs_phpcoroutines::set_coroutine_option(options) || !swoole_rs_phpswoole::setting_ok()
     {
         return bailout::outcome(());
     }
@@ -241,8 +245,11 @@ pub(crate) fn copy_setting(setting: &Value) -> Result<(), Bailout> {
     let copy = copy.into_owned();
     let (serialized, bailed) = swoole_rs_phpswoole::serialize(&copy);
     drop(copy);
-    set_setting(serialized.map(Arc::from));
-    bailed
+    bailed?;
+    if let Some(serialized) = serialized {
+        set_setting(Some(Arc::from(serialized)));
+    }
+    Ok(())
 }
 
 /// Before the Server is deleted: the serialized settings go.

@@ -57,8 +57,11 @@ pub(crate) fn start_reactor_processes(serv: view::Server<'_>) -> bool {
     }
     let started = if serv.is_single_worker() {
         let worker = crate::shared::ServerShared::of(serv).event_pool().worker(0);
-        serv.enter_worker(worker);
-        worker.is_some_and(|worker| main_loop(serv, worker))
+        worker.is_some_and(|worker| {
+            swoole_rs_corebase::process::worker_globals::with_worker(worker, || {
+                main_loop(serv, worker)
+            })
+        })
     } else {
         hybrid().step(serv, Step::StartManager)
     };
@@ -446,3 +449,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/lifecycle.rs"]
+mod lifecycle_tests;

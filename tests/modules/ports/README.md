@@ -106,3 +106,15 @@ the loaded production extension through PHP's official runner. Candidate loops
 require the selected extension to pass every case; integrate/compare loops run
 both native and selected engines. Missing SSL support remains a failure of this
 required gate, never a passing capability exclusion.
+
+- `test_thread_startup.py` (ZTS variant) injects a throwing `__serialize` and a
+  delayed `listen()` failure, checking the original exception and absence of
+  worker bootstrap side effects. It also checks a throwing `__unserialize`
+  preserves the worker's settings and a library helper's exception stays catchable. It requires a real thread-enabled PHP build.
+- Server unit tests `single_worker_restores_its_caller_on_success_and_failure`
+  and `master_thread_by_mode` cover BASE caller restoration after success and
+  setup/wait failures, and manager publication after successful master setup.
+  These are Rust regressions for the v6.3.0 lifecycle changes, not GoogleTest ports.
+- The unchanged `swoole_http2_server/header_block_send_failure.phpt` also covers
+  response teardown after a BASE server returns to its enclosing Process worker:
+  late response accounting must not access the released server.
