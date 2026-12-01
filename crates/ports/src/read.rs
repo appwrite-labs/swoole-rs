@@ -435,9 +435,9 @@ fn head(n: &mut impl Connection) -> Option<Step> {
 /// A request head still incomplete after a read: `then`, or a close once it is
 /// [`late`]. Its first incomplete read starts the clock.
 fn incomplete(n: &mut impl Connection, then: Step) -> Step {
-    if n.request().head_since == 0.0 {
+    if n.request().head_since().is_none() {
         let now = n.now();
-        n.request().head_since = now;
+        n.request().start_head(now);
     } else if late(n) {
         log(n, Log::HeadTimeout);
         return Step::Close;
@@ -448,10 +448,9 @@ fn incomplete(n: &mut impl Connection, then: Step) -> Step {
 /// Whether this read comes longer than `http_header_timeout` after the head's first
 /// incomplete read (#5931); a head that arrived whole has none.
 fn late(n: &mut impl Connection) -> bool {
-    let since = n.request().head_since;
-    if since == 0.0 {
+    let Some(since) = n.request().head_since() else {
         return false;
-    }
+    };
     let timeout = n.header_timeout();
     timeout > 0.0 && n.now() - since > timeout
 }
