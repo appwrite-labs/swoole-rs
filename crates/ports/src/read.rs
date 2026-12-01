@@ -391,6 +391,11 @@ fn head(n: &mut impl Connection) -> Option<Step> {
         }
         return Some(incomplete(n, Step::Receive));
     }
+    if !n.request().header_parsed && late(n) {
+        // The whole head must arrive in time, the read that completes it too.
+        log(n, Log::HeadTimeout);
+        return Some(Step::Close);
+    }
     if !n.request().header_parsed {
         n.parse(|r, b| r.parse_header_info(b.view()));
         if n.request().excepted {
@@ -427,18 +432,28 @@ fn head(n: &mut impl Connection) -> Option<Step> {
     None
 }
 
-/// A request head still incomplete after a read: `then`, or a close once it has taken
-/// longer than `http_header_timeout` since its first incomplete read (#5931).
+/// A request head still incomplete after a read: `then`, or a close once it is
+/// [`late`]. Its first incomplete read starts the clock.
 fn incomplete(n: &mut impl Connection, then: Step) -> Step {
-    let (now, timeout) = (n.now(), n.header_timeout());
-    let request = n.request();
-    if request.head_since == 0.0 {
-        request.head_since = now;
-    } else if timeout > 0.0 && now - request.head_since > timeout {
+    if n.request().head_since == 0.0 {
+        let now = n.now();
+        n.request().head_since = now;
+    } else if late(n) {
         log(n, Log::HeadTimeout);
         return Step::Close;
     }
     then
+}
+
+/// Whether this read comes longer than `http_header_timeout` after the head's first
+/// incomplete read (#5931); a head that arrived whole has none.
+fn late(n: &mut impl Connection) -> bool {
+    let since = n.request().head_since;
+    if since == 0.0 {
+        return false;
+    }
+    let timeout = n.header_timeout();
+    timeout > 0.0 && n.now() - since > timeout
 }
 
 fn preface(n: &mut impl Connection) -> Step {
@@ -933,13 +948,20 @@ pub(crate) mod tests {
                 .any(|(_, _, m)| m.contains("http_header_timeout(5)")),
             "{logs:?}"
         );
-        // A head completed on a later read is dispatched whatever the time.
-        let mut f = fake(&[b"GET / HTTP/1.1\r\n"]);
-        run(Readable::Http, &mut f);
-        f.now = 200.0;
-        f.incoming.insert(0, b"\r\n".to_vec());
-        run(Readable::Http, &mut f);
-        assert_eq!(f.dispatched.len(), 1, "dispatched");
+        // A head completed on a later read is dispatched in time, and closed past it.
+        for (now, dispatched) in [(104.0, 1), (105.5, 0)] {
+            let mut f = fake(&[b"GET / HTTP/1.1\r\n"]);
+            run(Readable::Http, &mut f);
+            f.now = now;
+            f.incoming.insert(0, b"\r\n".to_vec());
+            run(Readable::Http, &mut f);
+            assert_eq!(f.dispatched.len(), dispatched, "at {now}");
+            assert_eq!(
+                f.effects.contains(&Effect::Close),
+                dispatched == 0,
+                "at {now}"
+            );
+        }
     }
 
     include!("../../../tests/modules/ports/upload_dispatch.rs");
