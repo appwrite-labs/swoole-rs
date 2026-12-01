@@ -118,3 +118,19 @@ required gate, never a passing capability exclusion.
 - The unchanged `swoole_http2_server/header_block_send_failure.phpt` also covers
   response teardown after a BASE server returns to its enclosing Process worker:
   late response accounting must not access the released server.
+
+`core-tests/src/server/connection_state.cpp`'s
+`ConnectionState.dtls_read_without_a_session_retires_the_connection` is
+`server::conn_io::tests::dtls_read_without_a_session_retires_the_connection`:
+the published TCP transport is switched to a DTLS port without a DTLS session,
+the installed read handler succeeds, and the session lookup is empty afterward.
+
+The receive-state regressions also cover TLS Connect callbacks that close,
+pause, resume or reenter reads, preserving pending WRITE interest while delayed;
+DTLS empty/retry reads versus terminal errors; and length callbacks returning
+malformed, zero, valid or oversized lengths after closing their connection.
+`lifetimes/length_callback_close.php` exercises those length results through PHP
+in the existing `ports-lifetimes` gate, expecting one close and no receives.
+`lifetimes/tls_connect_receive.php` completes real TLS handshakes and checks
+immediate confirm, Connect-triggered close, and pause followed by timer resume.
+It generates a temporary self-signed certificate and removes it after shutdown.

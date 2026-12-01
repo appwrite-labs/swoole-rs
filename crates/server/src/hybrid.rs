@@ -137,9 +137,13 @@ pub(crate) trait Hybrid: Sync {
     /// `factory_->dispatch(send)`.
     fn factory_dispatch(&self, serv: Server<'_>, send: &mut crate::base_factory::SendData) -> bool;
 
-    /// A DTLS port's read: `sock`'s next datagram to the session on `fd`; whether its
-    /// pending handshake failed.
-    fn dtls_read(&self, port: &PortConfig, sock: Socket<'_>, fd: c_int) -> bool;
+    /// A DTLS port's read: the next datagram and its listener disposition.
+    fn dtls_read(
+        &self,
+        port: &PortConfig,
+        sock: Socket<'_>,
+        fd: c_int,
+    ) -> swoole_rs_corebase::tls::DtlsRead;
 
     /// Base mode's message bus takes `send`, then this worker accepts the event.
     fn base_pass(&self, serv: Server<'_>, send: &crate::base_factory::SendData);
@@ -258,6 +262,7 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        pub(crate) static DTLS_READ: core::cell::Cell<Option<swoole_rs_corebase::tls::DtlsRead>> = const { core::cell::Cell::new(None) };
         pub(crate) static BASE_PAYLOAD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         pub(crate) static FAIL_NOTIFY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
@@ -423,9 +428,16 @@ pub(crate) mod tests {
             FAILING.get() != Some(step)
         }
 
-        /// A failed handshake.
-        fn dtls_read(&self, _: &PortConfig, _: Socket<'_>, fd: c_int) -> bool {
-            hear(Call::DtlsRead(fd))
+        fn dtls_read(
+            &self,
+            _: &PortConfig,
+            sock: Socket<'_>,
+            fd: c_int,
+        ) -> swoole_rs_corebase::tls::DtlsRead {
+            hear(Call::DtlsRead(fd));
+            DTLS_READ
+                .take()
+                .unwrap_or_else(|| crate::dtls::on_read(sock))
         }
 
         fn factory_finish(&self, _: Server<'_>, send: &mut crate::base_factory::SendData) -> bool {

@@ -344,7 +344,8 @@ pub(crate) fn incoming(
         return reactor.add(sock, Events::READ);
     }
     // Delayed receive waits for the resume command.
-    if !serv.config().enable_delay_receive.get() && !reactor.add(sock, Events::READ) {
+    conn.set_recv_paused(serv.config().enable_delay_receive.get());
+    if !conn.recv_paused() && !reactor.add(sock, Events::READ) {
         return false;
     }
     if serv.has_callback(crate::callbacks::CallbackKind::Connect)

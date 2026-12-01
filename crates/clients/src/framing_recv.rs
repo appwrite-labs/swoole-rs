@@ -41,6 +41,8 @@ pub trait Source: Copy {
 
 /// How a length receive measures and hands on each package.
 pub trait Packages {
+    /// False only for a built-in parser that cannot call user code.
+    const LENGTH_CAN_CLOSE: bool = true;
     /// The fixed length header size, or `None` to ask the protocol's callbacks.
     const HEAD: Option<u32>;
     fn dynamic_header(&self, _: &Protocol) -> Option<u8> {
@@ -49,7 +51,7 @@ pub trait Packages {
     /// `get_package_length` over the buffered `bytes`: `None` for malformed bytes,
     /// `Some(0)` while the header is incomplete. The protocol's, `None` without one.
     #[inline(always)]
-    fn length(&self, r: &Recv<'_, impl Source>, bytes: &[u8]) -> Option<usize> {
+    fn length(&self, r: &Recv<'_, impl Source>, bytes: &[u8], flags: &mut u32) -> Option<usize> {
         let mut pl = PacketLength::new(bytes);
         // A copy: the callback may run PHP that rewrites the protocol.
         let protocol = r.owner.protocol();
@@ -59,7 +61,9 @@ pub trait Packages {
         if std::ptr::fn_addr_eq(get, default) {
             return default_length_func(&protocol, header, None, &mut pl);
         }
-        get(&protocol, header, r.owner.length_owner(), &mut pl)
+        let length = get(&protocol, header, r.owner.length_owner(), &mut pl);
+        *flags = r.socket.read(|s| s.framing_flags(|| self.paused()));
+        length
     }
     /// `onPackage` over a whole package; whether it succeeded. No reference to the
     /// protocol is held across it: the callback may run PHP that rewrites it.
@@ -144,6 +148,7 @@ fn proto_error(socket: Socket<'_>, code: ErrorCode, origin: &CStr, message: &str
 }
 
 impl<S: Source, K: Packages> Effects for With<'_, S, K> {
+    const LENGTH_CAN_CLOSE: bool = K::LENGTH_CAN_CLOSE;
     #[inline(always)]
     fn admits(&mut self, size: usize) -> bool {
         self.0.owner.admits_growth(self.0.socket, size)
@@ -168,16 +173,19 @@ impl<S: Source, K: Packages> Effects for With<'_, S, K> {
         self.refresh(flags);
         received
     }
-    /// A length leaves the socket as it was; only a failed one refreshes `flags`.
+    /// Custom length callbacks refresh the socket state; built-in lengths cannot close it.
     #[inline(always)]
     fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize> {
         self.apply_wait(*flags);
-        let length = self
-            .2
-            .length(&self.0, self.3.view().get(from..).unwrap_or_default());
+        let length = self.2.length(
+            &self.0,
+            self.3.view().get(from..).unwrap_or_default(),
+            flags,
+        );
         if length.is_none() {
             self.refresh(flags);
         }
+        self.1 = *flags & FLAG_WAIT != 0;
         length
     }
     #[inline(always)]

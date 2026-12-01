@@ -9,7 +9,8 @@ use swoole_rs_corebase::net_types::SocketAddress;
 use swoole_rs_corebase::reactor::socket_upstream::make_typed;
 use swoole_rs_corebase::reactor::{Heap, Socket};
 use swoole_rs_corebase::tls::{
-    DtlsSession, dtls_open, dtls_session_listen, dtls_session_receive, swr_v1_tls_dtls_append,
+    DtlsRead, DtlsSession, dtls_open, dtls_session_listen, dtls_session_receive,
+    swr_v1_tls_dtls_append,
 };
 use swoole_rs_corebase::{DataHead, log};
 
@@ -192,17 +193,22 @@ pub(crate) fn on_packet(
     true
 }
 
-/// `ReactorThread_onRead` on a DTLS port: the next datagram on `sock` goes to its
-/// session; whether a pending handshake failed (as it does without a session).
-pub(crate) fn on_read(sock: Socket<'_>) -> bool {
+/// `ReactorThread_onRead` on a DTLS port: queue a datagram before advancing its listener.
+pub(crate) fn on_read(sock: Socket<'_>) -> DtlsRead {
     let size = usize::try_from(SW_BUFFER_SIZE_UDP).unwrap_or(0);
     let Some(held) = swoole_rs_corebase::tls::Ssl::of(sock) else {
-        return true;
+        return DtlsRead::Abort;
     };
     let Some(session) = DtlsSession::of(held.get()) else {
-        return true;
+        return DtlsRead::Abort;
     };
-    // A `dtls::Buffer` of the socket's next datagram, which the session queues.
-    appended(dtls_session_receive(session, sock.fd(), size));
-    !session.listened() && !dtls_session_listen(sock)
+    let received = dtls_session_receive(session, sock.fd(), size);
+    if received != DtlsRead::Continue {
+        return received;
+    }
+    if !session.listened() && !dtls_session_listen(sock) {
+        DtlsRead::Abort
+    } else {
+        DtlsRead::Continue
+    }
 }

@@ -550,9 +550,10 @@ pub mod exports {
     pub(crate) struct Frames<'a>(pub(crate) Session<'a>, pub(crate) Open<'a>);
 
     impl Packages for Frames<'_> {
+        const LENGTH_CAN_CLOSE: bool = false;
         const HEAD: Option<u32> = Some(WEBSOCKET_FRAME_HEADER_SIZE as u32);
         #[inline(always)]
-        fn length(&self, _: &Recv<'_, impl Source>, bytes: &[u8]) -> Option<usize> {
+        fn length(&self, _: &Recv<'_, impl Source>, bytes: &[u8], _: &mut u32) -> Option<usize> {
             match swoole_rs_websocket::frame_length(bytes) {
                 // A frame longer than `ssize_t` holds is malformed.
                 Ok(frame) => isize::try_from(frame.total).ok().map(isize::cast_unsigned),

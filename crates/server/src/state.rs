@@ -721,6 +721,13 @@ pub(crate) mod tests {
             &self.state
         }
 
+        pub(crate) fn port_mut(&mut self, index: usize) -> &mut PortConfig {
+            let (chunk, at) = Ports::slot(index);
+            self.state_mut().ports.chunks[chunk].get_mut().unwrap()[at]
+                .get_mut()
+                .unwrap()
+        }
+
         pub(crate) fn config_mut(&mut self) -> &mut crate::config::ServerConfig {
             self.state_mut().config_mut()
         }
