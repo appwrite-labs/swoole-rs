@@ -134,6 +134,21 @@ pub(crate) fn ops() -> &'static Ops {
     &NATIVE
 }
 
+/// A socket timeout's timer milliseconds: at least `SW_TIMER_MIN_SEC`, rounded up
+/// (#5930). The timer counts whole milliseconds from a truncated now, so upstream's
+/// truncated `sec2msec` could end a wait up to 2 ms before its timeout, and a
+/// `TimeoutController` would still see time left; rounded up, it ends less than
+/// `SW_TIMER_MIN_SEC` early. A picosecond of slack keeps float error (0.3 s reads
+/// as 300.00000000000006 ms) from adding a whole millisecond.
+fn timeout_msec(timeout: f64) -> c_long {
+    use swoole_rs_corebase::CCast;
+    let ms = timeout.max(swoole_rs_corebase::timer::MIN_SEC) * 1000.0 - 1e-9;
+    // A float's cast truncates and saturates; one more when that dropped a fraction.
+    let whole = ms.c_cast::<u64>();
+    let up = whole.saturating_add(u64::from(whole.c_cast::<f64>() < ms));
+    c_long::try_from(up).unwrap_or(c_long::MAX)
+}
+
 mod native {
     use super::Host;
     use crate::co_socket::Co;
@@ -156,7 +171,7 @@ mod native {
     /// The record's wait deletes its timer before the record goes.
     fn timer_add(socket: Co, timeout: f64, write: bool) -> Option<swoole_rs_corebase::timer::Held> {
         let event = if write { Events::WRITE } else { Events::READ };
-        swoole_rs_corebase::timer::add_fn_sec(timeout, false, move || {
+        swoole_rs_corebase::timer::add_fn(super::timeout_msec(timeout), false, move || {
             super::timer_fired(socket, event);
         })
     }
@@ -762,6 +777,23 @@ mod tests {
             WaitTimer::Armed(_) => 1,
             WaitTimer::Unbounded => 2,
         }
+    }
+
+    #[test]
+    fn socket_timeouts_round_up_to_the_millisecond() {
+        for (timeout, ms) in [
+            (0.5, 500),
+            (0.3, 300),
+            (0.4997, 500),
+            (0.499_001, 500),
+            (0.300_000_4, 301),
+            (1.5, 1500),
+            (0.0001, 1),
+            (f64::NAN, 1),
+        ] {
+            assert_eq!(timeout_msec(timeout), ms, "{timeout}");
+        }
+        assert_eq!(timeout_msec(f64::INFINITY), c_long::MAX);
     }
 
     /// The ordered gate's former scenarios 931..1003: upstream's `TimerController`
