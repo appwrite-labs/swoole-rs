@@ -80,6 +80,7 @@ def prepare(composer):
                          add_attributes, source, flags=re.S)
         if updated != source:
             path.write_text(updated)
+    prepare_nacos_fixture()
     shutil.copy2(HERE / 'composer.json', SOURCE / COMPOSER)
     shutil.copy2(HERE / 'composer.lock', SOURCE / COMPOSER.replace('.json', '.lock'))
     # Swoole and phpredis need not be loaded in the PHP that runs Composer.
@@ -89,6 +90,25 @@ def prepare(composer):
     config = (SOURCE / 'phpunit.xml.dist').read_text().replace('<extension class=', '<bootstrap class=')
     (SOURCE / 'phpunit.xml').write_text(config)
     subprocess.run(['vendor/bin/phpunit', '--migrate-configuration'], cwd=SOURCE, check=True)
+
+
+def prepare_nacos_fixture():
+    """Wait for Nacos' asynchronous index before the original single resolver read."""
+    path = SOURCE / 'tests/unit/NameResolverTest.php'
+    source = path.read_text()
+    marker = 'swoole_tests_wait_for_nacos'
+    anchor = '        $this->assertTrue($ns->join($service_name, $ip, $port));\n'
+    if marker not in source:
+        if source.count(anchor) != 1:
+            raise RuntimeError('NameResolverTest registration changed; review the Nacos readiness fixture')
+        source = source.replace(anchor, anchor + '''
+        if ($ns instanceof NameResolver\\Nacos) {
+            require_once __DIR__ . '/../../nacos-ready.php';
+            \\swoole_tests_wait_for_nacos(NACOS_SERVER_URL, 'swoole_service_' . $service_name, $ip, $port);
+        }
+''')
+        path.write_text(source)
+    shutil.copy2(HERE / 'nacos-ready.php', SOURCE / 'nacos-ready.php')
 
 
 def junit(path):

@@ -109,6 +109,14 @@ A test passing on the first engine and failing on another fails the run.
 `composer.json` is the library's `composer-embedded.json` with PHP pinned to the
 runners' 8.3, so `composer.lock` resolves the same everywhere.
 
+Preparation also adds a Nacos registration-readiness fixture to `NameResolverTest`.
+Nacos 2.5.4 acknowledges registration before its asynchronous service index becomes
+visible, so an immediate read can return an empty list on either engine (#5965).
+The fixture checks the HTTP API for the registered healthy endpoint for at most
+three seconds; HTTP and malformed-response errors fail immediately. It does not
+retry the resolver: the original `getCluster()` call and every assertion still
+run once, unchanged, after the backing service is ready.
+
 Prepare the Hyperf application before running project 12:
 `python3 corpus/thirdparty/hyperf.py --prepare`. Source and Composer dependency
 identities are pinned; runtime tests do not resolve dependencies. Project 11
