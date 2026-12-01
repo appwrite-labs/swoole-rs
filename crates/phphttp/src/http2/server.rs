@@ -1080,6 +1080,15 @@ pub(crate) fn finish_file(ctx: Ctx, trailer: bool, error: bool, deadline: Deadli
 
 // --- receiving ---
 
+/// A connection past its memory budget before its session could be made: it is
+/// told why (GOAWAY `ENHANCE_YOUR_CALM`), and goes. Written straight to the
+/// connection: with no session, a coroutine socket has no writer to queue it on.
+pub(crate) fn refuse_session(ctx: Ctx) {
+    let calm = swoole_rs_http2::error_code::ENHANCE_YOUR_CALM;
+    _ = ctx.send(&goaway_frame(0, calm, b"memory budget"));
+    close(ctx);
+}
+
 /// `swoole_http2_server_onReceive`: an async server's data on an HTTP/2
 /// connection, whose session (and settings context) the first data makes.
 pub(crate) fn on_receive(
@@ -1093,20 +1102,18 @@ pub(crate) fn on_receive(
     } else {
         let default_ctx = Ctx::server_context(view, session_id);
         let max_body_size = swoole_rs_server::server_methods::package_max_length(view, conn.fd());
+        let budget = super::session::Budgeted::of(default_ctx.ctx());
         let made = super::session::session_new(
             session_id,
             default_ctx,
             max_body_size,
             Box::new(|ctx: Ctx<'_>, _: Ctx<'_>| crate::http2_request(ctx)),
+            budget,
         );
         match made {
             Ok(session) => session,
-            // Past the connection's memory budget: it is told why, and goes.
             Err(default_ctx) => {
-                let ctx = default_ctx.ctx();
-                let calm = swoole_rs_http2::error_code::ENHANCE_YOUR_CALM;
-                _ = send(ctx, &goaway_frame(0, calm, b"memory budget"));
-                close(ctx);
+                refuse_session(default_ctx.ctx());
                 return false;
             }
         }

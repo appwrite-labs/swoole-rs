@@ -102,9 +102,17 @@ struct HttpServer {
     /// so the contexts see a server's.
     websocket_settings: Cell<u8>,
     upload_tmp_dir: Cell<Rc<CString>>,
+    /// `connection_max_memory` (ours, #6022): the bytes one connection's HTTP/2
+    /// session and streams may hold together, as the server ports' setting.
+    connection_max_memory: Cell<u32>,
 }
 
 impl HttpServer {
+    /// Each connection's memory budget (`connection_max_memory`).
+    fn connection_budget(&self) -> swoole_rs_corebase::buffer::Budget {
+        swoole_rs_corebase::buffer::Budget::new(self.connection_max_memory.get())
+    }
+
     fn new(listener: NewSocket) -> Self {
         Self {
             socket: listener.co().handle(),
@@ -122,6 +130,7 @@ impl HttpServer {
             compression_types: Cell::default(),
             websocket_settings: Cell::new(websocket::IN_SERVER),
             upload_tmp_dir: Cell::new(Rc::new(c"/tmp".to_owned())),
+            connection_max_memory: Cell::new(swoole_rs_corebase::buffer::Budget::DEFAULT.limit()),
         }
     }
 
@@ -496,6 +505,19 @@ fn run_start(call: &Call) -> Result<Option<bool>, bailout::Bailout> {
         if !setting_ok() {
             return Ok(None);
         }
+    }
+    if let Some(value) = table.get(b"connection_max_memory") {
+        // As the server ports read it: clamped, and unlimited when not positive.
+        let limit = value.long();
+        if bailout::pending() {
+            return Err(bailout::Bailout);
+        }
+        let limit = if limit > 0 {
+            u32::try_from(limit).unwrap_or(u32::MAX)
+        } else {
+            u32::MAX
+        };
+        server.connection_max_memory.set(limit);
     }
     let Some(this) = call.this_value() else {
         return Ok(None);
@@ -1036,8 +1058,9 @@ fn http2(conn: &mut Connection, mut context: Ctx) -> Result<(), bailout::Bailout
     let max_body_size = conn.package_max_length().c_cast::<u32>();
     // The session holds the context, and its handler the server object.
     let this = conn.this.copy();
-    // A coroutine socket's session has no connection budget: it is always made.
-    let Ok(session) = crate::http2::session_new(
+    // The connection's own budget, which its session and streams share (#6022).
+    let budget = crate::http2::Budgeted::socket(fd, conn.server.connection_budget());
+    let made = crate::http2::session_new(
         fd,
         context.hold(),
         max_body_size,
@@ -1047,8 +1070,14 @@ fn http2(conn: &mut Connection, mut context: Ctx) -> Result<(), bailout::Bailout
             };
             http2_request(ctx, http1, server)
         }),
-    ) else {
-        return Ok(());
+        Some(budget),
+    );
+    let session = match made {
+        Ok(session) => session,
+        Err(default_ctx) => {
+            crate::http2::refuse_session(default_ctx.ctx());
+            return Ok(());
+        }
     };
     loop {
         // The frame stays in the read buffer.
