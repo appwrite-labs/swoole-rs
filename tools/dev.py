@@ -227,7 +227,12 @@ def plan(args, reports):
                *php, *engines, *report('process-signals'))
         if sys.platform == 'linux':
             script('process-failures', 'tests/modules/process/failures.py',
-                   *php_for('posix'), *engines, *report('process-failures'))
+                   *php_for('posix'), *engines, '--case', 'callback', '--case', 'pipe', '--case', 'listen',
+                   *report('process-failures'))
+            # Immediate rollback is a Cargo invariant beyond reference parity.
+            script('process-listener-rollback', 'tests/modules/process/failures.py',
+                   *php_for('posix'), '--engine', f'cargo={cargo}', '--case', 'flags',
+                   *report('process-listener-rollback'))
     if 'error' in modules and integrate:
         script('error-php', 'tests/modules/error/php.py', '--source', ROOT / 'target/upstream/src',
                *php, *engines, *report('error-php'))

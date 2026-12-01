@@ -17,6 +17,7 @@ def main():
     parser.add_argument('--engine', action='append', required=True)
     parser.add_argument('--php', default='php')
     parser.add_argument('--php-extension', action='append', default=[])
+    parser.add_argument('--case', action='append', choices=['callback', 'pipe', 'listen', 'flags'])
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     report = dict(passed=False, engines=[], cases=[])
@@ -27,7 +28,7 @@ def main():
     directory = ROOT / 'target/process-failures'
     directory.mkdir(parents=True, exist_ok=True)
     fault = directory / 'fcntl_fault.so'
-    cases = ['callback', 'pipe', 'listen', 'flags']
+    cases = args.case or ['callback', 'pipe', 'listen', 'flags']
     subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
                     str(Path(__file__).with_name('fcntl_fault.c')), '-ldl', '-o', str(fault)], check=True)
     for engine in parse_engines(args.engine, args.php, args.php_extension):
