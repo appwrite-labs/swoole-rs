@@ -215,10 +215,7 @@ impl Ctx<'_> {
     ) -> Result<(), Option<usize>> {
         let request = &mut self.state().request;
         if request.h2_data.is_none() {
-            let initial = DATA_BUFFER_SIZE.min(limit as usize);
-            if !charge(initial) {
-                return Err(None);
-            }
+            first_buffer(payload.len(), limit as usize, &mut charge)?;
             request.h2_data = Some(Box::new(BoundedBytes::new(
                 limit as usize,
                 DATA_BUFFER_SIZE,
@@ -418,5 +415,49 @@ impl Ctx<'_> {
                 parse::treat_string(text, array);
             }
         });
+    }
+}
+
+/// Whether a body's first buffer may be made for a first chunk of `len` bytes: the
+/// body's limit first, so an oversized body is too large (413) whatever the budget,
+/// then the budget for the buffer.
+#[inline]
+fn first_buffer(
+    len: usize,
+    limit: usize,
+    charge: &mut impl FnMut(usize) -> bool,
+) -> Result<(), Option<usize>> {
+    if len > limit {
+        Err(Some(limit))
+    } else if charge(DATA_BUFFER_SIZE.min(limit)) {
+        Ok(())
+    } else {
+        Err(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A body past its limit is refused on its size, before the budget is asked for
+    /// its first buffer: the request gets its 413, not a budget refusal.
+    #[test]
+    fn a_body_past_its_limit_is_refused_before_the_budget_is_asked() {
+        let mut asked = 0;
+        let mut refuse = |_| {
+            asked += 1;
+            false
+        };
+        assert_eq!(
+            super::first_buffer(10, 5, &mut refuse),
+            Err(Some(5)),
+            "too large"
+        );
+        assert_eq!(
+            super::first_buffer(4, 5, &mut refuse),
+            Err(None),
+            "over budget"
+        );
+        assert_eq!(asked, 1, "only the body within its limit asked the budget");
+        assert_eq!(super::first_buffer(4, 5, &mut |more| more == 5), Ok(()));
     }
 }

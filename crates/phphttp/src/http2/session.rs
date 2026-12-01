@@ -33,6 +33,15 @@ pub(crate) const STREAM_FOOTPRINT: usize =
 /// What a decoded header field costs beyond its name and value: the strings'
 /// headers and its array bucket, as PHP holds them.
 pub(crate) const FIELD_OVERHEAD: usize = 80;
+/// What a Cookie field holds beyond the charge every field makes (its name, value
+/// and one entry): an entry per `;`-separated pair in `$cookie` (whose keys and
+/// values together are at most the value's bytes), and the value again, with its
+/// `; `, in the joined `$header['cookie']`.
+pub(crate) fn cookie_footprint(value: &[u8]) -> usize {
+    let pairs = value.split(|&byte| byte == b';').count();
+    pairs * FIELD_OVERHEAD + value.len() + 2
+}
+
 /// What a stream charges ahead of its growth, so a request's header fields take
 /// their charge from the stream's credit, not one shared-counter update each. The
 /// credit counts as held: the budget sees at most this much more than allocated.
@@ -641,6 +650,19 @@ mod tests {
         assert_eq!(charge.credit.get(), 0);
         assert!(!charge.take(1, admit, admit), "past the budget");
         assert_eq!(charge.charged.get(), CHARGE_BLOCK + 110, "what is refunded");
+    }
+
+    /// A compact Cookie of many pairs is charged what its `$cookie` entries and
+    /// joined copy hold, beyond the one entry every field is charged.
+    #[test]
+    fn a_cookie_is_charged_at_its_expanded_size() {
+        let cookie = b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8";
+        assert_eq!(
+            cookie_footprint(cookie),
+            8 * FIELD_OVERHEAD + cookie.len() + 2,
+            "eight entries and the joined copy"
+        );
+        assert_eq!(cookie_footprint(b"a=1"), FIELD_OVERHEAD + 3 + 2, "one pair");
     }
 
     #[test]

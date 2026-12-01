@@ -1728,19 +1728,20 @@ fn parse_header(
                 // Past the connection's memory budget: the stream is reset with this
                 // at END_HEADERS.
                 Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
-            } else {
-                if trailers {
-                    crate::parse::edit(
-                        &mut stream.ctx().state().request,
-                        crate::parse::Property::Trailer,
-                        |array| {
-                            array.merge(name, swoole_rs_zend::Owned::string(ZString::new(value)));
-                        },
-                    );
-                } else {
-                    request_header(stream, name, value);
-                }
+            } else if trailers {
+                crate::parse::edit(
+                    &mut stream.ctx().state().request,
+                    crate::parse::Property::Trailer,
+                    |array| {
+                        array.merge(name, swoole_rs_zend::Owned::string(ZString::new(value)));
+                    },
+                );
                 Ok(count - 1)
+            } else if request_header(stream, name, value) {
+                Ok(count - 1)
+            } else {
+                // A Cookie past the connection's memory budget: reset at END_HEADERS.
+                Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
             };
             session.remaining_headers.set(remaining);
         }
@@ -1774,7 +1775,10 @@ fn valid_trailer(name: &[u8], value: &[u8]) -> bool {
 }
 
 /// Apply one field from the initial request header block.
-fn request_header(stream: &Stream, name: &[u8], value: &[u8]) {
+///
+/// False when the connection's memory budget refused what a Cookie expands to;
+/// nothing of it is stored then.
+fn request_header(stream: &Stream, name: &[u8], value: &[u8]) -> bool {
     let ctx = stream.ctx();
     let kind = header_plan(HeaderRole::Request, name, false).kind;
     if name.first() == Some(&b':') {
@@ -1789,10 +1793,15 @@ fn request_header(stream: &Stream, name: &[u8], value: &[u8]) {
             HeaderKind::Authority => add_string(ctx, Value::Header, b"host", value),
             _ => {}
         }
-        return;
+        return true;
     }
     match kind {
         HeaderKind::Cookie => {
+            // Its `$cookie` entries and joined copy, before either is made.
+            let more = super::session::cookie_footprint(value);
+            if !stream.charge(more, "HTTP/2 cookie") {
+                return false;
+            }
             ctx.cookie(value);
             stream.cookie_header.with_taken(|cookie| match cookie {
                 Some(joined) => {
@@ -1810,6 +1819,7 @@ fn request_header(stream: &Stream, name: &[u8], value: &[u8]) {
             add_string(ctx, Value::Header, name, value);
         }
     }
+    true
 }
 
 /// `:path`: `request_uri`, `path_info` (decoded), `query_string` and `$get`.
