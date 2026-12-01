@@ -219,8 +219,8 @@ impl Drop for Pool {
 struct Spare(Cell<usize>);
 
 impl Spare {
-    /// Whether `more` bytes fit: from the spare when it holds them, else as
-    /// `charge` says.
+    /// Whether `more` bytes fit: from the spare when it holds them, else all of the
+    /// spare and the rest as `charge` says. A refusal leaves the spare as it was.
     #[inline]
     fn take(&self, more: usize, charge: impl FnOnce(usize) -> bool) -> bool {
         let spare = self.0.get();
@@ -228,7 +228,16 @@ impl Spare {
             self.0.set(spare - more);
             return true;
         }
-        charge(more)
+        self.take_short(spare, more, charge)
+    }
+
+    /// [`Self::take`] past the spare: only what it lacks is charged.
+    fn take_short(&self, spare: usize, more: usize, charge: impl FnOnce(usize) -> bool) -> bool {
+        if !charge(more - spare) {
+            return false;
+        }
+        self.0.set(0);
+        true
     }
 
     /// `less` bytes come back; past [`SPARE`], the rest goes to `refund`.
@@ -810,6 +819,34 @@ mod tests {
             "past the spare, the budget decides"
         );
         assert_eq!(spare.held(), SPARE, "a refusal takes nothing");
+    }
+
+    /// A take past the spare uses all of it and charges the connection only what it
+    /// lacks; when even that is refused, the spare is left as it was.
+    #[test]
+    fn a_take_past_the_spare_charges_only_what_it_lacks() {
+        let spare = Spare::default();
+        spare.give_back(100, |_| unreachable!("within one stream's charge"));
+        let mut asked = Vec::new();
+        assert!(spare.take(150, |more| {
+            asked.push(more);
+            more <= 50
+        }));
+        assert_eq!(
+            (asked.as_slice(), spare.held()),
+            (&[50][..], 0),
+            "the spare and 50"
+        );
+        spare.give_back(100, |_| unreachable!("within one stream's charge"));
+        assert!(!spare.take(150, |more| {
+            asked.push(more);
+            more < 50
+        }));
+        assert_eq!(
+            (asked.as_slice(), spare.held()),
+            (&[50, 50][..], 100),
+            "refused, kept"
+        );
     }
 
     /// A compact Cookie of many pairs is charged what its `$cookie` entries and
