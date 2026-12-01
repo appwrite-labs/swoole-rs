@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -145,16 +146,23 @@ class NacosFixture(unittest.TestCase):
                 ([(503, 'unavailable'), ready], 'request failed'),
                 ([(200, 'not json'), ready], 'Syntax error'),
                 ([(200, '{}'), ready], 'invalid instance list'),
-                ([empty], 'not visible within 3 seconds')]:
+                ([empty], 'not visible within 3 seconds'),
+                # A request still unanswered at the deadline is the deadline passing (#6000).
+                ([(*empty, 3.5)], 'not visible within 3 seconds')]:
             with self.subTest(responses=responses):
                 requests = []
                 class Handler(BaseHTTPRequestHandler):
                     def do_GET(self):
-                        status, body = responses[min(len(requests), len(responses) - 1)]
+                        status, body, *stall = responses[min(len(requests), len(responses) - 1)]
                         requests.append(self.path)
-                        self.send_response(status)
-                        self.end_headers()
-                        self.wfile.write(body.encode())
+                        if stall:
+                            time.sleep(stall[0])
+                        try:
+                            self.send_response(status)
+                            self.end_headers()
+                            self.wfile.write(body.encode())
+                        except BrokenPipeError:
+                            pass  # The client gave up at its deadline.
 
                     def log_message(self, *_args):
                         pass
