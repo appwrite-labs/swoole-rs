@@ -115,3 +115,6 @@ required gate, never a passing capability exclusion.
   and `master_thread_by_mode` cover BASE caller restoration after success and
   setup/wait failures, and manager publication after successful master setup.
   These are Rust regressions for the v6.3.0 lifecycle changes, not GoogleTest ports.
+- The unchanged `swoole_http2_server/header_block_send_failure.phpt` also covers
+  response teardown after a BASE server returns to its enclosing Process worker:
+  late response accounting must not access the released server.
