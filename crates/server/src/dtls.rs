@@ -3,15 +3,14 @@
 //! and handshake, in its connection's SSL.
 use core::ffi::{CStr, c_int};
 use std::ffi::CString;
-use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::constants::{SW_BUFFER_SIZE_UDP, SocketFlag, SocketType};
+use swoole_rs_corebase::log;
 use swoole_rs_corebase::net_types::SocketAddress;
 use swoole_rs_corebase::reactor::socket_upstream::make_typed;
-use swoole_rs_corebase::reactor::{Heap, Socket};
+use swoole_rs_corebase::reactor::{OwnedSocket, Socket};
 use swoole_rs_corebase::tls::{
     DtlsSession, dtls_open, dtls_session_listen, dtls_session_receive, swr_v1_tls_dtls_append,
 };
-use swoole_rs_corebase::{DataHead, log};
 
 use crate::reactor_entry::DgramPacket;
 
@@ -47,23 +46,21 @@ fn bind(sock: Socket<'_>, kind: c_int, host: &CStr, port: c_int) -> bool {
 }
 
 /// `Server::accept_dtls_connection(port, sa)`: a socket bound to the port and
-/// connected to the peer, registered as a connection with a DTLS session: the socket,
-/// which the server's connection keeps until it closes, and its SSL the session;
+/// connected to the peer with a DTLS session, still unpublished and owned by the caller;
 /// `None`, with everything it made undone, when a step fails.
 ///
 /// `listen` is one of `serv`'s DTLS ports.
-fn accept<'a>(
-    serv: crate::view::Server<'a>,
+fn accept(
+    serv: crate::view::Server<'_>,
     listen: crate::view::Port<'_>,
     sa: &SocketAddress,
-) -> Option<Heap<'a>> {
+) -> Option<OwnedSocket> {
     let (kind, number, host) = {
         let config = listen.config();
         // NUL-terminated: the address parser reads the host as a C string.
         let host = CString::new(config.host_bytes()).unwrap_or_default();
         (config.r#type, config.port.get(), host)
     };
-    let server_fd = listen.fd();
     let owned = swoole_rs_corebase::reactor::OwnedSocket::new(make_typed(
         kind,
         FD_SESSION,
@@ -105,40 +102,15 @@ fn accept<'a>(
         });
         true
     };
-    let conn = if connected {
-        crate::connection::add(serv, listen, owned, server_fd)
-    } else {
-        Err(owned)
-    };
-    let conn = match conn {
-        Ok(conn) => conn,
-        Err(owned) => {
-            swoole_rs_corebase::tls::upstream::socket_free(Some(owned));
-            return None;
+    if connected {
+        let context = listen.config().tls.settings.get();
+        if context.is_some_and(|context| dtls_open(socket, &context))
+            && crate::port_tls::bind_listener(listen.config(), socket)
+        {
+            return Some(owned);
         }
-    };
-    let socket = conn.socket()?;
-    // `ListenPort::create_dtls_session(sock)`, over the port's context.
-    let context = listen.config().tls.settings.get();
-    if context.is_some_and(|context| dtls_open(*socket, &context))
-        && crate::port_tls::bind_listener(listen.config(), *socket)
-    {
-        return Some(socket);
     }
-    {
-        let _guard_slot = conn.hold_slot();
-        conn.active()
-            .store(false, core::sync::atomic::Ordering::Release);
-    }
-    // `*conn = {}` before `sock->free()`: the slot is zeroed, `closed` last with
-    // Release, before the close can hand the fd to another thread's accept.
-    conn.free_socket(|| {
-        let _guard_slot = conn.hold_slot();
-        conn.clear();
-        conn.set_server_fd(0);
-        conn.closed()
-            .store(0, core::sync::atomic::Ordering::Release);
-    });
+    crate::connection::discard(serv, Some(listen), owned);
     None
 }
 
@@ -155,7 +127,7 @@ fn appended(queued: bool) {
 /// thread. False when no session could be made, as on a port without DTLS.
 pub(crate) fn on_packet(
     serv: crate::view::Server<'_>,
-    single_thread: bool,
+    _single_thread: bool,
     reactor: crate::reactor_handle::Reactor,
     port: crate::view::Port<'_>,
     peer: &SocketAddress,
@@ -164,36 +136,18 @@ pub(crate) fn on_packet(
     let Some(record) = accept(serv, port, peer) else {
         return false;
     };
-    if let Some(held) = swoole_rs_corebase::tls::Ssl::of(*record)
+    if let Some(held) = swoole_rs_corebase::tls::Ssl::of(record.socket())
         && let Some(session) = DtlsSession::of(held.get())
     {
         appended(swr_v1_tls_dtls_append(session, data));
     }
-    if !dtls_session_listen(*record) {
-        return crate::conn_io::close_connection(serv, reactor, Some(record));
-    }
-    // A session socket's connection is its fd's slot.
-    let fd = libc::c_long::from(record.fd());
-    let Some(conn) = serv.state().connection(fd, crate::records::Lookup::ByFd) else {
+    if !dtls_session_listen(record.socket()) {
+        crate::connection::discard(serv, Some(port), record);
         return false;
-    };
-    let failed = if single_thread {
-        !crate::server_methods::connection_incoming(serv, reactor, conn)
-    } else {
-        let (session_id, reactor_id) = (conn.session_id(), conn.reactor_id());
-        let ev = DataHead {
-            kind: ServerEvent::Incoming.code(),
-            fd: session_id,
-            reactor_id: i16::from(reactor_id),
-            ..DataHead::default()
-        };
-        crate::event_worker::native::send_to_reactor_thread(serv, &ev).is_none()
-    };
-    if failed {
-        // The server's close, which is what the caller passes as `_close`.
-        crate::conn_io::close_connection(serv, reactor, Some(record));
     }
-    true
+    crate::connection::dispatch(serv, reactor, port, record, |port, conn| {
+        crate::connection::incoming(serv, reactor, port, conn)
+    })
 }
 
 /// `ReactorThread_onRead` on a DTLS port: the next datagram on `sock` goes to its

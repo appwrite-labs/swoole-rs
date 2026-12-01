@@ -279,7 +279,7 @@ fn dispatch_input(
         return false;
     }
     let queued = conn.recv_queued_bytes();
-    if len > 0 {
+    if mode != crate::Mode::Process && len > 0 {
         queued.fetch_add(len, SeqCst);
     }
     let (fd, reactor_id) = (conn.fd(), conn.reactor_id());
@@ -303,15 +303,13 @@ fn dispatch_input(
         crate::base_factory::dispatch_buffer(server, &mut task, mode == crate::Mode::Base, buffer)
     };
     if !dispatched {
-        if len > 0 {
+        if mode != crate::Mode::Process && len > 0 {
             queued.fetch_sub(len, SeqCst);
         }
         return false;
     }
-    if mode == crate::Mode::Process
-        && let Some(thread) = state.tables_ref().reactor_thread(usize::from(reactor_id))
-    {
-        thread.dispatch_count.set(thread.dispatch_count.get() + 1);
+    if mode == crate::Mode::Process {
+        return true;
     }
     if let Some(gs) = crate::shared::server_counters(state) {
         gs.dispatch_count.fetch_add(1, SeqCst);

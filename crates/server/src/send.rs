@@ -768,10 +768,14 @@ mod tests {
         };
         assert_eq!(
             events(),
-            (true, false),
-            "the master leaves it to a reactor thread"
+            (false, true),
+            "the owner registered its accepted socket"
         );
-        assert_eq!(a.send(ServerEvent::PauseRecv, 1, b""), SW_OK, "not reading");
+        assert_eq!(
+            a.send(ServerEvent::PauseRecv, 1, b""),
+            SW_OK,
+            "pause reading"
+        );
         assert_eq!(a.send(ServerEvent::ResumeRecv, 1, b""), SW_OK);
         assert_eq!(events(), (false, true), "reading");
         assert_eq!(
