@@ -175,6 +175,11 @@ fn lifecycle_step(serv: crate::view::Server<'_>, step: crate::hybrid::Step) -> b
         }
         Step::CreatePipeBuffers => return crate::master_ops::create_pipe_buffers(serv),
         Step::StartManager => return crate::manager::native::start_manager_process(serv),
+        Step::StartManagerThread => crate::thread_mode::native::spawn(
+            serv,
+            crate::thread_mode::native::manager_thread_id(serv),
+            swoole_rs_corebase::process::worker_record::WorkerType::Manager,
+        ),
         Step::EventInit => return swoole_rs_corebase::reactor::swoole_event_init(0).is_ok(),
         Step::WorkerSignalInit => crate::event_worker::native::worker_signal_init(serv),
         Step::PipeHandler => crate::reactor_process::native::set_pipe_handler(),

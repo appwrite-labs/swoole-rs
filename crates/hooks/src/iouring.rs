@@ -58,17 +58,20 @@ pub(crate) static HOST: Host = Host {
 
 /// `Iouring::get_instance()->engine`, creating the instance on first use.
 fn instance() -> Option<Rc<Uring>> {
-    if with_instance(|instance| instance.is_none()) {
-        if !swoole_event_is_available() {
-            log::error(
-                c"Iouring::get_instance",
-                format_args!("The event loop is unavailable, unable to create io_uring instance."),
-            );
-        }
-        let iouring = create();
-        INSTANCE.set(Some(iouring));
+    if let Some(engine) = with_instance(|instance| instance.map(|instance| instance.engine.clone()))
+    {
+        return engine;
     }
-    current()
+    if !swoole_event_is_available() {
+        log::error(
+            c"Iouring::get_instance",
+            format_args!("The event loop is unavailable, unable to create io_uring instance."),
+        );
+    }
+    let iouring = create();
+    let engine = iouring.engine.clone();
+    INSTANCE.set(Some(iouring));
+    engine
 }
 
 /// `co->yield(&cancel_fn)` of the running coroutine `co`, where cancelling cancels
@@ -193,9 +196,15 @@ fn create() -> Iouring {
 
 /// The exit condition: requests in flight or waiting keep the loop running.
 fn idle(event_num: &mut usize) -> bool {
-    if with_instance(|instance| instance.is_some())
-        && with_engine(|engine| engine.task_num() == 0 && engine.waiting_num() == 0).unwrap_or(true)
-    {
+    let idle = with_instance(|instance| {
+        instance.is_some_and(|instance| {
+            instance
+                .engine
+                .as_ref()
+                .is_none_or(|engine| engine.task_num() == 0 && engine.waiting_num() == 0)
+        })
+    });
+    if idle {
         *event_num -= 1;
     }
     true
@@ -297,4 +306,35 @@ pub fn futex_wait(word: &Arc<LockWord>, deadline: swoole_rs_corebase::timer::Dea
 #[must_use]
 pub fn futex_wakeup(word: &Arc<LockWord>) -> bool {
     uring::futex_wakeup(&HOST, word).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_and_failed_instances_have_different_idle_counts() {
+        assert!(INSTANCE.take().is_none());
+        let mut events = 2;
+        assert!(idle(&mut events));
+        assert_eq!(events, 2, "no ring event exists before initialization");
+
+        INSTANCE.set(Some(Iouring {
+            engine: None,
+            socket: None,
+        }));
+        let _reset = core::mem::DropGuard::new((), |()| INSTANCE.set(None));
+        swoole_rs_corebase::set_errno(libc::EDOM);
+        assert!(instance().is_none());
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EDOM)
+        );
+        assert!(idle(&mut events));
+        assert_eq!(
+            events, 1,
+            "a failed instance does not keep the loop running"
+        );
+        assert!(with_instance(|instance| instance.is_some()));
+    }
 }

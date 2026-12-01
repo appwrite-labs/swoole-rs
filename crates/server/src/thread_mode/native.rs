@@ -39,7 +39,7 @@ fn all_worker_num(serv: view::Server<'_>) -> u32 {
 }
 
 /// The manager thread's slot, after every worker's; the master's is next.
-fn manager_thread_id(serv: view::Server<'_>) -> u32 {
+pub(crate) fn manager_thread_id(serv: view::Server<'_>) -> u32 {
     all_worker_num(serv)
 }
 
@@ -94,9 +94,8 @@ pub(crate) fn factory_start(serv: view::Server<'_>) -> bool {
         && (serv.user_worker_num() == 0 || create_user_workers(serv))
 }
 
-/// Start the manager, then enter the master's listener loop.
+/// Prepare the listeners, then enter the master's loop, which starts the manager.
 pub(crate) fn start_worker_threads(serv: view::Server<'_>) -> bool {
-    spawn(serv, manager_thread_id(serv), WorkerType::Manager);
     if swoole_rs_corebase::reactor::swoole_event_init(0).is_err() {
         return false;
     }
@@ -154,7 +153,7 @@ fn join(manager: &ThreadManager, id: u32) {
 }
 
 /// `ThreadFactory::spawn_*`: start slot `id`'s thread as a worker of `kind`.
-fn spawn(serv: view::Server<'_>, id: u32, kind: WorkerType) {
+pub(crate) fn spawn(serv: view::Server<'_>, id: u32, kind: WorkerType) {
     let share = SharedServer::of(serv);
     let body = move |fresh| body(&share, id, kind, fresh);
     // An uncaught `std::system_error` upstream: the process ends.

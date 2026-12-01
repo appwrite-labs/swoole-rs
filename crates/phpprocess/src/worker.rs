@@ -87,6 +87,14 @@ impl Slot {
             .set(swoole_rs_server::process_worker::ProcessWorker::new(record))
             .is_ok()
     }
+
+    /// Publish a fully prepared worker without moving its retained record.
+    pub(crate) fn publish(&self, prepared: Self) -> bool {
+        prepared
+            .0
+            .into_inner()
+            .is_some_and(|owner| self.0.set(owner).is_ok())
+    }
 }
 
 /// `new Worker()`.
