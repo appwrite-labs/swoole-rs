@@ -77,6 +77,9 @@ pub struct ConnectionRecord {
     close_worker: Cell<Option<(u16, c_int)>>,
     /// The process that started the close callback. A replacement may consume the original message.
     close_callback_pid: AtomicI32,
+    /// Positive session while onConnect is unclaimed, negative once delivery is claimed or a close starts. A
+    /// stale event cannot claim a successor, even across a descriptor reuse.
+    connect_callback: AtomicI64,
     /// One-based index in the owning reactor's pending close list.
     close_wait_index: Cell<usize>,
     pub session_id: Cell<libc::c_long>,
@@ -147,6 +150,30 @@ impl Drop for ConnectionRecord {
 }
 
 impl ConnectionRecord {
+    #[cfg(test)]
+    fn connect_callback_claimed(&self) -> bool {
+        self.connect_callback.load(Acquire) < 0
+    }
+
+    /// A close attempt permanently rules out a later connect event for this session,
+    /// including when queueing the close command must be retried.
+    fn prevent_connect(&self, session: libc::c_long) {
+        _ = self
+            .connect_callback
+            .compare_exchange(session, -session, AcqRel, Acquire);
+    }
+
+    /// Claim this session's connect callback without borrowing mutable slot fields.
+    fn claim_connect(&self, session: libc::c_long) -> bool {
+        session > 0
+            && self.active.load(Acquire)
+            && self.closed.load(Acquire) == 0
+            && self
+                .connect_callback
+                .compare_exchange(session, -session, AcqRel, Acquire)
+                .is_ok()
+    }
+
     /// [`Connection::pending_bytes`].
     #[inline]
     fn pending_bytes(&self) -> usize {
@@ -158,6 +185,7 @@ impl ConnectionRecord {
     #[inline]
     fn open_session(&self, session_id: libc::c_long) {
         self.session_id.set(session_id);
+        self.connect_callback.store(session_id, Release);
         self.worker_held
             .store(WorkerHeld::pack(session_id, 0), Relaxed);
     }
@@ -215,6 +243,7 @@ impl ConnectionRecord {
         self.worker_id.set(0);
         self.close_worker.set(None);
         self.close_callback_pid.store(0, Relaxed);
+        self.connect_callback.store(0, Relaxed);
         self.close_wait_index.set(0);
         self.session_id.set(0);
         for flag in [
@@ -309,6 +338,21 @@ pub struct Slot<'a, T> {
 
 /// A connection-table slot.
 pub type Connection<'a> = Slot<'a, ConnectionRecord>;
+/// A worker's certificate copy is tagged with the event's original identity.
+pub(crate) fn store_session_cert(fd: c_int, session: libc::c_long, cert: &[u8]) {
+    let Ok(fd) = usize::try_from(fd) else { return };
+    CLIENT_CERTS.with(|cell| {
+        cell.with_taken(|held| {
+            if held.len() <= fd {
+                held.resize_with(fd + 1, || None);
+            }
+            if let Some(slot) = held.get_mut(fd) {
+                *slot = Some((session, cert.into()));
+            }
+        });
+    });
+}
+
 /// A session-table slot.
 pub type Session<'a> = Slot<'a, SessionRecord>;
 
@@ -622,22 +666,25 @@ impl<'a> Connection<'a> {
         self.record.advance(None, WebSocketStatus::Closing);
     }
 
+    #[cfg(test)]
+    pub(crate) fn connect_callback_claimed(self) -> bool {
+        self.record.connect_callback_claimed()
+    }
+
+    /// Prevent a late connect notification once closing has started.
+    pub(crate) fn prevent_connect(self, session: libc::c_long) {
+        self.record.prevent_connect(session);
+    }
+
+    /// Claim the connect event once, with the event's generation.
+    pub(crate) fn claim_connect(self, session: libc::c_long) -> bool {
+        self.record.claim_connect(session)
+    }
+
     /// `OP_STORE_CLIENT_CERT`: `cert` is the connection's client certificate, which
     /// only this worker reads and frees.
     pub fn store_client_cert(self, cert: &[u8]) {
-        let Ok(fd) = usize::try_from(self.fd()) else {
-            return;
-        };
-        CLIENT_CERTS.with(|cell| {
-            cell.with_taken(|held| {
-                if held.len() <= fd {
-                    held.resize_with(fd + 1, || None);
-                }
-                if let Some(slot) = held.get_mut(fd) {
-                    *slot = Some((self.session_id(), cert.into()));
-                }
-            });
-        });
+        store_session_cert(self.fd(), self.session_id(), cert);
     }
 
     /// `OP_FREE_CLIENT_CERT`: frees the certificate this worker stored for the

@@ -332,11 +332,8 @@ fn set(call: &Call) {
     let this = ServerObject::this(call);
     // Kept to the end: the destructor of a callable this replaces may call set()
     // again, and finds this one complete.
-    let _replaced = (
-        serv.config().private_data_3.get(),
-        crate::port::length_of(&this.port(0)),
-    );
-    if let Ok(bootstrap) = options(&s) {
+    let _replaced = (this.dispatch_func(), crate::port::length_of(&this.port(0)));
+    if let Ok(bootstrap) = options(&s, this) {
         match finish(this, vht, bootstrap) {
             Ok(result) => call.set_bool(result),
             Err(bailed) => bailed.defer(),
@@ -377,7 +374,7 @@ fn finish(
 }
 
 /// Parse options in upstream order, holding the bootstrap until the port accepts its settings.
-fn options(s: &Settings) -> Result<Option<ZString>, Stop> {
+fn options(s: &Settings, object: ServerObject<'_>) -> Result<Option<ZString>, Stop> {
     use field as f;
     // php_swoole_set_global_option, _coroutine_option and _aio_option; the
     // first defers its fatal error for a size that does not parse.
@@ -461,7 +458,7 @@ fn options(s: &Settings) -> Result<Option<ZString>, Stop> {
             ));
         }
         let callable = swoole_rs_phpswoole::setting_callable(value).ok_or(Stop)?;
-        crate::dispatch::set_dispatch_func(s.serv, callable).map_err(|bailed| {
+        crate::dispatch::set_dispatch_func(s.serv, object, callable).map_err(|bailed| {
             bailed.defer();
             Stop
         })?;
