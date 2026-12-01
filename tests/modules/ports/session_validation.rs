@@ -24,6 +24,13 @@ fn query_and_feedback_require_ready_current_sessions() {
     assert!(serv.bind_session(1, 123));
     assert!(!serv.bind_session(1, 456));
     assert_eq!(serv.client_info(1).unwrap().uid, 123);
+    conn.set_peer_closed(true);
+    assert!(!serv.session_exists(1));
+    assert!(!serv.protect_session(1, false));
+    assert!(!crate::dispatch::feedback(serv, 1, ServerEvent::PauseRecv));
+    assert!(!crate::dispatch::feedback(serv, 1, ServerEvent::ResumeRecv));
+    conn.set_peer_closed(false);
+    assert!(serv.session_exists(1));
     conn.set_closing(true);
     assert!(!serv.session_exists(1));
     assert!(!serv.protect_session(1, false));
@@ -124,6 +131,9 @@ fn heartbeat_excludes_protected_unready_and_closing_sessions() {
     assert_eq!(serv.heartbeat(20.0, false), []);
     conn.set_ssl_ready(true);
     assert_eq!(serv.heartbeat(20.0, false), [1]);
+    conn.set_peer_closed(true);
+    assert_eq!(serv.heartbeat(20.0, false), []);
+    conn.set_peer_closed(false);
     conn.set_closing(true);
     assert_eq!(serv.heartbeat(20.0, false), []);
     conn.set_ssl(false);

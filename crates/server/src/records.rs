@@ -91,7 +91,7 @@ pub struct ConnectionRecord {
     pub close_queued: Cell<bool>,
     pub closing: AtomicBool,
     pub close_reset: Cell<bool>,
-    pub peer_closed: Cell<bool>,
+    pub peer_closed: AtomicBool,
     pub protect: AtomicBool,
     pub close_notify: Cell<bool>,
     pub close_force: AtomicBool,
@@ -199,6 +199,7 @@ impl ConnectionRecord {
 
     /// Whether the slot holds a connection (`active`), whose fields `add` published.
     #[must_use]
+    #[inline]
     pub fn is_active(&self) -> bool {
         self.active.load(Acquire)
     }
@@ -225,7 +226,6 @@ impl ConnectionRecord {
             &self.websocket_compression,
             &self.close_queued,
             &self.close_reset,
-            &self.peer_closed,
             &self.recv_paused,
             &self.close_notify,
         ] {
@@ -238,6 +238,7 @@ impl ConnectionRecord {
             &self.protect,
             &self.close_force,
             &self.close_actively,
+            &self.peer_closed,
         ] {
             flag.store(false, Relaxed);
         }
@@ -348,10 +349,12 @@ impl<T> Slot<'_, T> {
 macro_rules! field {
     (@[$($vis:tt)*] $get:ident = $field:ident, $set:ident: $ty:ty) => {
         #[must_use]
+        #[inline]
         $($vis)* fn $get(self) -> $ty {
             self.record.$field.get()
         }
 
+        #[inline]
         $($vis)* fn $set(self, value: $ty) {
             self.record.$field.set(value);
         }
@@ -364,26 +367,31 @@ macro_rules! field {
     };
     (atomic $field:ident, $set:ident: $ty:ty, $load:ident, $store:ident) => {
         #[must_use]
+        #[inline]
         pub fn $field(self) -> $ty {
             self.record.$field.load($load)
         }
 
+        #[inline]
         pub fn $set(self, value: $ty) {
             self.record.$field.store(value, $store);
         }
     };
     (float $field:ident, $set:ident) => {
         #[must_use]
+        #[inline]
         pub fn $field(self) -> f64 {
             f64::from_bits(self.record.$field.load(Relaxed))
         }
 
+        #[inline]
         pub fn $set(self, value: f64) {
             self.record.$field.store(value.to_bits(), Relaxed);
         }
     };
     (atomic $field:ident: $ty:ty) => {
         #[must_use]
+        #[inline]
         pub fn $field(self) -> &'a $ty {
             &self.record.$field
         }
@@ -537,6 +545,7 @@ impl<'a> Connection<'a> {
             || self.closing()
             || self.close_actively()
             || self.close_force()
+            || self.peer_closed()
     }
 
     /// Resets the slot for a new connection: every field but `active`, `closed`, `lock` and
@@ -563,7 +572,7 @@ impl<'a> Connection<'a> {
     field!(close_queued, set_close_queued: bool);
     field!(atomic closing, set_closing: bool, Relaxed, Relaxed);
     field!(close_reset, set_close_reset: bool);
-    field!(peer_closed, set_peer_closed: bool);
+    field!(atomic peer_closed, set_peer_closed: bool, Relaxed, Relaxed);
     field!(recv_paused, set_recv_paused: bool);
     field!(atomic protect, set_protect: bool, Relaxed, Relaxed);
     field!(close_notify, set_close_notify: bool);
@@ -846,6 +855,7 @@ impl<'a> Connection<'a> {
 
     /// Whether the slot holds a connection (`active`), whose fields `add` published.
     #[must_use]
+    #[inline]
     pub fn is_active(self) -> bool {
         self.active().load(Acquire)
     }
@@ -1317,6 +1327,7 @@ pub(crate) mod tests {
         *tables.session_list_mut() = unsafe { naming_at(session_at, 2) };
         *tables.connection_list_mut() = unsafe { naming_at(connection_at, 3) };
         let state = server.state();
+        assert!(state.session(-1_048_576).is_none());
         unsafe {
             state.tables_ref().set_max_connection_unchecked(3);
             assert_eq!(
