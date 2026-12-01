@@ -78,3 +78,7 @@ python3 tests/modules/http2/h2spec.py --engine upstream=target/upstream/src/modu
 `frame_length` returns `Option<usize>`: a complete nine-byte header yields the
 24-bit payload size plus nine, otherwise None. The ports callback restores the
 native zero/count convention; original unit and fuzz expectations are unchanged.
+
+`test_server.py::test_max_headers_conversion` sends four HPACK headers after signed, unsigned and
+overflow boundary values of `http2_max_headers`. It checks final 6.3's unsigned
+conversion of negatives, upper clamp, and zero preserving the previous limit.

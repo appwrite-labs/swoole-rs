@@ -8,6 +8,8 @@ import struct
 import subprocess
 import time
 
+import pytest
+
 from tools.harness import run_isolated, server
 from tests.modules.http2.test_client import PREFACE, frame, read
 
@@ -195,3 +197,28 @@ $server->start();
     digest = hashlib.sha256(data[17:17 + 131073]).hexdigest()
     assert [json.loads(line) for line in result.stdout.splitlines()] == [
         [200, '131073', digest, None], [200, '131073', digest, 'done']]
+
+
+@pytest.mark.parametrize('limit,accepted', [
+    (-1, True), (-4294967295, False), (0, False), (1, False),
+    (4, True), (4294967295, True), (4294967296, True), (9223372036854775807, True),
+])
+def test_max_headers_conversion(engine, tmp_path, limit, accepted):
+    script = tmp_path / 'headers.php'
+    script.write_text(r'''<?php
+$server = new Swoole\Http\Server('127.0.0.1', (int) getenv('TEST_PORT'), SWOOLE_BASE);
+$server->set(['worker_num' => 1, 'open_http2_protocol' => true, 'log_file' => '/dev/null',
+    'http2_max_headers' => 1]);
+$server->set(['http2_max_headers' => (int) getenv('HEADER_LIMIT')]);
+$server->on('request', static fn ($request, $response) => $response->end('OK'));
+$server->start();
+''')
+    with server(engine, script, {'HEADER_LIMIT': str(limit)}) as (port, _):
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
+            conn.sendall(PREFACE + frame(4, 0, 0) + frame(1, 5, 1, REQUEST))
+            while True:
+                head = read(conn, 9)
+                payload = read(conn, int.from_bytes(head[:3], 'big'))
+                if head[3] in (0, 3, 7):  # DATA, RST_STREAM or GOAWAY
+                    break
+            assert (head[3] == 0 and payload == b'OK') == accepted, (head, payload)

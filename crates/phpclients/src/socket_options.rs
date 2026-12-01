@@ -12,11 +12,11 @@ use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::net_types::SocketAddress;
 use swoole_rs_corebase::tls::{self as tls, Text};
 use swoole_rs_phpswoole::{
-    SocketSettings as Settings, Switch, built_with, invalid_setting, setting_ok,
+    SocketSettings as Settings, Switch, built_with, invalid_setting, php_swoole_parse_to_size,
+    setting_ok,
 };
 use swoole_rs_zend::{
-    Array, Call, HeldArray, OwnedArray, StreamSocket, Value, bailout, report,
-    sys::{E_ERROR, E_WARNING},
+    Array, Call, HeldArray, OwnedArray, StreamSocket, Value, bailout, report, sys::E_WARNING,
 };
 
 use swoole_rs_corebase::reactor::TimeoutKind;
@@ -57,15 +57,11 @@ pub(crate) fn eof_length(eof: &[u8]) -> Option<u8> {
     None
 }
 
-/// A bailout is pending: upstream never ran past it.
+/// A PHP exception or bailout is pending: upstream never ran past it.
 pub(crate) struct Stop;
 
 pub(crate) fn checked() -> Result<(), Stop> {
-    if bailout::pending() {
-        Err(Stop)
-    } else {
-        Ok(())
-    }
+    if setting_ok() { Ok(()) } else { Err(Stop) }
 }
 
 /// `bytes` as C text, cut at a NUL as `%s` reads it.
@@ -85,11 +81,11 @@ fn fatal(level: u32, message: &[u8]) -> Result<(), Stop> {
 }
 
 pub(crate) fn long(value: &Value) -> Result<i64, Stop> {
-    value.applied_long().ok_or(Stop)
+    value.applied_long().filter(|_| setting_ok()).ok_or(Stop)
 }
 
 fn double(value: &Value) -> Result<f64, Stop> {
-    value.applied_double().ok_or(Stop)
+    value.applied_double().filter(|_| setting_ok()).ok_or(Stop)
 }
 
 /// `zend::String(value)`'s bytes.
@@ -98,22 +94,9 @@ pub(crate) fn string(value: &Value) -> Result<Vec<u8>, Stop> {
     checked().map(|()| copy)
 }
 
-/// `php_swoole_parse_to_size`. A string that does not parse is an `E_ERROR`,
-/// which always bails out, so the size upstream returned with it is never read.
+/// The shared size parser preserves a pending PHP exception.
 fn size(value: &Value) -> Result<i64, Stop> {
-    let Some(string) = value.str() else {
-        return long(value);
-    };
-    string.parse_quantity().or_else(|(_, error)| {
-        let message = [
-            b"failed to parse '".as_slice(),
-            string.c_str().to_bytes(),
-            b"' to size, Error: ",
-            error.c_str().to_bytes(),
-        ]
-        .concat();
-        fatal(E_ERROR, &message).map(|()| 0)
-    })
+    php_swoole_parse_to_size(value).ok_or(Stop)
 }
 
 /// The socket's `Protocol`, edited by `f`.

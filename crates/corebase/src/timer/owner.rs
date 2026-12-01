@@ -296,10 +296,17 @@ impl Owner {
         node: TimerNode,
     ) -> Option<c_long> {
         if msec <= 0 {
-            warning(c"add", format_args!("msec value[{msec}] is invalid"));
+            warning(c"Timer::add", format_args!("msec value[{msec}] is invalid"));
             return None;
         }
         let now = self.relative_msec();
+        if now.checked_add(msec).is_none() {
+            warning(
+                c"Timer::add",
+                format_args!("msec value[{msec}] overflows the timer deadline"),
+            );
+            return None;
+        }
         // The queue boxes the node only once it has room for it, so a refused node
         // drops here with the closure.
         let added = self.lend(|queue| {
@@ -311,7 +318,7 @@ impl Owner {
             Ok(view) => view,
             Err(status) => {
                 warning(
-                    c"add",
+                    c"Timer::add",
                     format_args!("Rust timer add failed: status={status:?}"),
                 );
                 return None;

@@ -801,7 +801,14 @@ fn send_message(call: &Call) {
         return;
     }
     if view.ipc_mode() != IpcMode::UnixSock {
-        return unsupported(call, view);
+        fatal(
+            E_WARNING,
+            &message!(
+                "unsupported ipc type[{}], sendMessage requires SWOOLE_IPC_UNIXSOCK",
+                view.ipc_mode().code()
+            ),
+        );
+        return call.set_bool(false);
     }
     let parsed = call
         .arity(2, 2)
