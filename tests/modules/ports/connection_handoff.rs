@@ -438,6 +438,7 @@ fn process_factory_rolls_back_accounting_when_pipe_write_fails() {
     end_pass();
     assert!(!dispatch_data(&live, conn));
     counted(&live, 17, 0);
+    assert_eq!(worker.dispatch_count(), 1, "the worker counts the attempt");
 }
 
 #[test]

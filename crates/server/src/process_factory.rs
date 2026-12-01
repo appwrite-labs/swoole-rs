@@ -98,6 +98,8 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
     if event == Some(ServerEvent::RecvData)
         && let Some(worker) = serv.worker_record(target)
     {
+        // The worker counts receive attempts, including failed pipe writes, as
+        // in the final tag. Reactor/server/port delivery counts require success.
         worker.count_dispatch();
     }
     let close_owner = if event == Some(ServerEvent::Close) {
