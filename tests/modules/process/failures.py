@@ -35,8 +35,8 @@ def main():
         for case in cases:
             env = dict(os.environ)
             if case == 'flags':
-                # Preload the engine too: PHP's RTLD_DEEPBIND would otherwise bypass the fault.
-                env['LD_PRELOAD'] = f'{fault}:{engine.extension}' + (':' + env['LD_PRELOAD'] if env.get('LD_PRELOAD') else '')
+                env['SWR_TEST_FAULT_EXTENSION'] = str(engine.extension)
+                env['LD_PRELOAD'] = str(fault) + (':' + env['LD_PRELOAD'] if env.get('LD_PRELOAD') else '')
             result = run_isolated(engine.command(Path(__file__).with_suffix('.php'), case), timeout=20, env=env)
             row = dict(engine=engine.name, case=case, exit=result.returncode,
                        stdout=result.stdout, stderr=result.stderr)

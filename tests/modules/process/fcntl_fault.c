@@ -4,7 +4,19 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
+
+/* Keep this fixture's fcntl visible when PHP loads the engine with RTLD_DEEPBIND.
+ * The engine must still load after its PHP extension dependencies. */
+void *dlopen(const char *name, int flags) {
+    void *(*next)(const char *, int) = dlsym(RTLD_NEXT, "dlopen");
+    const char *engine = getenv("SWR_TEST_FAULT_EXTENSION");
+    if (name && engine && strcmp(name, engine) == 0) {
+        flags &= ~RTLD_DEEPBIND;
+    }
+    return next(name, flags);
+}
 
 /* Fail only the descriptor setup of a socket that has already started listening. */
 int fcntl(int fd, int command, ...) {
