@@ -18,9 +18,8 @@ pub trait Effects {
     /// `socket->recv` of at most `size` bytes onto the buffer, which then counts them,
     /// with upstream's read-error handling and warning.
     fn recv(&mut self, size: usize, flags: &mut u32) -> Received;
-    /// `get_package_length` over the buffered bytes from byte `from`: `None` for
-    /// malformed bytes, `Some(0)` while the length header is incomplete.
-    fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize>;
+    /// Measures the buffered bytes, reporting a close performed by the callback.
+    fn length(&mut self, from: usize, flags: &mut u32) -> Length;
     /// `onPackage` of the buffer's `offset` bytes (the awaited package) from byte
     /// `from`: false fails the receive.
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool;
@@ -44,6 +43,23 @@ pub trait Effects {
     /// budget, which logs a refusal. A refused growth fails the receive, as a package
     /// past `package_max_length` does.
     fn admits(&mut self, size: usize) -> bool;
+}
+
+/// A length callback's result, including a transport it closed before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Length {
+    /// The packet length, or zero while its header is incomplete.
+    Packet(usize),
+    /// The header is malformed.
+    Malformed,
+    /// The callback closed the transport; its numeric result is irrelevant.
+    Closed,
+}
+
+impl From<Option<usize>> for Length {
+    fn from(length: Option<usize>) -> Self {
+        length.map_or(Self::Malformed, Self::Packet)
+    }
 }
 
 /// The protocol a receive frames by.
@@ -186,6 +202,7 @@ impl<E: Effects> Recv<'_, E> {
     /// upstream's leaves it, before the loop reads, fails or returns.
     /// A callback that closed the socket may have freed the buffer, which upstream
     /// leaves alone then, so nothing is removed.
+    #[inline(always)]
     fn settle(&mut self) {
         if self.flag(FLAG_REMOVED) && !self.flag(FLAG_PAUSED) {
             self.start = 0;
@@ -308,13 +325,16 @@ impl<E: Effects> Recv<'_, E> {
     /// here, else read more (unless the socket left the reactor).
     #[inline(always)]
     fn get_length(&mut self, head: u32, drained: bool) -> Step {
-        let packet = self.effects.length(self.start, &mut self.flags);
-        let max = self.max() as usize;
-        let Some(packet) = packet else {
-            self.settle();
-            self.op(Op::LogMalformed, 0);
-            return self.fail(head);
+        let packet = match self.effects.length(self.start, &mut self.flags) {
+            Length::Packet(packet) => packet,
+            Length::Closed => return Step::Wait,
+            Length::Malformed => {
+                self.settle();
+                self.op(Op::LogMalformed, 0);
+                return self.fail(head);
+            }
         };
+        let max = self.max() as usize;
         if packet == 0 {
             self.settle();
             // The whole length header is here and holds no length.
@@ -519,6 +539,7 @@ mod tests {
         gone: u32,
         /// What `gone` becomes at dispatch number `gone_at` (a callback closing or pausing).
         gone_on_dispatch: u32,
+        length_result: Option<(Option<usize>, u32)>,
         gone_at: usize,
         dispatches: usize,
         wait: bool,
@@ -549,6 +570,7 @@ mod tests {
                 chunks,
                 gone: 0,
                 gone_on_dispatch: 0,
+                length_result: None,
                 gone_at: 1,
                 dispatches: 0,
                 wait: false,
@@ -616,11 +638,20 @@ mod tests {
                 Received::Bytes(read)
             })
         }
-        fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize> {
-            self.sync(flags, |n| {
+        fn length(&mut self, from: usize, flags: &mut u32) -> Length {
+            let length = self.sync(flags, |n| {
                 n.events.push(format!("length:{}", n.buffer.length - from));
+                if let Some((result, gone)) = n.length_result {
+                    n.gone = gone;
+                    return result;
+                }
                 Some(n.data()[from..].first().map_or(0, |&b| usize::from(b) + 1))
-            })
+            });
+            if *flags & (FLAG_REMOVED | FLAG_PAUSED) == FLAG_REMOVED {
+                Length::Closed
+            } else {
+                length.into()
+            }
         }
         fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {
             self.sync(flags, |n| {
@@ -727,6 +758,24 @@ mod tests {
         );
         assert_eq!(native.data(), b"\x03d", "the partial package stays");
         assert!(native.wait, "and waits for its last two bytes");
+    }
+
+    #[test]
+    fn length_callback_close_finishes_without_dispatch_or_protocol_error() {
+        for result in [None, Some(0), Some(2), Some(128)] {
+            let mut native = Native::new(Mode::Length, 16, vec![b"\x01a"]);
+            native.length_result = Some((result, FLAG_REMOVED));
+            assert_eq!(run(&mut native), Status::Ok, "callback result: {result:?}");
+            assert_eq!(native.events, ["recv:16", "length:2"]);
+        }
+    }
+
+    #[test]
+    fn length_callback_pause_keeps_the_buffered_package() {
+        let mut native = Native::new(Mode::Length, 16, vec![b"\x01a"]);
+        native.length_result = Some((Some(2), FLAG_REMOVED | FLAG_PAUSED));
+        assert_eq!(run(&mut native), Status::Ok);
+        assert_eq!(native.events, ["recv:16", "length:2", "package:\x01a"]);
     }
 
     #[test]

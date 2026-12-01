@@ -223,13 +223,6 @@ pub fn add<'a>(
     } else {
         (fd % c_int::from(config.reactor_num.get())).c_cast::<u8>()
     };
-    // The fd's last connection, closed on a reactor thread, published the slot with
-    // its last write: acquire that before reusing it.
-    conn.closed().load(Acquire);
-    // Upstream zeroes the slot up to `closed`; other reactor threads read `active`.
-    conn.active().store(false, Relaxed);
-    state.tables_ref().reset_connection(fd);
-
     // `sw_spinlock`, with `SW_SPINLOCK_LOOP_N`.
     let cpus = u32::from(swoole_rs_corebase::swr_v1_core_cpu_num());
     swoole_rs_corebase::utilities::swr_v1_utils_spinlock(Some(&gs.spinlock), cpus, 1024);
@@ -262,7 +255,6 @@ pub fn add<'a>(
         );
         return Err(sock);
     }
-    conn.open_session(session_id);
     let buffer_size = ls.socket_buffer_size.get().cast_unsigned();
     let socket = sock.socket();
     socket.edit(|s| {
@@ -302,7 +294,13 @@ pub fn add<'a>(
     if !ls.ssl {
         socket.edit(SocketFields::allow_direct_send);
     }
+    let guard = conn.hold_slot();
+    conn.closed().load(Acquire);
+    conn.active().store(false, Relaxed);
+    state.tables_ref().reset_connection(fd);
+    conn.open_session(session_id);
     init(serv, conn, ls, sock, server_fd, reactor_id);
+    drop(guard);
 
     let bounds = state.fd_bounds(gs);
     state.locked.lock();
@@ -425,7 +423,8 @@ pub(crate) fn incoming(
         return reactor.add(sock, Events::READ);
     }
     // Delayed receive waits for the resume command.
-    if !serv.config().enable_delay_receive.get() && !reactor.add(sock, Events::READ) {
+    conn.set_recv_paused(serv.config().enable_delay_receive.get());
+    if !conn.recv_paused() && !reactor.add(sock, Events::READ) {
         return false;
     }
     if serv.has_callback(crate::callbacks::CallbackKind::Connect)

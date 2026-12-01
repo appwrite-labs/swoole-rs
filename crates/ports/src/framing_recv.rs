@@ -17,9 +17,13 @@ pub use swoole_rs_clients::framing_recv::{default_length_func, swoole_hton64, sw
 pub(crate) struct PortSource<'a>(
     pub(crate) &'a PortConfig,
     pub(crate) swoole_rs_server::Connection<'a>,
+    pub(crate) core::ffi::c_long,
 );
 
 impl Source for PortSource<'_> {
+    fn is_live(self, socket: Socket<'_>) -> bool {
+        self.1.read_callback_live(self.2, socket)
+    }
     fn protocol(self) -> Protocol {
         self.0.protocol.get()
     }

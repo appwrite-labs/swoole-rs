@@ -72,15 +72,26 @@ impl DtlsSession {
     }
 }
 
-/// One read(2) of at most `size` bytes from `fd`, queued as a datagram. A failed
-/// read queues nothing; false when the queue can't grow.
-pub fn dtls_session_receive(owner: &DtlsSession, fd: c_int, size: usize) -> bool {
+/// The next step after reading a DTLS datagram or advancing its listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtlsRead {
+    Continue,
+    Wait,
+    Error(c_int),
+    Abort,
+}
+
+/// One read(2) of at most `size` bytes from `fd`, queued as a datagram.
+/// Empty and failed reads queue nothing and retain their distinct dispositions.
+pub fn dtls_session_receive(owner: &DtlsSession, fd: c_int, size: usize) -> DtlsRead {
     let mut room = Box::new_uninit_slice(size.min(DATAGRAM_MAX));
-    let (received, _) = lend_spare(&mut room, |spare| {
-        spare.read_fd(fd)?;
-        Some(Box::from(&*spare.written()))
+    let (received, _) = lend_spare(&mut room, |spare| match spare.read_fd(fd) {
+        None => DtlsRead::Error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+        Some(0) => DtlsRead::Wait,
+        Some(_) if queue(owner, Box::from(&*spare.written())) => DtlsRead::Continue,
+        Some(_) => DtlsRead::Abort,
     });
-    received.is_none_or(|bytes| queue(owner, bytes))
+    received
 }
 
 /// A copy of `data` queued as one datagram: as many of its bytes as upstream's `u16`
@@ -536,7 +547,29 @@ mod tests {
     #[test]
     fn a_failed_read_queues_no_datagram() {
         let owner = Owner::new();
-        assert!(dtls_session_receive(owner.session(), -1, 5));
+        assert_eq!(
+            dtls_session_receive(owner.session(), -1, 5),
+            DtlsRead::Error(libc::EBADF)
+        );
+        assert!(owner.session().queue.with_taken(|queue| queue.is_empty()));
+    }
+
+    #[test]
+    fn empty_and_would_block_reads_queue_no_datagram() {
+        use std::os::fd::AsRawFd;
+        let owner = Owner::new();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(socket.local_addr().unwrap()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            dtls_session_receive(owner.session(), socket.as_raw_fd(), 5),
+            DtlsRead::Error(libc::EAGAIN)
+        );
+        assert_eq!(socket.send(b"").unwrap(), 0);
+        assert_eq!(
+            dtls_session_receive(owner.session(), socket.as_raw_fd(), 5),
+            DtlsRead::Wait
+        );
         assert!(owner.session().queue.with_taken(|queue| queue.is_empty()));
     }
 
@@ -545,7 +578,10 @@ mod tests {
         let owner = Owner::new();
         let [read, write] = crate::sys::pipe().unwrap();
         assert_eq!(crate::sys::write(write, b"abc"), Some(3));
-        assert!(dtls_session_receive(owner.session(), read, 5));
+        assert_eq!(
+            dtls_session_receive(owner.session(), read, 5),
+            DtlsRead::Continue
+        );
         _ = crate::sys::close(read);
         _ = crate::sys::close(write);
         assert_eq!(owner.read(3).1, b"abc");

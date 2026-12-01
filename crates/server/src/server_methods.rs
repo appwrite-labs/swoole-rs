@@ -406,7 +406,7 @@ mod tests {
         let owned = swoole_rs_corebase::reactor::OwnedSocket::new(Box::new(sock));
         crate::Connection::from(&connections[3]).hold_socket(owned);
         connections[3].reactor_id.set(1);
-        connections[3].session_id.set(7);
+        connections[3].session_id.store(7, Relaxed);
         connections[3].active.store(true, Relaxed);
         let mut sessions: Vec<_> = (0..8)
             .map(|id| SessionRecord {

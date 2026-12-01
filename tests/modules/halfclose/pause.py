@@ -123,7 +123,9 @@ def run(engine, repeat, coroutines, tls_env, immediate_only=False):
                             elif scenario == 'force':
                                 require(control(port, f'force:{name}')['ok'], 'forced close rejected')
                             elif scenario == 'close-resume':
-                                require(control(port, f'finish:{name}')['ok'], 'queued close/resume rejected')
+                                result = control(port, f'finish:{name}')['ok']
+                                require(result == {'closed': True, 'resumed': False, 'closing_error': True},
+                                        f'queued close must reject resume as closing: {result}')
                                 if TLS_CONTEXT is None:
                                     sock.shutdown(socket.SHUT_WR)
                                 drain(sock)
