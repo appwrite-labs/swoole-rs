@@ -369,6 +369,40 @@ def test_budget(engine, name, mode):
     assert outcome in (base if mode == 'base' else process)
 
 
+H2_BUDGET_CASES = [name for name in BUDGET_CASES if name.startswith('h2-budget')]
+
+
+@pytest.mark.parametrize('name', H2_BUDGET_CASES)
+def test_coroutine_budget(engine, name):
+    """#6022: a standalone Swoole\\Coroutine\\Http\\Server connection's HTTP/2 session and
+    streams share its own connection_max_memory, as a server port's do in base mode: the
+    same attacks end the same way, and the server goes on serving."""
+    attack, budget, base, _ = BUDGET_CASES[name]
+    env = {**(SERVER_ENV or {}), 'TEST_MODE': 'coroutine', 'TEST_MEMORY': str(budget)}
+    with server(engine, Path(__file__).with_name('abuse.php'), env) as (port, _):
+        assert request(port)[0] == 200
+        outcome = attack(port)
+        print(f'{name} coroutine {engine.name}: {outcome}')
+        assert request(port)[0] == 200, 'the server stops serving after the attack'
+    assert outcome in base
+
+
+def test_coroutine_refused_sessions_are_released(engine):
+    """Sessions the budget refuses release their HTTP context (#6022): 300 in a row each end
+    with GOAWAY ENHANCE_YOUR_CALM, the worker's RSS stays flat, and the server goes on serving."""
+    env = {**(SERVER_ENV or {}), 'TEST_MODE': 'coroutine', 'TEST_MEMORY': str(128 * KIB)}
+    with server(engine, Path(__file__).with_name('abuse.php'), env) as (port, proc):
+        assert h2_outcome(port, b'') == 'goaway 11'
+        pid = engine.pid(proc)
+        before = kib(pid, 'VmRSS')
+        outcomes = {h2_outcome(port, b'') for _ in range(300)}
+        growth = kib(pid, 'VmRSS') - before
+        print(f'refused sessions {engine.name}: {outcomes}; RSS +{growth / MIB:.2f} MiB')
+        assert request(port)[0] == 200, 'the server stops serving after the refusals'
+    assert outcomes == {'goaway 11'}
+    assert growth < MIB
+
+
 def process_group(group):
     """The isolated server group: process-mode output also lives outside the PHP worker."""
     result = set()
