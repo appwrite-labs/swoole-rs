@@ -20,6 +20,30 @@ witness is crates/server's `worker_methods::tests::abort_and_reset`.
 protocol/type/request settings, start-id narrowing, allocation refusal and the
 missing-listener error. Production callers pass the server's native effects
 explicitly; there is no test-only replacement for method routing.
+It also checks that pool cleanup unlinks only Unix socket paths, including when
+a TCP listener uses port zero. The methods' scripted listener test covers failed
+creation leaving no address, retry succeeding, and a second listen preserving
+the first listener and address without attempting another socket creation.
+
+The v6.3.0 `core-tests/src/os/process_pool.cpp` cases below run against real sockets
+in `native_methods.rs`; a failed Unix bind preserves its regular file, a repeated
+TCP listen preserves the first listener and address, and TCP teardown preserves
+a file named for its host. The tests initialize the socket IPC record directly;
+pool allocation is covered separately above.
+
+| Upstream test | Rust test |
+| --- | --- |
+| `process_pool.failed_unix_listen_can_retry` | `failed_unix_listen_can_retry` |
+| `process_pool.listen_only_once` | `listen_only_once` |
+| `process_pool.tcp_listener_destroy_does_not_unlink_address` | `tcp_listener_destroy_does_not_unlink_address` |
+
+`fork_exec.rs` checks refusal without invoking the callback and verifies that the
+child resets the parent's reactor and signal handlers while the parent keeps them.
+The existing lifecycle test preserves a child callback's deferred error.
+The Linux `process-failures` gate (`failures.py`/`failures.php`) runs real PHP callback replacement,
+pipe-construction failure/retry under a temporary descriptor limit, Unix listen
+failure/retry and double-listen checks. It also injects an `F_GETFL` failure
+on a listening socket and checks the exception and eventual Unix path cleanup.
 
 `pool_owners.rs` checks reentrant bus ownership and IPC visibility across processes.
 The IPC regression places the pool record in shared memory and uses a pipe to make

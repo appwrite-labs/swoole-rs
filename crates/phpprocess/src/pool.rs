@@ -3,7 +3,7 @@
 use crate::{
     host::{self, Callable},
     process::set_worker_of,
-    report::{INVALID_PARAMS, OPERATION_NOT_SUPPORT, cli, fatal, notice, set_last_error},
+    report::{INVALID_PARAMS, OPERATION_NOT_SUPPORT, cli, errno, fatal, notice, set_last_error},
 };
 use process::process_pool::IpcMode;
 use process::process_pool::{Hooks, MessageFn, PoolRef, RecvData, WorkerFn};
@@ -681,17 +681,21 @@ fn on(call: &Call) {
             return;
         }
     };
-    // The slot lets go first: a destructor that bails out leaves it empty.
+    let Some(created) = Callable::create(callback) else {
+        call.set_bool(false);
+        return;
+    };
+    // Validate first, so a rejected callable leaves the previous handler intact.
+    // The slot then lets go: a destructor that bails out leaves it empty.
     if let Some(old) = slot.replace(None) {
         drop(old);
         if swoole_rs_zend::bailout::pending() {
             return;
         }
     }
-    let created = Callable::create(callback);
     // The old callable's destructor may have called on() for this event: this
     // call's callable replaces the one that stored, which drops.
-    drop(slot.replace(created));
+    drop(slot.replace(Some(created)));
     call.set_bool(true);
 }
 
@@ -745,12 +749,23 @@ fn listen(call: &Call) {
         port.c_cast::<c_int>(),
         backlog.c_cast::<c_int>(),
     );
-    if let Some(listener) = swoole_rs_server::view::pool_ipc_listener(view) {
-        _ = listener
-            .socket()
-            .edit(|record| record.set_fd_option_or_warn(0, 1));
+    if !listened {
+        call.set_bool(false);
+        return;
     }
-    call.set_bool(listened);
+    let configured = swoole_rs_server::view::pool_ipc_listener(view).is_some_and(|listener| {
+        listener
+            .socket()
+            .edit(|record| record.set_fd_option_or_warn(0, 1))
+    });
+    if !configured {
+        call.throw(
+            exception(),
+            c"failed to set socket nonblock",
+            i64::from(errno()),
+        );
+    }
+    call.set_bool(configured);
 }
 
 fn write(call: &Call) {

@@ -225,6 +225,9 @@ def plan(args, reports):
     if 'process' in modules:
         script('process-signals', 'tests/modules/process/signals.py',
                *php, *engines, *report('process-signals'))
+        if sys.platform == 'linux':
+            script('process-failures', 'tests/modules/process/failures.py',
+                   *php, *engines, *report('process-failures'))
     if 'error' in modules and integrate:
         script('error-php', 'tests/modules/error/php.py', '--source', ROOT / 'target/upstream/src',
                *php, *engines, *report('error-php'))

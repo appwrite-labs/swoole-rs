@@ -228,7 +228,8 @@ pub struct PoolIpc {
 struct Stream {
     listener: Option<Connection>,
     file: Option<CString>,
-    port: c_int,
+    /// A TCP port, including port zero; Unix listeners have no port.
+    port: Option<c_int>,
     connection: Option<Connection>,
     response: Option<Vec<u8>>,
 }
@@ -733,7 +734,7 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
     let stream = listener.then_some(Stream {
         listener: None,
         file: None,
-        port: 0,
+        port: None,
         connection: None,
         response: None,
     });
@@ -744,22 +745,28 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
 }
 
 /// Free the state, which the caller takes back from the handle [`pool_ipc_new`]
-/// leaked; `close` frees the listener. A listener's address is a socket file,
-/// unlinked as upstream does (a TCP host is unlinked too, harmlessly).
+/// leaked; `close` frees the listener. Only a Unix listener's address names a
+/// socket file to unlink; a TCP host is never a file owned by the pool.
 pub fn pool_ipc_free(ipc: PoolIpc, close: impl FnOnce(Connection)) {
     if let Some(stream) = ipc.stream
         && let Some(listener) = stream.listener
     {
-        if let Some(file) = &stream.file {
+        if stream.port.is_none()
+            && let Some(file) = &stream.file
+        {
             _ = crate::sys::unlink(file);
         }
         close(listener);
     }
 }
 
-/// Record a stream listener's address before it is created: false when the pool
+/// Record a stream listener's address after it is created: false when the pool
 /// has no stream socket.
-pub(crate) fn swr_v1_process_pool_ipc_address(ipc: &mut PoolIpc, host: &CStr, port: c_int) -> bool {
+pub(crate) fn swr_v1_process_pool_ipc_address(
+    ipc: &mut PoolIpc,
+    host: &CStr,
+    port: Option<c_int>,
+) -> bool {
     let Some(stream) = ipc.stream.as_mut() else {
         return false;
     };
@@ -770,7 +777,7 @@ pub(crate) fn swr_v1_process_pool_ipc_address(ipc: &mut PoolIpc, host: &CStr, po
 
 /// `ProcessPool::dispatch_sync(data, len)` (`blocking`): connect to the stream listener, send
 /// `data` length-prefixed (big-endian) and close; false on any failure. A unix
-/// listener records port 0, which a TCP one can't be reached on.
+/// listener has no port, distinct from TCP port zero.
 ///
 /// `ProcessPool::dispatch(data)`: the same over a [`crate::process::stream::Stream`], which, as upstream's,
 /// connects a Unix socket whatever the listener's port, and fails only when that connect does.
@@ -802,14 +809,14 @@ pub(crate) fn swr_v1_process_pool_ipc_send(
         stream.flush();
         return true;
     }
-    if stream.port == 0 {
+    let Some(port) = stream.port else {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::OsStr::from_bytes(file.as_bytes());
         return std::os::unix::net::UnixStream::connect(path)
             .and_then(|socket| send(socket, data))
             .is_ok();
-    }
-    let (Ok(host), Ok(port)) = (file.to_str(), u16::try_from(stream.port)) else {
+    };
+    let (Ok(host), Ok(port)) = (file.to_str(), u16::try_from(port)) else {
         return false;
     };
     std::net::TcpStream::connect((host, port))
@@ -842,7 +849,7 @@ pub fn swr_v1_process_pool_ipc_listener(ipc: &PoolIpc) -> Option<&Connection> {
 #[cfg(test)]
 pub(crate) fn pool_ipc_address(ipc: &PoolIpc) -> Option<(&CStr, c_int)> {
     let stream = ipc.stream.as_ref()?;
-    Some((stream.file.as_deref()?, stream.port))
+    Some((stream.file.as_deref()?, stream.port.unwrap_or(0)))
 }
 
 /// The connection being served (`stream_info_->last_connection`), if any.
@@ -1077,7 +1084,11 @@ mod tests {
         let ipc = pool_ipc_new(false);
         // SAFETY: a live handle.
         unsafe {
-            assert!(!swr_v1_process_pool_ipc_address(&mut *ipc, c"/tmp/x", 1));
+            assert!(!swr_v1_process_pool_ipc_address(
+                &mut *ipc,
+                c"/tmp/x",
+                Some(1)
+            ));
             assert!(pool_ipc_address(&*ipc).is_none());
             assert!(swr_v1_process_pool_ipc_listener(&*ipc).is_none());
             pool_ipc_free(*Box::from_raw(ipc), |_| {});
