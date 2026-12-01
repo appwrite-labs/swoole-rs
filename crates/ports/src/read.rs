@@ -908,23 +908,26 @@ pub(crate) mod tests {
 
     #[test]
     fn a_trickled_head_closes_past_the_header_timeout() {
-        use std::thread::sleep;
-        use std::time::Duration;
-        let past = || sleep(Duration::from_millis(300));
-        // A request line, then a header that never ends: each read is one more byte,
-        // the first at once and the second past the 0.2 s timeout.
-        for (head, more, timeout, closes) in [
-            (&b"GET / HTTP/1.1\r\nHost: x\r\nX"[..], b"xy", 0.2, true),
-            (b"GET / HT", b"TP", 0.2, true),
+        // Reads checked in time see a 60 s timeout; reads checked late come at least
+        // 300 ms after the clock started and see 0.2 s. Neither depends on how fast
+        // the test runs.
+        const IN_TIME: f64 = 60.0;
+        const SHORT: f64 = 0.2;
+        let past = || std::thread::sleep(std::time::Duration::from_millis(300));
+        // A request line, then a header that never ends: each read is one more byte.
+        for (head, more, late, closes) in [
+            (&b"GET / HTTP/1.1\r\nHost: x\r\nX"[..], b"xy", SHORT, true),
+            (b"GET / HT", b"TP", SHORT, true),
             (b"GET / HTTP/1.1\r\nX", b"xy", 0.0, false),
         ] {
             let mut f = fake(&[head]);
-            f.header_timeout = timeout;
+            f.header_timeout = IN_TIME;
             run(Readable::Http, &mut f);
             f.incoming.insert(0, vec![more[0]]);
             run(Readable::Http, &mut f);
             assert!(!f.effects.contains(&Effect::Close), "within the timeout");
             past();
+            f.header_timeout = late;
             f.incoming.insert(0, vec![more[1]]);
             run(Readable::Http, &mut f);
             assert_eq!(f.effects.contains(&Effect::Close), closes, "{head:?}");
@@ -939,10 +942,11 @@ pub(crate) mod tests {
         // A head completed on a later read is dispatched in time, and closed past it.
         for late in [false, true] {
             let mut f = fake(&[b"GET / HTTP/1.1\r\n"]);
-            f.header_timeout = 0.2;
+            f.header_timeout = IN_TIME;
             run(Readable::Http, &mut f);
             if late {
                 past();
+                f.header_timeout = SHORT;
             }
             f.incoming.insert(0, b"\r\n".to_vec());
             run(Readable::Http, &mut f);
