@@ -149,7 +149,12 @@ def plan(args, reports):
     def report(name):
         return ['--output', str(reports / (name + '.json'))]
     def pytest(name, path, *options):
-        add(name, python, '-m', 'pytest', '-q', path, *options, '--junitxml', str(reports / (name + '.xml')))
+        # Pinned to this checkout (#6006): pytest takes its rootdir, and with it
+        # pytest.ini's pythonpath, from the common ancestor of every path-like argument,
+        # so an absolute --php or --engine outside a nested worktree would otherwise
+        # import tools.harness and collect fixtures from the enclosing checkout.
+        add(name, python, '-m', 'pytest', '-q', '-c', str(ROOT / 'pytest.ini'), '--rootdir', str(ROOT),
+            path, *options, '--junitxml', str(reports / (name + '.xml')))
     php = ['--php', args.php]
     for extension in args.php_extension:
         php += ['--php-extension', extension]

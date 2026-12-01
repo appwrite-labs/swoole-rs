@@ -20,6 +20,12 @@ PHPTs (see [corpus](../corpus/README.md)). `EXT` is a path to a built
 | Timer fork / bailout | `python3 -m pytest tests/modules/timer --engine upstream=EXT --engine cargo=EXT` |
 | Pinned Hyperf skeleton | `python3 corpus/thirdparty/hyperf.py --prepare`, then corpus project `12-hyperf-skeleton` ([scope](../corpus/thirdparty/README.md)) |
 
+Run the pytest commands from the checkout root. In a worktree nested inside
+another checkout (`.claude/worktrees/<name>`), an absolute `--php` or `--engine`
+path outside the worktree makes pytest take the enclosing checkout as its
+rootdir; `tests/conftest.py` then stops with the command to use, which adds
+`-c "$PWD/pytest.ini" --rootdir "$PWD"`. `tools/dev.py` always passes both.
+
 Tests run in isolated process groups on ephemeral ports. Fixed-port PHPTs and
 the Hyperf app run serially. Application tests do not fetch dependencies;
 `--prepare` does that explicitly.
