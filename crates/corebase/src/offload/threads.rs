@@ -129,6 +129,7 @@ impl HeapEvent {
 fn write_token(mut token: &[u8], mut write: impl FnMut(&[u8]) -> Option<usize>) -> bool {
     while !token.is_empty() {
         match write(token) {
+            Some(written) if written == token.len() => return true,
             Some(0) => {
                 crate::sys::set_errno(libc::EPIPE);
                 return false;
