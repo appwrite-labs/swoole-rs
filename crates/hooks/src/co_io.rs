@@ -135,15 +135,18 @@ pub(crate) fn ops() -> &'static Ops {
 }
 
 /// A socket timeout's timer milliseconds: at least `SW_TIMER_MIN_SEC`, rounded up
-/// once read to the microsecond (#5930). The timer counts whole milliseconds from a
-/// truncated now, so upstream's truncated `sec2msec` could end a wait up to 2 ms
-/// before its timeout, and a `TimeoutController` would still see time left; rounded
-/// up, it ends less than `SW_TIMER_MIN_SEC` early.
+/// (#5930). The timer counts whole milliseconds from a truncated now, so upstream's
+/// truncated `sec2msec` could end a wait up to 2 ms before its timeout, and a
+/// `TimeoutController` would still see time left; rounded up, it ends less than
+/// `SW_TIMER_MIN_SEC` early. A picosecond of slack keeps float error (0.3 s reads
+/// as 300.00000000000006 ms) from adding a whole millisecond.
 fn timeout_msec(timeout: f64) -> c_long {
-    let seconds = timeout.max(swoole_rs_corebase::timer::MIN_SEC);
-    // A float's cast saturates: an infinite timeout is the longest the timer holds.
-    let micros = swoole_rs_corebase::CCast::c_cast::<u64>(seconds * 1_000_000.0 + 0.5);
-    c_long::try_from(micros.div_ceil(1000)).unwrap_or(c_long::MAX)
+    use swoole_rs_corebase::CCast;
+    let ms = timeout.max(swoole_rs_corebase::timer::MIN_SEC) * 1000.0 - 1e-9;
+    // A float's cast truncates and saturates; one more when that dropped a fraction.
+    let whole = ms.c_cast::<u64>();
+    let up = whole.saturating_add(u64::from(whole.c_cast::<f64>() < ms));
+    c_long::try_from(up).unwrap_or(c_long::MAX)
 }
 
 mod native {
@@ -783,16 +786,14 @@ mod tests {
             (0.3, 300),
             (0.4997, 500),
             (0.499_001, 500),
+            (0.300_000_4, 301),
             (1.5, 1500),
             (0.0001, 1),
             (f64::NAN, 1),
         ] {
             assert_eq!(timeout_msec(timeout), ms, "{timeout}");
         }
-        assert_eq!(
-            timeout_msec(f64::INFINITY),
-            u64::MAX.div_ceil(1000).c_cast::<c_long>()
-        );
+        assert_eq!(timeout_msec(f64::INFINITY), c_long::MAX);
     }
 
     /// The ordered gate's former scenarios 931..1003: upstream's `TimerController`
