@@ -146,6 +146,21 @@ fn file_paths_must_have_a_terminator() {
 }
 
 #[test]
+fn truncated_spill_is_rejected_before_growing_the_buffer() {
+    let dir = directory("short-spill");
+    let task = file_packet(&dir, &vec![b'x'; LARGE]);
+    let path = dir.join("payload");
+    std::fs::write(&path, b"short").unwrap();
+    let mut buffer = OwnedString::default();
+    let capacity = buffer.size();
+    let package = Packed::from_package(task.packed().bytes()).unwrap();
+    assert!(package.unpack(&mut buffer).is_none());
+    assert_eq!(buffer.size(), capacity);
+    assert_eq!(std::fs::read(path).unwrap(), b"short");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn valid_file_packets_can_be_peeked_then_consumed() {
     let dir = directory("peek");
     let data = vec![b'x'; LARGE];
