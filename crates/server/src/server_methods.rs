@@ -3,9 +3,7 @@
 //! context. Each method fills the context the way its C++ forward did and runs over
 //! it in Rust.
 
-use crate::Mode;
 use crate::factory::{CLOSE_ACTIVELY, CLOSE_RESET};
-use crate::records::Lookup;
 use core::ffi::{c_int, c_long};
 use std::ffi::CString;
 use swoole_rs_corebase::CCast;
@@ -217,7 +215,10 @@ pub fn get_tasking_num(serv: view::Server<'_>) -> u32 {
 
 pub use crate::dispatch::{add_port, add_systemd_socket};
 
-pub use crate::send::{send, send_event_to_connection, send_parts, send_to_connection};
+pub use crate::send::{
+    has_kernel_nobufs_error, send, send_event_to_connection, send_parts, send_to_connection,
+    send_with_nobufs,
+};
 
 /// `Server::set_document_root(path)`, before the server starts.
 #[expect(
@@ -237,49 +238,6 @@ pub(crate) fn master_timer() -> Option<swoole_rs_corebase::timer::Held> {
             crate::control::master_timer(serv);
         }
     })
-}
-
-/// `Server::has_kernel_nobufs_error(session_id)`: whether a send to the session's
-/// socket, or the sending worker's pipe when forwarded, hit `ENOBUFS` since the
-/// last call (which clears it). Only the sending thread's socket records may be
-/// read: another worker can close the destination while a send is in flight.
-#[must_use]
-pub fn has_kernel_nobufs_error(serv: view::Server<'_>, session_id: c_long) -> bool {
-    let state = serv.state();
-    let Some(session) = state.session(session_id) else {
-        return false;
-    };
-    let fd = session.fd();
-    if fd == 0 || session.id() != session_id {
-        return false;
-    }
-    let owner = session.reactor_bits() & 0xff;
-    let config = state.config_ref();
-    if config.mode_ != Mode::Process {
-        if owner == swoole_rs_corebase::process::methods::swoole_get_worker_id() {
-            return state
-                .connection(c_long::from(fd), Lookup::ByFd)
-                .filter(|conn| conn.is_active() && conn.session_id() == session_id)
-                .and_then(crate::Connection::socket)
-                .is_some_and(|socket| socket.take_kernel_nobufs());
-        }
-        return crate::objects::in_worker_bus(
-            state,
-            config,
-            serv.worker_pipe(u16::try_from(owner).unwrap_or(u16::MAX), true),
-            |pipe| pipe.take_kernel_nobufs(),
-        )
-        .unwrap_or(false);
-    }
-    // Process workers send through their own reactor pipe, never the client's socket.
-    let pipes = i64::from(state.tables_ref().reactor_pipe_num.get());
-    let Some(index) = session_id.checked_rem(pipes) else {
-        return false;
-    };
-    let id = i64::from(owner) + index * i64::from(config.reactor_num.get());
-    let id = u16::try_from(id).unwrap_or(u16::MAX);
-    serv.worker_pipe(id, false)
-        .is_some_and(|pipe| pipe.take_kernel_nobufs())
 }
 
 pub use crate::dispatch::{sendfile, sendfile_with_cleanup};
@@ -385,7 +343,9 @@ pub fn swr_v1_server_command_result(serv: view::Server<'_>, request_id: i64, mes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Mode;
     use crate::records::ConnectionRecord;
+    use crate::records::Lookup;
     use core::ffi::c_void;
 
     /// A server whose state and config are null: the methods under test read neither.

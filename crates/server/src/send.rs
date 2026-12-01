@@ -26,11 +26,85 @@ fn error(level: swoole_rs_corebase::log::LogLevel, code: E, message: core::fmt::
     log::error_log(level, code as c_int, c"Server::send_to_connection", message);
 }
 
+/// `Server::has_kernel_nobufs_error(session_id)`: whether a send to the session's
+/// socket, or the sending worker's pipe when forwarded, hit `ENOBUFS` since the
+/// last call (which clears it). Only the sending thread's socket records may be
+/// read: another worker can close the destination while a send is in flight.
+#[must_use]
+pub fn has_kernel_nobufs_error(serv: Server<'_>, session_id: core::ffi::c_long) -> bool {
+    let state = serv.state();
+    let Some(session) = state.session(session_id) else {
+        return false;
+    };
+    let fd = session.fd();
+    if fd == 0 || session.id() != session_id {
+        return false;
+    }
+    let owner = session.reactor_bits() & 0xff;
+    let config = state.config_ref();
+    if config.mode_ != Mode::Process {
+        if owner == swoole_rs_corebase::process::methods::swoole_get_worker_id() {
+            return state
+                .connection(core::ffi::c_long::from(fd), Lookup::ByFd)
+                .filter(|conn| conn.is_active() && conn.session_id() == session_id)
+                .and_then(crate::Connection::socket)
+                .is_some_and(|socket| socket.take_kernel_nobufs());
+        }
+        return crate::objects::in_worker_bus(
+            state,
+            config,
+            serv.worker_pipe(u16::try_from(owner).unwrap_or(u16::MAX), true),
+            |pipe| pipe.take_kernel_nobufs(),
+        )
+        .unwrap_or(false);
+    }
+    // Process workers send through their own reactor pipe, never the client's socket.
+    let pipes = i64::from(state.tables_ref().reactor_pipe_num.get());
+    let Some(index) = session_id.checked_rem(pipes) else {
+        return false;
+    };
+    let id = i64::from(owner) + index * i64::from(config.reactor_num.get());
+    let id = u16::try_from(id).unwrap_or(u16::MAX);
+    serv.worker_pipe(id, false)
+        .is_some_and(|pipe| pipe.take_kernel_nobufs())
+}
+
 /// `Server::send(session_id, data, length)`: through the factory, then the server's,
 /// port's and worker's counts. A base or thread mode worker that owns the session
 /// sends it here, as `BaseFactory::finish` would. The length narrows to `uint32_t`,
 /// as the C++ callers' `ZSTR_LEN` did.
+#[must_use]
 pub fn send(serv: Server<'_>, session_id: core::ffi::c_long, data: &[u8]) -> bool {
+    send_resolved(serv, session_id, data).0
+}
+
+/// A coroutine send and its ENOBUFS flag. A completed direct write already owns
+/// the connection; consume its flag before another lookup would find it again.
+/// An output-yield refusal leaves the flag for the caller's retry.
+#[must_use]
+pub fn send_with_nobufs(
+    serv: Server<'_>,
+    session_id: core::ffi::c_long,
+    data: &[u8],
+) -> (bool, bool) {
+    let (sent, direct) = send_resolved(serv, session_id, data);
+    let nobufs = (sent || log::last_error() != E::SW_ERROR_OUTPUT_SEND_YIELD as c_int)
+        && direct.map_or_else(
+            || has_kernel_nobufs_error(serv, session_id),
+            |conn| {
+                conn.socket()
+                    .is_some_and(|socket| socket.take_kernel_nobufs())
+            },
+        );
+    (sent, nobufs)
+}
+
+#[inline]
+fn send_resolved<'a>(
+    serv: Server<'a>,
+    session_id: core::ffi::c_long,
+    data: &[u8],
+) -> (bool, Option<Connection<'a>>) {
     let len = data.len().c_cast::<u32>();
     let info = || DataHead {
         fd: session_id,
@@ -49,7 +123,7 @@ pub fn send(serv: Server<'_>, session_id: core::ffi::c_long, data: &[u8]) -> boo
             // The session's own slot, which its lookup by id would find again.
             let port = state.port_by_server_fd(conn.server_fd());
             crate::shared::count_sent(state, port.and_then(|port| port.config().counters()), len);
-            return true;
+            return (true, Some(conn));
         }
         to_connection(serv, &info(), data, first.map(|(sent, _)| sent), send_file)
     } else {
@@ -59,7 +133,7 @@ pub fn send(serv: Server<'_>, session_id: core::ffi::c_long, data: &[u8]) -> boo
     if sent {
         crate::shared::count_send(state, session_id, len);
     }
-    sent
+    (sent, None)
 }
 
 /// Whether `BaseFactory::finish` would send to `session_id` from this worker: it owns
@@ -1225,6 +1299,26 @@ mod tests {
             a.send(ServerEvent::SendFile, 1, &task(b"no-such-file")),
             SW_ERR
         );
+    }
+
+    #[test]
+    fn coroutine_sends_take_nobufs_for_direct_and_queued_output() {
+        for direct in [true, false] {
+            let mut a = Accepted::new();
+            a.live.config_mut().mode_ = Mode::Base;
+            a.sock().edit(|socket| {
+                socket.direct_send = direct;
+                socket.kernel_nobufs = true;
+            });
+            assert_eq!(send_with_nobufs(a.serv(), 1, b"first"), (true, true));
+            assert_eq!(send_with_nobufs(a.serv(), 1, b"second"), (true, false));
+            a.sock().edit(|socket| socket.kernel_nobufs = true);
+            assert!(send(a.serv(), 1, b"plain"));
+            assert!(
+                a.sock().read(|socket| socket.kernel_nobufs),
+                "plain sends leave the flag"
+            );
+        }
     }
 
     #[test]
