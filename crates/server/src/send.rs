@@ -277,6 +277,7 @@ pub(crate) fn resume_read(
     sock: swoole_rs_corebase::reactor::Heap<'_>,
 ) -> bool {
     if conn.recv_paused()
+        || conn.recv_shutdown()
         || conn.timer().is_some()
         || conn.closed().load(core::sync::atomic::Ordering::Relaxed) != 0
         || conn.peer_closed()
@@ -420,6 +421,9 @@ fn to_connection(
     }
     if close && i32::from(info.ext_flags) & crate::factory::CLOSE_RESET != 0 {
         conn.set_close_reset(true);
+    }
+    if close && i32::from(info.ext_flags) & crate::factory::CLOSE_ABORT != 0 {
+        conn.set_close_force(true);
     }
     if close && (conn.close_reset() || conn.close_force() || conn.peer_closed()) {
         crate::conn_io::close_connection(serv, reactor, Some(sock));

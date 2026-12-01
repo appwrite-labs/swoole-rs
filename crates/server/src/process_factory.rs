@@ -10,15 +10,12 @@ use swoole_rs_corebase::process::worker_record::WorkerType;
 use swoole_rs_corebase::{DataHead, log};
 
 use crate::base_factory::{SendData, low16};
-use crate::callbacks::{CallbackKind, EventSlot};
 use crate::dispatch::schedule_worker;
-use crate::factory::{CLOSE_ACTIVELY, CLOSE_RESET};
+use crate::factory::CLOSE_ACTIVELY;
 use crate::hybrid::hybrid;
 use crate::records::Lookup;
 use crate::view;
-use swoole_rs_corebase::log::LogLevel::{
-    SW_LOG_NOTICE as NOTICE, SW_LOG_TRACE as TRACE, SW_LOG_WARNING as WARNING,
-};
+use swoole_rs_corebase::log::LogLevel::{SW_LOG_TRACE as TRACE, SW_LOG_WARNING as WARNING};
 
 pub(crate) mod native;
 
@@ -37,7 +34,6 @@ pub(crate) enum Pipe {
 const DISPATCH_DISCARD_PACKET: c_int = -1;
 const DISPATCH_CLOSE_CONNECTION: c_int = -2;
 /// `SW_ERROR_*`.
-const SESSION_CLOSING: c_int = swoole_rs_error::ErrorCode::SW_ERROR_SESSION_CLOSING as c_int;
 const SESSION_CLOSED: c_int = swoole_rs_error::ErrorCode::SW_ERROR_SESSION_CLOSED as c_int;
 const SESSION_NOT_EXIST: c_int = swoole_rs_error::ErrorCode::SW_ERROR_SESSION_NOT_EXIST as c_int;
 const OUTPUT_BUFFER_OVERFLOW: c_int =
@@ -100,7 +96,6 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
     let close_owner = if event == Some(ServerEvent::Close) {
         serv.worker_record(target)
             .map(swoole_rs_corebase::process::worker_record::Worker::pid)
-            .filter(|pid| *pid > 0)
     } else {
         None
     };
@@ -111,6 +106,14 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
         && let Some(conn) = serv.state().connection(session, Lookup::Verified)
     {
         conn.set_close_worker(Some((target, pid)));
+        if (pid <= 0 || conn.close_callback_pid().load(Relaxed) > 0)
+            && let Some(thread) = serv
+                .state()
+                .tables_ref()
+                .reactor_thread(usize::from(conn.reactor_id()))
+        {
+            thread.last_worker_exit.set(None);
+        }
     }
     sent
 }
@@ -187,21 +190,21 @@ pub(crate) fn end(serv: view::Server<'_>, session: c_long, flags: c_int) -> bool
         log::error_log(TRACE, SESSION_NOT_EXIST, c"ProcessFactory::end", m);
         return false;
     };
-    // Reset the send buffer: close immediately.
-    if flags & CLOSE_RESET != 0 {
-        conn.set_close_reset(true);
-    }
-    // The server closes the connection itself.
-    if flags & CLOSE_ACTIVELY != 0 {
-        conn.set_close_actively(true);
-    }
+    let (fd, reactor_id) = {
+        let _guard = conn.hold_slot();
+        if !conn.current_session(session) {
+            log::set_last_error(SESSION_NOT_EXIST);
+            return false;
+        }
+        (conn.fd(), i16::from(conn.reactor_id()))
+    };
     // Only an active close may be in another worker's binding: forward it there.
-    if conn.close_actively() {
+    if flags & CLOSE_ACTIVELY != 0 {
         let hash = config.dispatch_mode.get().is_hash();
         let worker = if hash {
-            scheduled(serv, conn.fd())
+            scheduled(serv, fd)
         } else {
-            i64::from(conn.fd())
+            i64::from(fd)
                 .checked_rem(config.worker_num.get().into())
                 .unwrap_or(0)
         };
@@ -209,47 +212,15 @@ pub(crate) fn end(serv: view::Server<'_>, session: c_long, flags: c_int) -> bool
         if !(is_worker && (!hash || worker == current_worker())) {
             let mut close = SendData::empty(DataHead {
                 kind: ServerEvent::Close.code(),
+                ext_flags: low16(flags),
                 fd: session,
-                reactor_id: i16::from(conn.reactor_id()),
+                reactor_id,
                 ..DataHead::default()
             });
             return hybrid().process_send(serv, Pipe::Close(worker_id(worker)), &mut close);
         }
     }
-    if conn.closing() {
-        let m = format_args!("session#{session} is closing");
-        log::error_log(NOTICE, SESSION_CLOSING, c"ProcessFactory::end", m);
-        return false;
-    }
-    if !(conn.close_force() || conn.close_reset()) && conn.closed().load(Relaxed) != 0 {
-        let m = format_args!("session#{session} is closed");
-        log::error_log(TRACE, SESSION_CLOSED, c"ProcessFactory::end", m);
-        return false;
-    }
-    // `Server::if_do_close_callback`: once, by whoever sets `closed`.
-    let callback = state.callbacks.slot(CallbackKind::Close).is_set();
-    if callback
-        && conn
-            .closed()
-            .compare_exchange(0, 1, Relaxed, Relaxed)
-            .is_ok()
-    {
-        conn.close_callback_pid().store(
-            std::process::id().cast_signed(),
-            core::sync::atomic::Ordering::Release,
-        );
-        let call = |info: &mut DataHead| state.callbacks.event(EventSlot::Close, serv, info);
-        if crate::base_factory::on_close(|| serv.verified(session), session, call).is_none() {
-            return false;
-        }
-    }
-    conn.set_close_errno(0);
-    let close = SendData::empty(DataHead {
-        fd: session,
-        kind: ServerEvent::Close.code(),
-        ..DataHead::default()
-    });
-    finish(serv, &close)
+    crate::base_factory::end(serv, session, flags)
 }
 
 #[cfg(test)]

@@ -669,10 +669,14 @@ pub fn http2_request(mut ctx: Ctx) -> Result<(), bailout::Bailout> {
     release.finish()
 }
 
-/// `php_swoole_http_server_onClose`: forget the session's addresses, then
-/// the server's `onClose`.
+/// Forget worker-local HTTP resources even when CLOSE arrives after retirement.
+pub fn cleanup_connection(session_id: i64) {
+    drop(ADDRESSES.with(|cell| cell.with_taken(|cache| cache.remove(&session_id))));
+}
+
+/// `php_swoole_http_server_onClose`: release addresses before the user callback.
 pub fn http_server_on_close(server: view::Server<'_>, info: &DataHead) {
-    drop(ADDRESSES.with(|cell| cell.with_taken(|cache| cache.remove(&info.fd))));
+    cleanup_connection(info.fd);
     php_swoole_server_on_close(server, info);
 }
 

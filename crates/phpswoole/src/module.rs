@@ -332,6 +332,8 @@ pub struct Http {
     pub response_rshutdown: Hook,
     /// `php_swoole_http2_server_onClose`: the session of a closed connection goes.
     pub http2_on_close: fn(i64),
+    /// Release HTTP/1 worker state after a late CLOSE.
+    pub cleanup_connection: fn(i64),
     /// `Swoole\Http\Server` and `Swoole\WebSocket\Server`, registered at MINIT.
     pub server_class: fn() -> &'static swoole_rs_zend::Class,
     pub websocket_class: fn() -> &'static swoole_rs_zend::Class,

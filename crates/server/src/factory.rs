@@ -76,6 +76,8 @@ fn listen_task_socket(serv: crate::view::Server<'_>, file: &core::ffi::CStr) -> 
 /// Flags passed to the server factory's close operation (`Server::CloseFlag`).
 pub(crate) const CLOSE_RESET: c_int = 1 << 1;
 pub(crate) const CLOSE_ACTIVELY: c_int = 1 << 2;
+/// Abort queued output without requesting a TCP reset.
+pub(crate) const CLOSE_ABORT: c_int = 1 << 3;
 
 /// [`crate::hybrid::Step`] over `serv`, in the master.
 fn lifecycle_step(serv: crate::view::Server<'_>, step: crate::hybrid::Step) -> bool {

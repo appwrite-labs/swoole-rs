@@ -215,6 +215,7 @@ static FAMILIES: swoole_rs_phpswoole::Families = {
             server_rshutdown: http::server_rshutdown,
             response_rshutdown: http::response_rshutdown,
             http2_on_close: swoole_rs_phphttp2::server_on_close,
+            cleanup_connection: http::cleanup_connection,
             server_class: http::server_class,
             websocket_class: http::websocket_class,
         },

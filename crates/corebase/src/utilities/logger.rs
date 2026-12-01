@@ -492,6 +492,7 @@ pub fn swr_v1_utils_log(
         log::set_last_error(code);
     }
     let (level, line) = match kind {
+        log::LogKind::Trace if level >= threshold => (level, [origin, b"(): ", message].concat()),
         log::LogKind::SysWarning if SW_LOG_ERROR >= threshold => (LOG_WARNING, failed()),
         log::LogKind::Warning if LOG_WARNING >= threshold => {
             (LOG_WARNING, [origin, b"(): ", message].concat())

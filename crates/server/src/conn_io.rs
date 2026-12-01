@@ -75,6 +75,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
     if conn.closed().load(SeqCst) != 0
         || conn.peer_closed()
         || conn.recv_paused()
+        || conn.recv_shutdown()
         || conn.timer().is_some()
         || (prequeue && sock.read(SocketFields::close_reported))
     {
@@ -452,11 +453,13 @@ fn track_worker_close(serv: view::Server<'_>, reactor: Reactor, conn: Connection
         thread.close_timer.set(Some(timer));
     }
     thread.waiting_close.with_taken(|waiting| {
-        if waiting.is_empty() {
+        if waiting.is_empty() || conn.close_callback_pid().load(Relaxed) > 0 {
             thread.last_worker_exit.set(None);
         }
-        waiting.push(conn.session_id());
-        conn.set_close_wait_index(waiting.len());
+        if conn.close_wait_index() == 0 {
+            waiting.push(conn.session_id());
+            conn.set_close_wait_index(waiting.len());
+        }
     });
     true
 }
@@ -481,30 +484,74 @@ fn check_worker_closes(serv: view::Server<'_>, reactor: Reactor, id: usize) {
     if thread.last_worker_exit.replace(Some(exits)) == Some(exits) {
         return;
     }
-    let mut claimed = thread.waiting_close.with_taken(|waiting| {
-        waiting
-            .iter()
-            .filter_map(|&session| {
-                let pid = serv
-                    .verified(session)?
-                    .close_callback_pid()
-                    .load(core::sync::atomic::Ordering::Acquire);
-                (pid > 0).then_some((pid, session))
-            })
-            .collect::<Vec<_>>()
-    });
-    claimed.sort_unstable();
-    for group in claimed.chunk_by(|a, b| a.0 == b.0) {
-        if let Some(&(pid, _)) = group.first()
-            && swoole_rs_corebase::sys::kill(pid, 0)
-                .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
-        {
-            for &(_, session) in group {
-                if let Some(conn) = serv.verified(session) {
-                    close_connection(serv, reactor, conn.socket());
-                }
+    let pending = thread.waiting_close.with_taken(|waiting| {
+        waiting.retain(|&session| serv.verified(session).is_some());
+        for (index, &session) in waiting.iter().enumerate() {
+            if let Some(conn) = serv.verified(session) {
+                conn.set_close_wait_index(index + 1);
             }
         }
+        waiting.clone()
+    });
+    let mut live_processes = Vec::new();
+    let mut alive = |pid| {
+        if let Some(&(_, alive)) = live_processes.iter().find(|&&(seen, _)| seen == pid) {
+            return alive;
+        }
+        let alive = loop {
+            match swoole_rs_corebase::sys::kill(pid, 0) {
+                Ok(()) => break true,
+                Err(error) if error.raw_os_error() == Some(libc::EINTR) => {}
+                Err(error) => break error.raw_os_error() != Some(libc::ESRCH),
+            }
+        };
+        live_processes.push((pid, alive));
+        alive
+    };
+    for session in pending {
+        let Some(conn) = serv.verified(session) else {
+            continue;
+        };
+        let claimed = conn
+            .close_callback_pid()
+            .load(core::sync::atomic::Ordering::Acquire);
+        if claimed > 0 {
+            if !alive(claimed) {
+                close_connection(serv, reactor, conn.socket());
+            }
+            continue;
+        }
+        let Some((worker_id, original)) = conn.close_worker() else {
+            continue;
+        };
+        let replacement = serv
+            .worker_record(worker_id)
+            .map_or(0, swoole_rs_corebase::process::worker_record::Worker::pid);
+        if replacement <= 0 || replacement == original {
+            if original <= 0 || !alive(original) {
+                // Replacement publication need not increment the exit sequence again.
+                thread.last_worker_exit.set(None);
+            }
+            continue;
+        }
+        let mut close = SendData::empty(DataHead {
+            fd: session,
+            kind: ServerEvent::Close.code(),
+            reactor_id: i16::from(conn.reactor_id()),
+            server_fd: crate::base_factory::low16(conn.server_fd()),
+            ..DataHead::default()
+        });
+        // Preserve the original logical worker, bypassing custom dispatch on retries.
+        if crate::process_factory::native::send(
+            serv,
+            crate::process_factory::Pipe::Worker(worker_id),
+            &mut close,
+        ) && let Some(conn) = serv.verified(session)
+        {
+            conn.set_close_worker(Some((worker_id, replacement)));
+        }
+        // A failed write or a replacement exit before registration needs another pass.
+        thread.last_worker_exit.set(None);
     }
 }
 
@@ -1103,3 +1150,7 @@ pub(crate) mod tests {
         assert_eq!(handshake, Handshake::Continue);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/close_recovery.rs"]
+mod close_recovery;

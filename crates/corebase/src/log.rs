@@ -56,6 +56,8 @@ pub mod rotation {
 /// The logging operation, distinct from its severity level and error code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogKind {
+    /// A diagnostic trace, which does not set the last error.
+    Trace,
     /// `swoole_sys_warning`, with errno set to the code first.
     SysWarning,
     /// `swoole_warning`.
@@ -133,6 +135,19 @@ pub fn sys_error(origin: &CStr, message: fmt::Arguments<'_>) {
 /// `swoole_error` from `origin`; the process exits.
 pub fn error(origin: &CStr, message: fmt::Arguments<'_>) {
     emit(LogKind::Fatal, 0, 0, origin, message);
+}
+
+/// A diagnostic trace selected by the runtime trace mask, without changing the last error.
+pub fn trace(what: i64, origin: &CStr, message: fmt::Arguments<'_>) {
+    if crate::swr_v1_core_trace_flags() & what != 0 {
+        emit(
+            LogKind::Trace,
+            LogLevel::SW_LOG_TRACE as c_int,
+            0,
+            origin,
+            message,
+        );
+    }
 }
 
 /// `swoole_error_log(level, code, ...)` from `origin`.
