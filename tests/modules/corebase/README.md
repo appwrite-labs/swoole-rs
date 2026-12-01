@@ -26,6 +26,11 @@ registration changes; independent OS threads still start empty. The socket-cance
 gate asserts that its registered resolver actually ran before cancellation, so a
 canceled fallback DNS request cannot hide a missing registry.
 
+`system_random.rs` injects deterministic draws into the system-random rejection
+sampler: rejected tail values, signed endpoints, the complete 32-bit range,
+power-of-two widths and read failure after rejection. Existing environment-parser
+unit tests and `numbers::corpus_envstoi` retain malformed/suffix/overflow coverage.
+
 `available_cpu.rs` exercises final v6.3 `src/os/available_cpu.cc` policy through
 pure fixtures: v1/v2 controller discovery, finite/fractional/unlimited quotas,
 missing and malformed files, mount roots and octal escapes (including non-UTF-8
