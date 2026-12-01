@@ -8,6 +8,7 @@ use crate::set_errno;
 use crate::timer::Deadline;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicIsize, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Where a park stores its waker before it switches out.
 pub type WakerSlot = core::cell::Cell<Option<Waker>>;
@@ -62,7 +63,6 @@ pub struct AsyncEvent {
     /// A reference to the request's resolver record, or none.
     data: Option<crate::ResolverRef>,
     retval: AtomicIsize,
-    pub pipe_socket: *mut c_void,
     pub timestamp: f64,
     /// What the handler and completion read; paired with them at construction.
     object: *mut c_void,
@@ -74,7 +74,7 @@ impl AsyncEvent {
     /// `AsyncEvent event = {}`: no request, handler or completion.
     #[must_use]
     pub const fn empty() -> Self {
-        Self::new(core::ptr::null_mut(), None, None, core::ptr::null_mut())
+        Self::new(core::ptr::null_mut(), None, None)
     }
 
     /// `AsyncEvent event = {}` with these members set: no request. Pairing a handler
@@ -86,7 +86,6 @@ impl AsyncEvent {
         object: *mut c_void,
         handler: Option<Handler>,
         callback: Option<Callback>,
-        pipe_socket: *mut c_void,
     ) -> Self {
         Self {
             task_id: 0,
@@ -94,7 +93,6 @@ impl AsyncEvent {
             error: AtomicI32::new(0),
             data: None,
             retval: AtomicIsize::new(0),
-            pipe_socket,
             timestamp: 0.0,
             object,
             handler,
@@ -150,14 +148,54 @@ impl Clone for AsyncEvent {
     }
 }
 
+/// A queued event's shared cancellation and result state. Only its originating
+/// reactor calls the completion; a worker runs a private clone of its handler.
+struct SharedEvent(AsyncEvent);
+
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the opaque object is paired with a private worker handler and origin-only callback; the origin joins outstanding handlers before releasing it"
+)]
+// SAFETY: handlers run on one worker over a private event copy; its origin keeps
+// the handler's object alive until completion or joins the worker at teardown.
+// Shared result/cancellation access is serialized, and callbacks stay on the origin.
+unsafe impl Send for SharedEvent {}
+
+/// A caller's owned reference survives a failed completion transport or teardown.
+#[derive(Clone)]
+pub struct Dispatched(Arc<Mutex<SharedEvent>>);
+
+impl Dispatched {
+    fn new(event: AsyncEvent) -> Self {
+        Self(Arc::new(Mutex::new(SharedEvent(event))))
+    }
+
+    fn with<R>(&self, action: impl FnOnce(&AsyncEvent) -> R) -> R {
+        action(&self.0.lock().unwrap_or_else(PoisonError::into_inner).0)
+    }
+
+    fn snapshot(&self) -> AsyncEvent {
+        self.with(Clone::clone)
+    }
+
+    fn cancel(&self) {
+        self.with(|event| event.canceled.store(1, Relaxed));
+    }
+
+    /// The caller's object, retained unchanged in the queued event.
+    #[must_use]
+    pub fn object(&self) -> *mut c_void {
+        self.with(AsyncEvent::object)
+    }
+}
+
 /// The native operations an offloaded job needs. Only this crate builds one, so the
 /// offload trusts what they return.
 pub struct AsyncOps {
     /// `Coroutine::get_current_safe()`: fatal outside a coroutine.
     pub(crate) current: extern "C" fn() -> *mut c_void,
-    /// `async::dispatch`: a pool-owned copy of the event, live until its completion
-    /// returns, or null if refused.
-    pub(crate) dispatch: fn(&AsyncEvent) -> *mut AsyncEvent,
+    /// `async::dispatch`: an owned cancellation/result handle, or None if refused.
+    pub(crate) dispatch: fn(&AsyncEvent) -> Option<Dispatched>,
     /// `co->yield()` of the current coroutine, its waker stored first.
     pub(crate) park: fn(&WakerSlot),
     /// `co->yield_ex(timeout)` of the current coroutine until the deadline, its waker
@@ -242,15 +280,12 @@ pub fn swr_v1_hook_async(
     event.object = (&raw mut task).cast();
     event.handler = Some(handler);
     event.callback = Some(completed);
-    let dispatched = (ops.dispatch)(event);
-    if dispatched.is_null() {
+    let Some(dispatched) = (ops.dispatch)(event) else {
         return false;
-    }
+    };
     // Parks this coroutine until `completed`, a timeout or a cancel.
     let parked = (ops.park_for)(deadline, &waker);
-    // SAFETY: the pool's copy lives until its completion on this thread returns:
-    // resumed by `completed`, which has not returned, or pending after a timeout or cancel.
-    let done = unsafe { &*dispatched };
+    let done = dispatched.snapshot();
     if parked {
         *event.canceled.get_mut() = done.canceled.load(Relaxed);
         let (retval, error) = done.result();
@@ -259,7 +294,7 @@ pub fn swr_v1_hook_async(
         true
     } else {
         // Canceling the pending copy keeps `completed` off `task`.
-        done.canceled.store(1, Relaxed);
+        dispatched.cancel();
         *event.canceled.get_mut() = 1;
         let error = (ops.last_error)();
         event.set_result(-1, error);
@@ -280,16 +315,10 @@ pub fn async_job(job: &mut (dyn FnMut() + Send)) -> bool {
 pub fn swr_v1_hook_async_job(job: &mut (dyn FnMut() + Send), ops: &AsyncOps) -> bool {
     let waker = WakerSlot::new(None);
     let mut task = Task::new(ops, &waker, Some(job));
-    let event = AsyncEvent::new(
-        (&raw mut task).cast(),
-        Some(run_job),
-        Some(completed),
-        core::ptr::null_mut(),
-    );
-    let dispatched = (ops.dispatch)(&event);
-    if dispatched.is_null() {
+    let event = AsyncEvent::new((&raw mut task).cast(), Some(run_job), Some(completed));
+    let Some(_dispatched) = (ops.dispatch)(&event) else {
         return false;
-    }
+    };
     // Parks this coroutine until `completed` resumes it.
     (ops.park)(&waker);
     set_errno(task.result.get().1);
@@ -311,7 +340,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     thread_local! {
-        static PENDING: RefCell<Option<Box<AsyncEvent>>> = const { RefCell::new(None) };
+        static PENDING: RefCell<Option<Dispatched>> = const { RefCell::new(None) };
         static REFUSE: Cell<bool> = const { Cell::new(false) };
         static TIME_OUT: Cell<bool> = const { Cell::new(false) };
         static RESUMED: Cell<u32> = const { Cell::new(0) };
@@ -320,22 +349,22 @@ mod tests {
     extern "C" fn current() -> *mut c_void {
         core::ptr::dangling_mut()
     }
-    fn dispatch(event: &AsyncEvent) -> *mut AsyncEvent {
+    fn dispatch(event: &AsyncEvent) -> Option<Dispatched> {
         if REFUSE.get() {
-            return core::ptr::null_mut();
+            return None;
         }
-        let copy = Box::new(event.clone());
-        PENDING.with_borrow_mut(|slot| &raw mut **slot.insert(copy))
+        let copy = Dispatched::new(event.clone());
+        PENDING.with_borrow_mut(|slot| *slot = Some(copy.clone()));
+        Some(copy)
     }
-    // Runs the pool's half (handler, then completion) as the reactor would, unless timed out.
     fn park(waker: &WakerSlot) {
         waker.set(Some(Waker::NONE));
-        let raw = PENDING.with_borrow_mut(|slot| &raw mut **slot.as_mut().unwrap());
-        unsafe {
-            ((*raw).handler.unwrap())(&mut *raw);
-            if (*raw).canceled.load(Relaxed) == 0 {
-                ((*raw).callback.unwrap())(&*raw);
-            }
+        let pending = PENDING.with_borrow(|slot| slot.as_ref().unwrap().clone());
+        let mut event = pending.snapshot();
+        (event.handler.unwrap())(&mut event);
+        pending.with(|copy| copy.publish(event.result()));
+        if event.canceled.load(Relaxed) == 0 {
+            (event.callback.unwrap())(&event);
         }
     }
     fn park_for(_: Deadline, waker: &WakerSlot) -> bool {

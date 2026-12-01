@@ -19,6 +19,8 @@ pub struct PoolHooks {
     pub thread_clean: extern "C" fn(),
     /// Runs a popped event's handler and sends it to its completion pipe.
     pub execute: extern "C" fn(event: usize),
+    /// Releases a queued task without running its handler during shutdown.
+    pub discard: extern "C" fn(event: usize),
     /// Whether the main thread was sent a notice to join idle worker `key`.
     pub retire: extern "C" fn(key: usize) -> bool,
     /// Thread creation failed (upstream's `std::system_error` notice).
@@ -149,12 +151,16 @@ impl Pool {
     }
 
     fn shutdown(&self) {
-        {
+        let pending = {
             let mut state = lock(&self.state);
             if !state.running {
                 return;
             }
             state.running = false;
+            std::mem::take(&mut state.queue)
+        };
+        for (event, _) in pending {
+            (self.hooks.discard)(event);
         }
         self.ready.notify_all();
         let threads = std::mem::take(&mut lock(&self.threads).handles);
@@ -225,6 +231,19 @@ impl Pool {
         self.ready.notify_one();
     }
 
+    /// Withdraw this reactor's queued tokens before waiting for its running jobs.
+    pub(crate) fn discard_pending(&self, tokens: &[usize]) {
+        let mut state = lock(&self.state);
+        state.queue.retain(|(token, _)| {
+            if tokens.contains(token) {
+                (self.hooks.discard)(*token);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn work(&self, core: bool, key: usize) {
         (self.hooks.thread_init)();
         loop {
@@ -259,10 +278,10 @@ impl Pool {
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
-                if !(self.hooks.retire)(key) {
-                    self.closing.store(0, Ordering::Release);
+                if (self.hooks.retire)(key) {
+                    break;
                 }
-                break;
+                self.closing.store(0, Ordering::Release);
             }
             self.waiting.fetch_add(1, Ordering::SeqCst);
         }
@@ -490,6 +509,7 @@ mod tests {
     static RETIRED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn nothing() {}
+    extern "C" fn discard_test(_event: usize) {}
     extern "C" fn execute(_event: usize) {
         if SLOW.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
@@ -500,10 +520,11 @@ mod tests {
         lock(&RETIRED).push(key);
         true
     }
-    const HOOKS: PoolHooks = PoolHooks {
+    pub(super) const HOOKS: PoolHooks = PoolHooks {
         thread_init: nothing,
         thread_clean: nothing,
         execute,
+        discard: discard_test,
         retire,
         spawn_failed: nothing,
     };
@@ -762,3 +783,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/modules/ossupport/pool_shutdown.rs"]
+mod shutdown_tests;

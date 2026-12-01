@@ -91,8 +91,6 @@ record! {
     logger: AtomicPtr<c_void>, *mut c_void = ptr::null_mut(),
         #[unsafe(no_mangle)] swr_v1_core_logger, swr_v1_core_set_logger;
     server: AtomicPtr<c_void>, *mut c_void = ptr::null_mut(), swr_v1_core_server, swr_v1_core_set_server;
-    aio_default_socket: AtomicPtr<c_void>, *mut c_void = ptr::null_mut(),
-        swr_v1_core_aio_default_socket, swr_v1_core_set_aio_default_socket;
 }
 
 /// `swoole_fatal_error(code, "%s", message)`: `SwooleG.fatal_error`, which exits

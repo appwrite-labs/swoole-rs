@@ -18,6 +18,15 @@ more work or yield.
 `core-tests/src/os/async.cpp`'s `async.thread_starts_with_signals_blocked`,
 including both initially blocked and unblocked signal masks.
 
+`aio_transport.rs` covers permanent completion-write failure, a full pipe with
+no reader, and teardown while another reactor retains the shared pool. Cancellation
+handles stay valid through reclamation; queued jobs are withdrawn, active jobs
+finish before teardown returns, and the surviving reactor receives its callback
+on its origin thread. `pool_shutdown.rs` verifies queued tokens are discarded
+exactly once and cannot execute after pool restart. Run these with
+`cargo test -p swoole-rs-corebase --lib offload` and
+`cargo test -p swoole-rs-corebase --lib ossupport::pool::shutdown_tests`.
+
 ## Ported GoogleTests
 
 `core-tests/src/os/msg_queue.cpp` no longer builds: `include/swoole_msg_queue.h`
