@@ -146,14 +146,19 @@ pub fn url_encode(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Result<usize,
     else {
         return Err(INVALID);
     };
-    for (slot, byte) in output.iter_mut().zip(encoded_url_bytes(input)) {
-        slot.write(byte);
+    let mut slots = output.iter_mut();
+    for &byte in input {
+        let (bytes, length) = escape(byte);
+        for (slot, byte) in slots.by_ref().zip(bytes.into_iter().take(length)) {
+            slot.write(byte);
+        }
     }
     nul.write(0);
     Ok(needed - 1)
 }
 
-fn encoded_url_bytes(input: &[u8]) -> impl Iterator<Item = u8> {
+/// `byte` percent-encoded: its bytes and how many of them are used.
+fn escape(byte: u8) -> ([u8; 3], usize) {
     let digit = |nibble: u8| {
         if nibble < 10 {
             b'0' + nibble
@@ -161,12 +166,15 @@ fn encoded_url_bytes(input: &[u8]) -> impl Iterator<Item = u8> {
             b'A' + nibble - 10
         }
     };
-    input.iter().flat_map(move |&byte| {
-        let (bytes, length) = if unreserved(byte) {
-            ([byte, 0, 0], 1)
-        } else {
-            ([b'%', digit(byte >> 4), digit(byte & 15)], 3)
-        };
+    if unreserved(byte) {
+        ([byte, 0, 0], 1)
+    } else {
+        ([b'%', digit(byte >> 4), digit(byte & 15)], 3)
+    }
+}
+fn encoded_url_bytes(input: &[u8]) -> impl Iterator<Item = u8> {
+    input.iter().flat_map(|&byte| {
+        let (bytes, length) = escape(byte);
         bytes.into_iter().take(length)
     })
 }
