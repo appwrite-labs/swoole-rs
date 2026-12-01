@@ -167,7 +167,8 @@ It uses the snapshot values from
 last-dispatch time 123), but is a focused query regression, not a port of that
 TEST's receive-accounting assertions. A separate concurrent test alternates two
 session generations while three readers verify that each copied snapshot belongs
-to the requested generation. Heartbeat tests cover protected, TLS-unready,
+to the requested generation and that iterator results pair each session with its
+own listening descriptor. Heartbeat tests cover protected, TLS-unready,
 closing, and already-requested forced closes.
 
 Original PHPT coverage is run unchanged through `corpus/upstream/run.py`:
