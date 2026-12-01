@@ -29,8 +29,8 @@ use process::methods::{
 };
 use process::pool::{PoolCall, Warning};
 use process::process_pool::{
-    Callback, CallbackError, CallbackResult, Hooks, MainLoopFn, Op, PipeError, PoolNative, PoolRef,
-    Protocol, RecvData, pool_run_main,
+    Callback, CallbackError, CallbackResult, Hooks, IpcMode, MainLoopFn, Op, PipeError, PoolNative,
+    PoolRef, Protocol, RecvData, pool_run_main,
 };
 use process::task_file::Packed;
 use process::worker_record::{WorkerRecord, swr_v1_worker_init, swr_v1_worker_shutdown};
@@ -290,8 +290,11 @@ fn recv_message(_: Running<'_>, event: &mut Event) -> bool {
 /// `ProcessPool::run_with_*_protocol` and `run_async`: the worker loop.
 fn run_loop(pool: PoolRef<'_>, worker: Record<'_>, protocol: Option<Protocol>) -> CallbackResult {
     // A stop between the running check and poll must leave a readable event.
-    // Each synchronous pipe worker owns its own pair, including after a restart.
-    let result = if protocol.is_some() && !pool.use_msgqueue() && !pool.use_socket() {
+    // Only standalone synchronous pipe workers use this shutdown notification.
+    let result = if protocol.is_some()
+        && pool.ipc_mode() == IpcMode::UnixSock
+        && crate::shared::pool_server(pool).is_none()
+    {
         let (reader, writer) = UnixStream::pair().map_err(|_| {
             log::sys_warning(
                 c"ProcessPool::run",
@@ -501,13 +504,16 @@ thread_local! {
 static NATIVE: Native = Native { stop_reader: -1 };
 
 impl Native {
-    fn wait_pipe(&self, fd: c_int) -> bool {
-        let mut fds = [fd, self.stop_reader].map(|fd| libc::pollfd {
+    fn wait_pipe(&self, pipe: Socket<'_>) -> bool {
+        let timeout = swoole_timer_get_next_msec().c_cast::<c_int>();
+        if self.stop_reader < 0 {
+            return pipe.wait_event(timeout, Events::READ);
+        }
+        let mut fds = [pipe.fd(), self.stop_reader].map(|fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         });
-        let timeout = swoole_timer_get_next_msec().c_cast::<c_int>();
         let error = match sys::poll(&mut fds, timeout) {
             Ok(0) => IoError::TimedOut,
             Ok(_) if fds[1].revents != 0 => IoError::Failed(libc::EINTR),
@@ -694,12 +700,19 @@ impl PoolNative for Native {
             let Some(pipe) = c.worker().and_then(|worker| worker_pipe(worker, false)) else {
                 return -1;
             };
-            let fd = pipe.fd();
             let buffer = c.connection_buffer().1;
+            if self.stop_reader < 0 {
+                let timeout = swoole_timer_get_next_msec().c_cast::<f64>() / 1000.0;
+                pipe.edit(|pipe| {
+                    pipe.set_timeout(timeout, swoole_rs_corebase::reactor::TimeoutKind::READ);
+                });
+                return upstream::read_sync(*pipe, buffer).map_or(-1, usize::cast_signed);
+            }
+            let fd = pipe.fd();
             let recv = |buffer: &mut [u8]| sys::recv(fd, buffer, libc::MSG_DONTWAIT);
             match recv(buffer) {
                 None if errno() == libc::EAGAIN => {
-                    if !self.wait_pipe(fd) {
+                    if !self.wait_pipe(*pipe) {
                         return -1;
                     }
                     recv(buffer)
@@ -721,7 +734,7 @@ impl PoolNative for Native {
             let ready = c
                 .worker()
                 .and_then(|worker| worker_pipe(worker, false))
-                .is_some_and(|pipe| self.wait_pipe(pipe.fd()));
+                .is_some_and(|pipe| self.wait_pipe(*pipe));
             if ready { 0 } else { -1 }
         });
     }
