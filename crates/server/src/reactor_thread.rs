@@ -122,22 +122,47 @@ fn receive_packets(serv: view::Server<'_>, reactor: Reactor, fd: c_int, buffer: 
     }
 }
 
-/// `Server::foreach_connection`: each valid connection from the lowest fd to
-/// the highest, read afresh each step.
+/// `Server::foreach_connection`: active candidates within one bounds snapshot.
+/// This does not pin a session or socket; cross-role callbacks must revalidate
+/// its generation, while socket users must use the owner traversal below.
 pub(crate) fn each_connection(state: &ServerState, mut each: impl FnMut(Connection<'_>)) {
-    let Some(gs) = crate::shared::server_counters(state) else {
-        return;
-    };
-    let bounds = state.fd_bounds(gs);
-    let mut fd = bounds.min_fd();
-    while fd <= bounds.max_fd() {
+    for fd in state.connection_fds().into_iter().flatten() {
         let conn = state.connection(c_long::from(fd), Lookup::ByFd);
         // Only accepted session slots are active. Inspecting their socket here
         // would race another reactor closing it, before `each` selects its owner.
         if let Some(conn) = conn.filter(|conn| conn.is_active()) {
             each(conn);
         }
-        fd = fd.saturating_add(1);
+    }
+}
+
+/// Visit only this reactor's descriptors before reading mutable slot fields.
+/// BASE workers have private connection tables; other modes partition by fd.
+pub(crate) fn each_connection_on_reactor<'a>(
+    state: &'a ServerState,
+    owner: u16,
+    mut each: impl FnMut(Connection<'a>),
+) {
+    let Some(range) = state.connection_fds() else {
+        return;
+    };
+    let (offset, step) = if state.config_ref().mode_ == Mode::Base {
+        (0, 1)
+    } else {
+        let step = usize::from(state.config_ref().reactor_num.get().max(1));
+        if usize::from(owner) >= step {
+            return;
+        }
+        let first = usize::try_from(*range.start()).unwrap_or_default();
+        ((usize::from(owner) + step - first % step) % step, step)
+    };
+    for fd in range.skip(offset).step_by(step) {
+        if let Some(conn) = state
+            .connection(c_long::from(fd), Lookup::ByFd)
+            .filter(|conn| conn.is_active())
+        {
+            each(conn);
+        }
     }
 }
 
@@ -162,7 +187,7 @@ pub(crate) fn close(serv: view::Server<'_>, reactor: Reactor, session: c_long) {
 /// heartbeat time.
 pub(crate) fn heartbeat_check(serv: view::Server<'_>, reactor: Reactor) {
     let (now, id) = (microtime(), reactor.handle().id());
-    each_connection(serv.state(), |conn| {
+    each_connection_on_reactor(serv.state(), id, |conn| {
         let session = conn.session_id();
         if session > 0 && u16::from(conn.reactor_id()) == id && !serv.healthy(now, conn) {
             close(serv, reactor, session);
@@ -174,10 +199,8 @@ pub(crate) fn heartbeat_check(serv: view::Server<'_>, reactor: Reactor) {
 /// `reactor` owns.
 pub(crate) fn close_reactor_connections(serv: view::Server<'_>, reactor: Reactor) {
     let id = reactor.handle().id();
-    each_connection(serv.state(), |conn| {
-        if u16::from(conn.reactor_id()) == id {
-            crate::conn_io::close_connection(serv, reactor, conn.socket());
-        }
+    each_connection_on_reactor(serv.state(), id, |conn| {
+        crate::conn_io::close_connection(serv, reactor, conn.socket());
     });
 }
 
@@ -237,6 +260,10 @@ pub(crate) fn send_event(sock: Option<Heap<'_>>, fd: c_long, kind: ServerEvent) 
         _ = swoole_rs_corebase::tls::upstream::send_sync_drain(*sock, data, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/connection_scans.rs"]
+mod scan_tests;
 
 #[cfg(test)]
 mod tests {

@@ -172,9 +172,13 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
         return false;
     }
     // Close every connection.
-    crate::reactor_thread::each_connection(serv.state(), |conn| {
-        crate::server_methods::close(serv, conn.session_id(), true);
-    });
+    crate::reactor_thread::each_connection_on_reactor(
+        serv.state(),
+        reactor.handle().id(),
+        |conn| {
+            crate::server_methods::close(serv, conn.session_id(), true);
+        },
+    );
     hybrid().step(serv, Step::EventFree);
     hybrid().step(serv, Step::WorkerStop(id));
     waited
@@ -209,19 +213,23 @@ pub(crate) fn heartbeat(serv: view::Server<'_>, reactor: Reactor) {
         return;
     }
     let now = swoole_rs_corebase::microtime();
-    crate::reactor_thread::each_connection(serv.state(), |conn| {
-        if serv.healthy(now, conn) {
-            return;
-        }
-        if !crate::connection::begin_idle_close(serv, reactor, conn, Some(conn.session_id())) {
-            return;
-        }
-        peer_close(
-            serv,
-            reactor,
-            &conn.event(i16::from(conn.reactor_id()), FD_SESSION),
-        );
-    });
+    crate::reactor_thread::each_connection_on_reactor(
+        serv.state(),
+        reactor.handle().id(),
+        |conn| {
+            if serv.healthy(now, conn) {
+                return;
+            }
+            if !crate::connection::begin_idle_close(serv, reactor, conn, Some(conn.session_id())) {
+                return;
+            }
+            peer_close(
+                serv,
+                reactor,
+                &conn.event(i16::from(conn.reactor_id()), FD_SESSION),
+            );
+        },
+    );
 }
 
 /// MSHUTDOWN after `exit()` or a fatal error in a single base-mode worker's callback:
