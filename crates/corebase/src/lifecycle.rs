@@ -436,8 +436,8 @@ mod tests {
     }
 
     /// A fork that fails reaches the caller as -1, so a manager's start fails.
-    /// Run in its own process, whose `RLIMIT_NPROC` of 0 refuses the fork (root
-    /// ignores the limit, so it skips there).
+    /// Run in its own process, whose `RLIMIT_NPROC` of 0 refuses the fork. Root
+    /// ignores that limit, so a root run first becomes `nobody` in that process.
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot fork a process")]
     fn fork_exec_reports_a_failed_fork_as_minus_one() {
@@ -446,9 +446,12 @@ mod tests {
         ) {
             return;
         }
-        // SAFETY: plain libc calls on this isolated process.
-        if unsafe { libc::getuid() } == 0 {
-            return;
+        // SAFETY: plain libc calls on this isolated process, which only this test runs in.
+        unsafe {
+            if libc::getuid() == 0 {
+                assert_eq!(libc::setgid(65534), 0, "setgid nobody");
+                assert_eq!(libc::setuid(65534), 0, "setuid nobody");
+            }
         }
         let none = libc::rlimit {
             rlim_cur: 0,
