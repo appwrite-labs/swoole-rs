@@ -29,8 +29,9 @@ fn bump_pages_match_alignment_zeroing_capacity_and_growth() {
 #[test]
 fn oversized_requests_never_fit_and_page_sizes_round_to_system_pages() {
     let pages = Global::new(64, false);
-    assert!(pages.fits(56));
-    assert!(!pages.fits(57));
+    assert!(pages.fits(31));
+    assert!(pages.fits(32));
+    assert!(!pages.fits(33));
     assert!(!pages.fits(u32::MAX));
     assert_eq!(page_size(4096, 16384), Some(16384));
     assert_eq!(page_size(4097, 4096), Some(8192));
