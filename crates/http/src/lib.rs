@@ -147,18 +147,17 @@ pub fn url_encode(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Result<usize,
         return Err(INVALID);
     };
     let mut slots = output.iter_mut();
-    for &byte in input {
-        let (bytes, length) = escape(byte);
-        for (slot, byte) in slots.by_ref().zip(bytes.into_iter().take(length)) {
+    escape(input, |byte| {
+        if let Some(slot) = slots.next() {
             slot.write(byte);
         }
-    }
+    });
     nul.write(0);
     Ok(needed - 1)
 }
 
-/// `byte` percent-encoded: its bytes and how many of them are used.
-fn escape(byte: u8) -> ([u8; 3], usize) {
+/// Percent-encode `input`, handing each output byte to `put`.
+fn escape(input: &[u8], mut put: impl FnMut(u8)) {
     let digit = |nibble: u8| {
         if nibble < 10 {
             b'0' + nibble
@@ -166,17 +165,20 @@ fn escape(byte: u8) -> ([u8; 3], usize) {
             b'A' + nibble - 10
         }
     };
-    if unreserved(byte) {
-        ([byte, 0, 0], 1)
-    } else {
-        ([b'%', digit(byte >> 4), digit(byte & 15)], 3)
+    for &byte in input {
+        if unreserved(byte) {
+            put(byte);
+        } else {
+            put(b'%');
+            put(digit(byte >> 4));
+            put(digit(byte & 15));
+        }
     }
 }
-fn encoded_url_bytes(input: &[u8]) -> impl Iterator<Item = u8> {
-    input.iter().flat_map(|&byte| {
-        let (bytes, length) = escape(byte);
-        bytes.into_iter().take(length)
-    })
+fn encoded_url(input: &[u8]) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(input.len());
+    escape(input, |byte| encoded.push(byte));
+    encoded
 }
 fn hex(byte: u8) -> Option<u8> {
     match byte {
