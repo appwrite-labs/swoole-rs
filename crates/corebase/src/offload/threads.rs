@@ -370,7 +370,10 @@ fn complete(token: usize) {
 /// Upstream's `AsyncThreads::callback`, the pipe's reactor handler: completes every event
 /// waiting on the pipe.
 pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
-    let tokens = with_current(|threads| pool_complete(event.fd(), &mut threads.completed_bytes));
+    let mut events = [0; 128 * size_of::<usize>()];
+    let tokens = with_current(|threads| {
+        pool_complete(event.fd(), &mut threads.completed_bytes, &mut events)
+    });
     let Some(Some(tokens)) = tokens else {
         if crate::sys::errno() == libc::EPIPE {
             log::set_last_error(swoole_rs_error::ErrorCode::SW_ERROR_SOCKET_CLOSED as c_int);
@@ -385,7 +388,7 @@ pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
     // Completion callbacks may dispatch again or yield; release the handle's
     // mutable borrow before running any of them.
     for token in tokens {
-        complete(token);
+        complete(usize::from_ne_bytes(*token));
     }
     true
 }
@@ -493,11 +496,16 @@ mod tests {
         let mut pending = Vec::new();
         let mut completed = 0;
         while completed < 64 {
-            let tokens = pool_complete(pipe.worker_end().unwrap().fd(), &mut pending).unwrap();
-            assert!(tokens.len() > 0, "joined workers already wrote every token");
+            let mut events = [0; 128 * size_of::<usize>()];
+            let tokens =
+                pool_complete(pipe.worker_end().unwrap().fd(), &mut pending, &mut events).unwrap();
+            assert!(
+                !tokens.is_empty(),
+                "joined workers already wrote every token"
+            );
             completed += tokens.len();
             for token in tokens {
-                complete(token);
+                complete(usize::from_ne_bytes(*token));
             }
         }
         let mut tokens = COMPLETED.take();

@@ -358,21 +358,22 @@ impl Pool {
 /// Read completed tokens, keeping a trailing fragment for the next readiness event.
 /// EOF and permanent errors fail; interruption retries and a drained nonblocking
 /// pipe succeeds without completing anything.
-pub fn complete(
+pub fn complete<'a>(
     fd: c_int,
     pending: &mut Vec<u8>,
-) -> Option<impl ExactSizeIterator<Item = usize> + use<>> {
-    complete_with(pending, move |bytes| crate::sys::read(fd, bytes))
+    events: &'a mut [u8],
+) -> Option<&'a [[u8; size_of::<usize>()]]> {
+    complete_with(pending, events, |bytes| crate::sys::read(fd, bytes))
 }
 
-fn complete_with<R: FnMut(&mut [u8]) -> Option<usize>>(
+fn complete_with<'a>(
     pending: &mut Vec<u8>,
-    mut read: R,
-) -> Option<impl ExactSizeIterator<Item = usize> + use<R>> {
+    events: &'a mut [u8],
+    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
+) -> Option<&'a [[u8; size_of::<usize>()]]> {
     const TOKEN: usize = size_of::<usize>();
-    let mut events = [[0_u8; TOKEN]; 128];
     let held = pending.len();
-    let (prefix, room) = events.as_flattened_mut().split_at_mut_checked(held)?;
+    let (prefix, room) = events.split_at_mut_checked(held)?;
     prefix.copy_from_slice(pending);
     let count = loop {
         match read(room) {
@@ -382,29 +383,32 @@ fn complete_with<R: FnMut(&mut [u8]) -> Option<usize>>(
             }
             Some(count) => break held + count,
             None if crate::sys::errno() == libc::EINTR => {}
-            None if crate::sys::errno() == libc::EAGAIN => break 0,
+            None if crate::sys::errno() == libc::EAGAIN => return Some(&[]),
             None => return None,
         }
     };
-    if count != 0 {
-        let (_, rest) = events.as_flattened().get(..count)?.as_chunks::<TOKEN>();
-        pending.clear();
-        pending.extend_from_slice(rest);
-    }
-    // Own the read buffer so callbacks can yield without holding the reactor's
-    // mutable borrow, and avoid allocating a vector for every completion batch.
-    Some(
-        events
-            .into_iter()
-            .take(count / TOKEN)
-            .map(usize::from_ne_bytes),
-    )
+    let (tokens, rest) = events.get(..count)?.as_chunks::<TOKEN>();
+    pending.clear();
+    pending.extend_from_slice(rest);
+    // Borrow only the caller's read buffer, so the reactor-state borrow ends
+    // before callbacks run, without allocating or copying a completion batch.
+    Some(tokens)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    fn completed(fd: c_int, pending: &mut Vec<u8>) -> Option<Vec<usize>> {
+        let mut events = [0; 128 * size_of::<usize>()];
+        super::complete(fd, pending, &mut events).map(|tokens| {
+            tokens
+                .iter()
+                .map(|token| usize::from_ne_bytes(*token))
+                .collect()
+        })
+    }
 
     // Each policy against the native expression it replaces (upstream v6.2.4),
     // over every combination of boundary values.
@@ -614,27 +618,23 @@ mod tests {
             let mut pending = Vec::new();
             let boundary = size_of::<usize>() + split;
             writer.write_all(&bytes[..boundary]).unwrap();
-            let mut completed: Vec<_> = super::complete(reader.as_raw_fd(), &mut pending)
-                .unwrap()
-                .collect();
-            assert_eq!(completed, [7]);
+            let mut result = completed(reader.as_raw_fd(), &mut pending).unwrap();
+            assert_eq!(result, [7]);
             assert_eq!(pending, bytes[size_of::<usize>()..boundary]);
             assert_eq!(
-                super::complete(reader.as_raw_fd(), &mut pending)
-                    .unwrap()
-                    .len(),
+                completed(reader.as_raw_fd(), &mut pending).unwrap().len(),
                 0
             );
             writer.write_all(&bytes[boundary..]).unwrap();
-            completed.extend(super::complete(reader.as_raw_fd(), &mut pending).unwrap());
-            assert_eq!(completed, tokens, "each token exactly once and in order");
+            result.extend(completed(reader.as_raw_fd(), &mut pending).unwrap());
+            assert_eq!(result, tokens, "each token exactly once and in order");
             assert_eq!(pending, Vec::<u8>::new());
             drop(writer);
-            assert!(super::complete(reader.as_raw_fd(), &mut pending).is_none());
+            assert!(completed(reader.as_raw_fd(), &mut pending).is_none());
             assert_eq!(crate::sys::errno(), libc::EPIPE);
         }
         let mut pending = vec![1];
-        assert!(super::complete(-1, &mut pending).is_none());
+        assert!(completed(-1, &mut pending).is_none());
         assert_eq!(pending, [1], "failed reads preserve the fragment");
     }
 
@@ -644,7 +644,7 @@ mod tests {
         let mut pending = vec![bytes[0]];
         let mut attempts = 0;
         assert_eq!(
-            complete_with(&mut pending, |room| {
+            complete_with(&mut pending, &mut [0; 128 * size_of::<usize>()], |room| {
                 attempts += 1;
                 if attempts == 1 {
                     crate::sys::set_errno(libc::EINTR);
@@ -654,7 +654,10 @@ mod tests {
                     Some(bytes.len() - 1)
                 }
             })
-            .map(|tokens| tokens.collect::<Vec<_>>()),
+            .map(|tokens| tokens
+                .iter()
+                .map(|token| usize::from_ne_bytes(*token))
+                .collect::<Vec<_>>()),
             Some(vec![0x1234])
         );
         assert_eq!(attempts, 2);
