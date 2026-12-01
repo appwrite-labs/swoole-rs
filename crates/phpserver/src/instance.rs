@@ -203,7 +203,7 @@ pub extern "C" fn php_swoole_server_rshutdown() {
     worker_globals::with_current(|worker| {
         worker_record::swr_v1_worker_shutdown(*worker);
         if kind == Some(crate::server::WorkerType::Event) {
-            event_worker::native::clean_worker_connections(serv, *worker);
+            event_worker::native::clean_worker_connections(serv);
         }
     });
     if let Some(error) = swoole_rs_zend::fatal_error() {

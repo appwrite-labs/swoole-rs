@@ -37,8 +37,9 @@ python3 tests/modules/halfclose/pause.py --engine fixed=/absolute/modules/swoole
   live server.
 - `prequeue.py`: early FIN against synchronous PROCESS responses; the second
   profile adds two workers, keep-alive and output pressure.
-- `pause.py`: explicit application pause, early resume and resume after queued
-  close, normal or coroutine callbacks. With `--tls-cert/--tls-key` every case
+- `pause.py`: explicit application pause, early resume and rejection of resume after queued
+  close with `SW_ERROR_SESSION_CLOSING` (the 6.3 feedback contract), normal or
+  coroutine callbacks. Rejected resume must still drain every queued byte and close. With `--tls-cert/--tls-key` every case
   requires the full payload and a strict close_notify; unexpected EOF fails.
   `--immediate-close-only` runs the empty-application-queue boundary.
 

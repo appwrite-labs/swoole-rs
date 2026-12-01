@@ -484,6 +484,17 @@ impl ServerState {
         }
     }
 
+    /// A scan's fixed descriptor range, copied under the accept/close bounds lock.
+    /// The caller holds no lock while visiting slots or running callbacks.
+    pub(crate) fn connection_fds(&self) -> Option<core::ops::RangeInclusive<c_int>> {
+        let shared = &crate::shared::ServerShared::of_state(self)?.counters;
+        self.locked.lock();
+        let bounds = self.fd_bounds(shared);
+        let range = bounds.min_fd()..=bounds.max_fd();
+        self.locked.unlock();
+        Some(range)
+    }
+
     /// The table view, written as `config_ref` says.
     pub(crate) fn tables_ref(&self) -> &crate::records::ServerTables {
         &self.tables
