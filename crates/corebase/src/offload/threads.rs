@@ -494,10 +494,7 @@ mod tests {
         let mut completed = 0;
         while completed < 64 {
             let tokens = pool_complete(pipe.worker_end().unwrap().fd(), &mut pending).unwrap();
-            assert!(
-                !tokens.is_empty(),
-                "joined workers already wrote every token"
-            );
+            assert!(tokens.len() > 0, "joined workers already wrote every token");
             completed += tokens.len();
             for token in tokens {
                 complete(token);

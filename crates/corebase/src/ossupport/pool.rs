@@ -358,18 +358,21 @@ impl Pool {
 /// Read completed tokens, keeping a trailing fragment for the next readiness event.
 /// EOF and permanent errors fail; interruption retries and a drained nonblocking
 /// pipe succeeds without completing anything.
-pub fn complete(fd: c_int, pending: &mut Vec<u8>) -> Option<Vec<usize>> {
-    complete_with(pending, |bytes| crate::sys::read(fd, bytes))
+pub fn complete(
+    fd: c_int,
+    pending: &mut Vec<u8>,
+) -> Option<impl ExactSizeIterator<Item = usize> + use<>> {
+    complete_with(pending, move |bytes| crate::sys::read(fd, bytes))
 }
 
-fn complete_with(
+fn complete_with<R: FnMut(&mut [u8]) -> Option<usize>>(
     pending: &mut Vec<u8>,
-    mut read: impl FnMut(&mut [u8]) -> Option<usize>,
-) -> Option<Vec<usize>> {
+    mut read: R,
+) -> Option<impl ExactSizeIterator<Item = usize> + use<R>> {
     const TOKEN: usize = size_of::<usize>();
-    let mut events = [0_u8; 128 * TOKEN];
+    let mut events = [[0_u8; TOKEN]; 128];
     let held = pending.len();
-    let (prefix, room) = events.split_at_mut_checked(held)?;
+    let (prefix, room) = events.as_flattened_mut().split_at_mut_checked(held)?;
     prefix.copy_from_slice(pending);
     let count = loop {
         match read(room) {
@@ -379,18 +382,22 @@ fn complete_with(
             }
             Some(count) => break held + count,
             None if crate::sys::errno() == libc::EINTR => {}
-            None if crate::sys::errno() == libc::EAGAIN => return Some(Vec::new()),
+            None if crate::sys::errno() == libc::EAGAIN => break 0,
             None => return None,
         }
     };
-    let (tokens, rest) = events.get(..count)?.as_chunks::<TOKEN>();
-    pending.clear();
-    pending.extend_from_slice(rest);
+    if count != 0 {
+        let (_, rest) = events.as_flattened().get(..count)?.as_chunks::<TOKEN>();
+        pending.clear();
+        pending.extend_from_slice(rest);
+    }
+    // Own the read buffer so callbacks can yield without holding the reactor's
+    // mutable borrow, and avoid allocating a vector for every completion batch.
     Some(
-        tokens
-            .iter()
-            .map(|token| usize::from_ne_bytes(*token))
-            .collect(),
+        events
+            .into_iter()
+            .take(count / TOKEN)
+            .map(usize::from_ne_bytes),
     )
 }
 
@@ -607,23 +614,27 @@ mod tests {
             let mut pending = Vec::new();
             let boundary = size_of::<usize>() + split;
             writer.write_all(&bytes[..boundary]).unwrap();
-            let mut completed = super::complete(reader.as_raw_fd(), &mut pending).unwrap();
+            let mut completed: Vec<_> = super::complete(reader.as_raw_fd(), &mut pending)
+                .unwrap()
+                .collect();
             assert_eq!(completed, [7]);
             assert_eq!(pending, bytes[size_of::<usize>()..boundary]);
             assert_eq!(
-                super::complete(reader.as_raw_fd(), &mut pending),
-                Some(vec![])
+                super::complete(reader.as_raw_fd(), &mut pending)
+                    .unwrap()
+                    .len(),
+                0
             );
             writer.write_all(&bytes[boundary..]).unwrap();
             completed.extend(super::complete(reader.as_raw_fd(), &mut pending).unwrap());
             assert_eq!(completed, tokens, "each token exactly once and in order");
             assert_eq!(pending, Vec::<u8>::new());
             drop(writer);
-            assert_eq!(super::complete(reader.as_raw_fd(), &mut pending), None);
+            assert!(super::complete(reader.as_raw_fd(), &mut pending).is_none());
             assert_eq!(crate::sys::errno(), libc::EPIPE);
         }
         let mut pending = vec![1];
-        assert_eq!(super::complete(-1, &mut pending), None);
+        assert!(super::complete(-1, &mut pending).is_none());
         assert_eq!(pending, [1], "failed reads preserve the fragment");
     }
 
@@ -642,7 +653,8 @@ mod tests {
                     room[..bytes.len() - 1].copy_from_slice(&bytes[1..]);
                     Some(bytes.len() - 1)
                 }
-            }),
+            })
+            .map(|tokens| tokens.collect::<Vec<_>>()),
             Some(vec![0x1234])
         );
         assert_eq!(attempts, 2);
