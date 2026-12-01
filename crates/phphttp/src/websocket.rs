@@ -318,7 +318,7 @@ fn message(
                 FLAG_FIN,
             )
         {
-            server_methods::send(server, fd, pong.bytes());
+            _ = server_methods::send(server, fd, pong.bytes());
         }
         return Ok(true);
     }

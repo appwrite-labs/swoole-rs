@@ -3,9 +3,7 @@
 //! context. Each method fills the context the way its C++ forward did and runs over
 //! it in Rust.
 
-use crate::Mode;
 use crate::factory::{CLOSE_ACTIVELY, CLOSE_RESET};
-use crate::records::Lookup;
 use core::ffi::{c_int, c_long};
 use std::ffi::CString;
 use swoole_rs_corebase::CCast;
@@ -217,7 +215,10 @@ pub fn get_tasking_num(serv: view::Server<'_>) -> u32 {
 
 pub use crate::dispatch::{add_port, add_systemd_socket};
 
-pub use crate::send::{send, send_event_to_connection, send_parts, send_to_connection};
+pub use crate::send::{
+    has_kernel_nobufs_error, send, send_event_to_connection, send_parts, send_to_connection,
+    send_with_nobufs,
+};
 
 /// `Server::set_document_root(path)`, before the server starts.
 #[expect(
@@ -237,34 +238,6 @@ pub(crate) fn master_timer() -> Option<swoole_rs_corebase::timer::Held> {
             crate::control::master_timer(serv);
         }
     })
-}
-
-/// `Server::has_kernel_nobufs_error(session_id)`: whether a send to the session's
-/// socket, or in process mode to its reactor pipe, hit `ENOBUFS` since the last
-/// call (which clears it). Called after every `Server::send`, so it reads the
-/// records directly rather than through the op runner.
-#[must_use]
-pub fn has_kernel_nobufs_error(serv: view::Server<'_>, session_id: c_long) -> bool {
-    let state = serv.state();
-    // `get_connection(int)` of the session id, as master.cc did.
-    let fd = session_id.c_cast::<c_int>();
-    let Some(conn) = state.connection(c_long::from(fd), Lookup::ByFd) else {
-        return false;
-    };
-    let Some(socket) = conn.socket() else {
-        return false;
-    };
-    let config = state.config_ref();
-    if config.mode_ != Mode::Process {
-        return socket.take_kernel_nobufs();
-    }
-    // `serv->get_reactor_pipe_socket(session_id, conn->reactor_id)`.
-    let pipes = i64::from(state.tables_ref().reactor_pipe_num.get());
-    let index = session_id % pipes;
-    let id = i64::from(conn.reactor_id()) + index * i64::from(config.reactor_num.get());
-    let id = u16::try_from(id).unwrap_or(u16::MAX);
-    serv.worker_pipe(id, false)
-        .is_some_and(|pipe| pipe.take_kernel_nobufs())
 }
 
 pub use crate::dispatch::{sendfile, sendfile_with_cleanup};
@@ -370,7 +343,9 @@ pub fn swr_v1_server_command_result(serv: view::Server<'_>, request_id: i64, mes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Mode;
     use crate::records::ConnectionRecord;
+    use crate::records::Lookup;
     use core::ffi::c_void;
 
     /// A server whose state and config are null: the methods under test read neither.
@@ -424,8 +399,10 @@ mod tests {
 
     #[test]
     fn kernel_nobufs_takes_the_sockets_flag_or_in_process_mode_the_reactor_pipes() {
-        use crate::records::ConnectionRecord;
         use crate::records::tests::naming;
+        use crate::records::{ConnectionRecord, SessionRecord};
+        use core::sync::atomic::Ordering::Relaxed;
+        use swoole_rs_corebase::process::methods::{swoole_get_worker_id, swoole_set_worker_id};
         use swoole_rs_corebase::process::worker_record::WorkerRecord;
         use swoole_rs_corebase::reactor::SocketRecord;
         fn session(serv: view::Server<'_>) -> swoole_rs_corebase::reactor::Socket<'_> {
@@ -440,8 +417,19 @@ mod tests {
         let owned = swoole_rs_corebase::reactor::OwnedSocket::new(Box::new(sock));
         crate::Connection::from(&connections[3]).hold_socket(owned);
         connections[3].reactor_id.set(1);
+        connections[3].session_id.set(7);
+        connections[3].active.store(true, Relaxed);
+        let mut sessions: Vec<_> = (0..8)
+            .map(|id| SessionRecord {
+                id: i64::from(id).into(),
+                fd: if id == 7 { 3 } else { 0 }.into(),
+                reactor_bits: 1.into(),
+            })
+            .collect();
+        let _guard_worker = core::mem::DropGuard::new(swoole_get_worker_id(), swoole_set_worker_id);
+        swoole_set_worker_id(1);
         let mut workers: [WorkerRecord; 4] = std::array::from_fn(|_| WorkerRecord::empty());
-        // Session 3 on reactor 1 of 2, over 2 pipes: worker 1 + (3 % 2) * 2.
+        // Session 7 names fd 3 on reactor 1 of 2: pipe 1 + (7 % 2) * 2.
         // SAFETY: a live record, and a pipe socket that outlives every send below.
         unsafe {
             swoole_rs_corebase::process::worker_record::Worker::from(&workers[3]).set_pipes(
@@ -461,6 +449,7 @@ mod tests {
         let tables = server.tables_mut();
         tables.workers = naming(&mut workers);
         *tables.connection_list_mut() = naming(&mut connections);
+        *tables.session_list_mut() = naming(&mut sessions);
         tables.reactor_pipe_num.set(2);
         // SAFETY: the table just named holds 4 records.
         unsafe { tables.set_max_connection_unchecked(4) };
@@ -468,23 +457,82 @@ mod tests {
         let serv = server.serv();
         assert!(!has_kernel_nobufs_error(serv, 2), "no socket");
         assert!(!has_kernel_nobufs_error(serv, 4), "past the table");
-        assert!(has_kernel_nobufs_error(serv, 3), "the socket's flag");
-        assert!(!has_kernel_nobufs_error(serv, 3), "taken");
+        assert!(
+            !has_kernel_nobufs_error(serv, 3),
+            "a descriptor is not a session ID"
+        );
+        assert!(has_kernel_nobufs_error(serv, 7), "the socket's flag");
+        assert!(!has_kernel_nobufs_error(serv, 7), "taken");
         assert!(pipe.kernel_nobufs, "base mode leaves the pipe");
 
         session(serv).edit(|s| s.kernel_nobufs = true);
         server.config_mut().mode_ = Mode::Process;
         let serv = server.serv();
-        assert!(has_kernel_nobufs_error(serv, 3), "the reactor pipe's flag");
-        assert!(!has_kernel_nobufs_error(serv, 3), "taken");
+        assert!(has_kernel_nobufs_error(serv, 7), "the reactor pipe's flag");
+        assert!(!has_kernel_nobufs_error(serv, 7), "taken");
         assert!(
             session(serv).read(|s| s.kernel_nobufs),
             "process mode leaves the socket"
         );
         let conn = serv.state().connection(3, Lookup::ByFd).unwrap();
         conn.free_socket(|| {});
+        pipe.kernel_nobufs = true;
+        assert!(
+            has_kernel_nobufs_error(serv, 7),
+            "process mode never needs the client socket"
+        );
 
         server.config_mut().gs.free();
+    }
+
+    #[test]
+    fn forwarded_kernel_nobufs_uses_the_threads_own_pipe() {
+        use crate::objects::{ThreadBus, set_thread_bus};
+        use crate::records::tests::naming;
+        use std::os::fd::IntoRawFd;
+        use std::rc::Rc;
+        use swoole_rs_corebase::process::methods::{swoole_get_worker_id, swoole_set_worker_id};
+        use swoole_rs_corebase::process::worker_record::{Worker, WorkerRecord};
+        use swoole_rs_corebase::reactor::SocketRecord;
+
+        let (mut live, _clients) = crate::conn_io::tests::accepted();
+        live.config_mut().mode_ = Mode::Thread;
+        live.config_mut().worker_num.set(1);
+        let (pipe, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = pipe.into_raw_fd();
+        let mut master = SocketRecord::with_fd(fd, 0);
+        master.kernel_nobufs = true;
+        let mut workers = [WorkerRecord::empty()];
+        unsafe {
+            Worker::from(&workers[0]).set_pipes(
+                core::ptr::null_mut(),
+                (&raw mut master).cast(),
+                core::ptr::null_mut(),
+            );
+        }
+        live.tables_mut().workers = naming(&mut workers);
+        let bus = Rc::new(crate::reactor_ops::PoolBus::std(
+            swoole_rs_bus::MessageBus::create(1024),
+        ));
+        bus.parts().0.init_pipe_sockets([fd]);
+        bus.parts()
+            .0
+            .pipe(fd)
+            .unwrap()
+            .edit(|s| s.kernel_nobufs = true);
+        set_thread_bus(Some(ThreadBus::Own(bus)));
+        let _guard_bus = core::mem::DropGuard::new((), |()| set_thread_bus(None));
+        let _guard_worker = core::mem::DropGuard::new(swoole_get_worker_id(), swoole_set_worker_id);
+        swoole_set_worker_id(1);
+        let conn = crate::conn_io::tests::session(&live, 1);
+        conn.socket().unwrap().edit(|socket| {
+            socket.kernel_nobufs = true;
+            assert!(has_kernel_nobufs_error(live.server(), 1));
+            assert!(!has_kernel_nobufs_error(live.server(), 1));
+            assert!(socket.kernel_nobufs, "the destination socket is untouched");
+        });
+        assert!(master.kernel_nobufs, "the shared pipe record is untouched");
+        live.tables_mut().workers = crate::table::Table::empty();
     }
 
     #[test]
