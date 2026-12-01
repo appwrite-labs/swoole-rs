@@ -134,6 +134,18 @@ pub(crate) fn ops() -> &'static Ops {
     &NATIVE
 }
 
+/// A socket timeout's timer milliseconds: at least `SW_TIMER_MIN_SEC`, rounded up
+/// once read to the microsecond (#5930). The timer counts whole milliseconds from a
+/// truncated now, so upstream's truncated `sec2msec` could end a wait up to 2 ms
+/// before its timeout, and a `TimeoutController` would still see time left; rounded
+/// up, it ends less than `SW_TIMER_MIN_SEC` early.
+fn timeout_msec(timeout: f64) -> c_long {
+    let seconds = timeout.max(swoole_rs_corebase::timer::MIN_SEC);
+    // A float's cast saturates: an infinite timeout is the longest the timer holds.
+    let micros = swoole_rs_corebase::CCast::c_cast::<u64>(seconds * 1_000_000.0 + 0.5);
+    c_long::try_from(micros.div_ceil(1000)).unwrap_or(c_long::MAX)
+}
+
 mod native {
     use super::Host;
     use crate::co_socket::Co;
@@ -156,7 +168,7 @@ mod native {
     /// The record's wait deletes its timer before the record goes.
     fn timer_add(socket: Co, timeout: f64, write: bool) -> Option<swoole_rs_corebase::timer::Held> {
         let event = if write { Events::WRITE } else { Events::READ };
-        swoole_rs_corebase::timer::add_fn_sec(timeout, false, move || {
+        swoole_rs_corebase::timer::add_fn(super::timeout_msec(timeout), false, move || {
             super::timer_fired(socket, event);
         })
     }
@@ -762,6 +774,25 @@ mod tests {
             WaitTimer::Armed(_) => 1,
             WaitTimer::Unbounded => 2,
         }
+    }
+
+    #[test]
+    fn socket_timeouts_round_up_to_the_millisecond() {
+        for (timeout, ms) in [
+            (0.5, 500),
+            (0.3, 300),
+            (0.4997, 500),
+            (0.499_001, 500),
+            (1.5, 1500),
+            (0.0001, 1),
+            (f64::NAN, 1),
+        ] {
+            assert_eq!(timeout_msec(timeout), ms, "{timeout}");
+        }
+        assert_eq!(
+            timeout_msec(f64::INFINITY),
+            u64::MAX.div_ceil(1000).c_cast::<c_long>()
+        );
     }
 
     /// The ordered gate's former scenarios 931..1003: upstream's `TimerController`
