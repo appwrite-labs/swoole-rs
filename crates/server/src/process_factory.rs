@@ -26,8 +26,6 @@ pub(crate) enum Pipe {
     Worker(u16),
     /// The reactor thread pipe worker `id` serves, through this worker's bus.
     Reactor(u16),
-    /// Worker `id`'s master pipe, for a close it must run.
-    Close(u16),
 }
 
 /// `Server::DISPATCH_RESULT_*`.
@@ -168,7 +166,7 @@ pub(crate) fn finish(serv: view::Server<'_>, send: &SendData) -> bool {
         );
         return false;
     }
-    let close = event == Some(ServerEvent::Close);
+    let close = matches!(event, Some(ServerEvent::Close | ServerEvent::CloseForward));
     let lookup = if close {
         Lookup::Verified
     } else {
@@ -242,14 +240,16 @@ pub(crate) fn end(serv: view::Server<'_>, session: c_long, flags: c_int) -> bool
         };
         let is_worker = worker_type() == Some(WorkerType::Event);
         if !(is_worker && (!hash || worker == current_worker())) {
-            let mut close = SendData::empty(DataHead {
-                kind: ServerEvent::Close.code(),
+            let close = SendData::empty(DataHead {
+                kind: ServerEvent::CloseForward.code(),
                 ext_flags: low16(flags),
                 fd: session,
                 reactor_id,
+                // CLOSE_FORWARD carries the selected logical callback worker to the owner.
+                reserved: u32::from(worker_id(worker)),
                 ..DataHead::default()
             });
-            return hybrid().process_send(serv, Pipe::Close(worker_id(worker)), &mut close);
+            return finish(serv, &close);
         }
     }
     crate::base_factory::end(serv, session, flags)
@@ -351,10 +351,10 @@ mod tests {
         let serv = live.server();
         // The master is no event worker: an active close goes to the bound worker.
         assert!(end(serv, 1, CLOSE_ACTIVELY));
-        let [Call::Process(Pipe::Close(_), 1, kind)] = calls()[..] else {
-            panic!("one forwarded close");
+        let [Call::Process(Pipe::Reactor(_), 1, kind)] = calls()[..] else {
+            panic!("active close must reach its reactor before the callback worker");
         };
-        assert_eq!(kind, ServerEvent::Close.code());
+        assert_eq!(kind, ServerEvent::CloseForward.code());
         // Otherwise the close goes to the reactor thread, once.
         assert!(end(serv, 2, 0));
         assert_eq!(

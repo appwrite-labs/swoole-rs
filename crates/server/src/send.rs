@@ -555,7 +555,7 @@ fn over_budget(serv: Server<'_>, reactor: Reactor, conn: Connection<'_>, budget:
     );
     error(LOG_WARNING, E::SW_ERROR_OUTPUT_BUFFER_OVERFLOW, m);
     conn.set_overflow(true);
-    if crate::connection::begin_idle_close(serv, reactor, conn) {
+    if crate::connection::begin_idle_close(serv, reactor, conn, None) {
         reactor.trigger_close(&mut conn.event(0, 0));
     }
     false
@@ -692,6 +692,13 @@ mod tests {
     use super::*;
     use crate::fixture::LiveServer;
     use crate::hybrid::tests::{Call, calls};
+
+    mod queued_send {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/modules/ports/queued_send.rs"
+        ));
+    }
 
     const SW_OK: c_int = swoole_rs_corebase::constants::ResultCode::SW_OK as c_int;
     const SW_ERR: c_int = swoole_rs_corebase::constants::ResultCode::SW_ERR as c_int;

@@ -759,22 +759,18 @@ fn on_connect(server: view::Server<'_>, info: &DataHead) {
 }
 
 /// Wake the coroutines `send_yield` parked on a session: resume them when
-/// its output drained, or cancel them when it closed (each leaves the queue
-/// as it wakes).
+/// its output drained, or cancel them when it closed.
 fn send_wake(session_id: i64, cancel: bool) {
     let Some(waiters) = crate::lifecycle::send_waiters(session_id) else {
         return;
     };
-    let mut woken = Ok(());
-    while woken.is_ok()
-        && let Some(waiter) = crate::lifecycle::send_next(&waiters, !cancel)
-    {
-        woken = if cancel {
+    let woken = crate::lifecycle::drain_senders(&waiters, |waiter| {
+        if cancel {
             waiter.cancel()
         } else {
             waiter.wake()
-        };
-    }
+        }
+    });
     drop(waiters);
     // A woken coroutine's bailout, raised once this frame owns nothing.
     bailout::defer(woken);

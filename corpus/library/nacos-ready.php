@@ -17,6 +17,11 @@ function swoole_tests_wait_for_nacos(string $url, string $service, string $ip, i
         $body = file_get_contents($url, false, stream_context_create(['http' => [
             'timeout' => $remaining, 'ignore_errors' => true, 'follow_location' => 0,
         ]]));
+        // A request cut off by the wait's own deadline is the deadline passing, not an
+        // error of the endpoint's: only the last request can run into it.
+        if ($body === false && hrtime(true) >= $deadline) {
+            break;
+        }
         if ($body === false || !preg_match('~^HTTP/\S+ 200(?: |$)~', $http_response_header[0] ?? '')) {
             throw new RuntimeException('Nacos readiness request failed: ' . ($http_response_header[0] ?? 'no response'));
         }

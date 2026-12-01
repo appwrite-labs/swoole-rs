@@ -5,7 +5,6 @@
 //! crates/ports', reached under their upstream symbols.
 use crate::Mode;
 use crate::reactor_thread::{each_connection, send_event};
-use crate::records::Connection;
 use core::ffi::{c_int, c_long};
 use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::constants::SocketTypeCode;
@@ -309,13 +308,38 @@ pub(crate) fn main_loop(serv: view::Server<'_>, id: u16) {
 /// The heartbeat thread: every interval, ask reactor threads to force-close
 /// connections idle past their port's heartbeat time.
 fn heartbeat_thread(serv: view::Server<'_>) {
+    let Some(min_idle) = serv
+        .ports()
+        .iter()
+        .map(|port| port.config().heartbeat_idle_time.get())
+        .filter(|&idle| idle > 0)
+        .min()
+    else {
+        return;
+    };
     let state = serv.state();
     while state.heartbeat_running() {
         let now = swoole_rs_corebase::microtime();
         each_connection(state, |conn| {
-            let session = conn.session_id();
-            if session > 0 && state.heartbeat_running() && !serv.healthy(now, conn) {
-                send_close_force(serv, conn, session);
+            // Recent activity is an advisory fast filter; every candidate is
+            // checked again under the slot lock before copying its generation.
+            let last_recv = conn.last_recv_time();
+            if !state.heartbeat_running()
+                || last_recv == 0.0
+                || last_recv > now - f64::from(min_idle)
+            {
+                return;
+            }
+            let candidate = {
+                let _guard = conn.hold_slot();
+                let session = conn.session_id();
+                (session > 0 && conn.is_active() && !serv.healthy(now, conn))
+                    .then(|| (session, conn.reactor_id()))
+            };
+            if let Some((session, owner)) = candidate
+                && state.heartbeat_running()
+            {
+                send_close_force(serv, owner, session);
             }
         });
         let interval = state.config_ref().heartbeat_check_interval.get();
@@ -327,12 +351,12 @@ fn heartbeat_thread(serv: view::Server<'_>) {
 
 /// `serv->get_reactor_pipe_socket(session, conn->reactor_id)` told to close
 /// `session`: the reactor verifies the connection before closing it.
-fn send_close_force(serv: view::Server<'_>, conn: Connection<'_>, session: c_long) {
+fn send_close_force(serv: view::Server<'_>, owner: u8, session: c_long) {
     let state = serv.state();
     let pipes = i64::from(state.tables_ref().reactor_pipe_num.get());
     let index = session.checked_rem(pipes).unwrap_or_default();
     let reactors = i64::from(state.config_ref().reactor_num.get());
-    let id = i64::from(conn.reactor_id()) + index * reactors;
+    let id = i64::from(owner) + index * reactors;
     if let Some(worker) = worker(serv, id) {
         send_event(worker_pipe(worker, false), session, ServerEvent::CloseForce);
     }
@@ -405,7 +429,11 @@ fn pipe_read(ctx: &ReactorContext<'_>, event: &Event) -> Option<c_int> {
                 crate::reactor_thread::close(serv, reactor, session);
             }
             Some(ServerEvent::CloseForward) => {
-                factory::end(serv, session, c_int::from(head.ext_flags));
+                if serv.config().mode_ == Mode::Process {
+                    crate::conn_io::forward_close(serv, reactor, &head);
+                } else {
+                    factory::end(serv, session, c_int::from(head.ext_flags));
+                }
             }
             _ => {
                 bus.with_message(&head, |message| {

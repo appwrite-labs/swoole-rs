@@ -120,8 +120,8 @@ pub extern "C-unwind" fn activate() {
     if build() & THREAD != 0 {
         // Coroutine threads share this thread's timer and async threads.
         if crate::thread_timer().is_null() {
-            // A 1 ms timer whose callback does nothing.
-            _ = crate::timer::add_fn_sec(0.001, false, || {});
+            // Share the timer owner without adding a callback that changes tied deadlines.
+            crate::timer::swoole_timer_create(false);
         }
         _ = crate::offload::threads::ensure();
         swr_v1_thread_context_init();

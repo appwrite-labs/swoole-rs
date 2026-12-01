@@ -169,13 +169,16 @@ pub(crate) fn each_connection_on_reactor<'a>(
 /// `ReactorThread::close_connection`: close `session` now when nobody is told,
 /// else notify the worker through the close event.
 pub(crate) fn close(serv: view::Server<'_>, reactor: Reactor, session: c_long) {
+    if reactor.handle().wait_exit() {
+        return;
+    }
     let Some(conn) = serv.state().connection(session, Lookup::Verified) else {
         let m = format_args!("force close connection failed, session#{session} does not exist");
         let code = ErrorCode::SW_ERROR_SESSION_NOT_EXIST as c_int;
         log::error_log(SW_LOG_TRACE, code, c"ReactorThread::close_connection", m);
         return;
     };
-    if crate::connection::begin_idle_close(serv, reactor, conn) {
+    if crate::connection::begin_idle_close(serv, reactor, conn, Some(session)) {
         reactor.trigger_close(&mut conn.event(0, 0));
     }
 }
@@ -426,11 +429,20 @@ mod tests {
         live.state().connection(1, Lookup::Verified).unwrap()
     }
 
+    mod heartbeat_close {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/modules/ports/heartbeat_close.rs"
+        ));
+    }
+
     #[test]
     fn close_tells_the_worker_unless_nobody_is_told() {
         let (live, _client) = accepted();
         let (serv, reactor) = (live.server(), live.reactor());
         let fd = session(&live).fd();
+        serv.port_at(0).unwrap().config().heartbeat_idle_time.set(1);
+        session(&live).set_last_recv_time(1.0);
         close(serv, reactor, 9);
         assert_eq!(handled(), []);
         close(serv, reactor, 1);

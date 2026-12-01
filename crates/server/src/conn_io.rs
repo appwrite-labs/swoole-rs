@@ -432,7 +432,10 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
             del_id(timer);
             sock.edit(SocketFields::take_send_timer);
         } else if let Some(port) = port {
-            delay_held(Some(timer), port.max_idle_time.get().c_cast::<c_long>());
+            delay_held(
+                Some(timer),
+                (port.max_idle_time.get() * 1000.0).c_cast::<c_long>(),
+            );
         }
     }
     if !conn.peer_closed() && !removed && empty {
@@ -498,6 +501,63 @@ pub(crate) fn peer_close(serv: view::Server<'_>, reactor: Reactor, event: &Event
         format_args!("close notification failed for session#{session}; releasing transport"),
     );
     crate::conn_io::close_connection(serv, reactor, Some(socket))
+}
+
+/// Register an active close on its transport owner before handing it to the chosen
+/// callback worker. A consumed message must survive that worker exiting unclaimed.
+pub(crate) fn forward_close(serv: view::Server<'_>, reactor: Reactor, head: &DataHead) -> bool {
+    let Some(conn) = serv.verified(head.fd) else {
+        return false;
+    };
+    if usize::from(conn.reactor_id()) != usize::from(reactor.handle().id()) {
+        return false;
+    }
+    let worker = u16::try_from(head.reserved)
+        .ok()
+        .and_then(|id| serv.worker_record(id).map(|worker| (id, worker.pid())));
+    let Some((worker, pid)) = worker else {
+        return false;
+    };
+    if !track_worker_close(serv, reactor, conn) {
+        close_connection(serv, reactor, conn.socket());
+        return false;
+    }
+    conn.set_close_worker(Some((worker, pid)));
+    if let Some(thread) = serv
+        .state()
+        .tables_ref()
+        .reactor_thread(usize::from(conn.reactor_id()))
+    {
+        // This request can arrive after the last exit scan while its target's
+        // replacement PID is still unpublished.
+        thread.last_worker_exit.set(None);
+    }
+    conn.set_close_actively(true);
+    conn.prevent_connect(head.fd);
+    if c_int::from(head.ext_flags) & crate::factory::CLOSE_RESET != 0 {
+        conn.set_close_reset(true);
+    }
+    if c_int::from(head.ext_flags) & crate::factory::CLOSE_ABORT != 0 {
+        conn.set_close_force(true);
+    }
+    // The owner has applied the flags. Deliver to this logical worker directly,
+    // including on retries, without running active-close dispatch again.
+    let mut close = SendData::empty(DataHead {
+        fd: head.fd,
+        kind: ServerEvent::Close.code(),
+        reactor_id: i16::from(conn.reactor_id()),
+        server_fd: crate::base_factory::low16(conn.server_fd()),
+        ..DataHead::default()
+    });
+    if crate::process_factory::native::send(
+        serv,
+        crate::process_factory::Pipe::Worker(worker),
+        &mut close,
+    ) {
+        return true;
+    }
+    close_connection(serv, reactor, conn.socket());
+    false
 }
 
 /// The owning process-mode reactor checks pending closes after a manager-reaped exit.

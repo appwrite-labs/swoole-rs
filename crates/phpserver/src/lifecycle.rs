@@ -1532,16 +1532,16 @@ pub(crate) fn send_waiters(session_id: i64) -> Option<Waiters> {
     .flatten()
 }
 
-/// The next coroutine to wake: `pop` takes it off the queue (a resume), else
-/// it stays first until its `send_yield` leaves (a cancel).
-pub(crate) fn send_next(waiters: &Waiters, pop: bool) -> Option<Rc<Waiter>> {
-    waiters.with_taken(|queue| {
-        if pop {
-            queue.pop_front()
-        } else {
-            queue.front().cloned()
-        }
-    })
+/// Detach the next coroutine before resuming or canceling it. A cancellation that
+/// cannot resume the waiter must still advance this detached shutdown queue.
+pub(crate) fn drain_senders<E>(
+    waiters: &Waiters,
+    mut wake: impl FnMut(&Waiter) -> Result<(), E>,
+) -> Result<(), E> {
+    while let Some(waiter) = waiters.with_taken(Queue::pop_front) {
+        wake(&waiter)?;
+    }
+    Ok(())
 }
 
 fn nothing(_: &Call) {}
@@ -1558,6 +1558,13 @@ swoole_rs_zend::handlers! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod send_waiters {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/modules/ports/send_waiters.rs"
+        ));
+    }
 
     #[test]
     fn property_starts_empty() {
