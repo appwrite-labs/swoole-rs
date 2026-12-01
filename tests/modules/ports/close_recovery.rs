@@ -194,6 +194,30 @@ fn active_close_after_an_exit_scan_checks_the_unpublished_replacement() {
 }
 
 #[test]
+fn invalid_active_close_worker_releases_the_transport() {
+    for worker in [1, u32::from(u16::MAX) + 1, u32::MAX] {
+        let pending = Pending::untracked(std::process::id().cast_signed());
+        let serv = pending.live.server();
+        assert!(!forward_close(
+            serv,
+            pending.live.reactor(),
+            &DataHead {
+                fd: 1,
+                kind: ServerEvent::CloseForward.code(),
+                reserved: worker,
+                ..DataHead::default()
+            }
+        ));
+        assert!(serv.verified(1).is_none());
+        assert!(serv.verified(2).is_some());
+        assert_eq!(pending.thread().waiting_close.take(), []);
+        assert!(pending.thread().close_timer.get().is_none());
+        assert!(pending.receive().is_none());
+        drop(calls());
+    }
+}
+
+#[test]
 fn failed_active_close_handoff_releases_the_registered_transport() {
     let pending = Pending::untracked(std::process::id().cast_signed());
     let serv = pending.live.server();

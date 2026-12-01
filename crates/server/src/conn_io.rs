@@ -516,6 +516,7 @@ pub(crate) fn forward_close(serv: view::Server<'_>, reactor: Reactor, head: &Dat
         .ok()
         .and_then(|id| serv.worker_record(id).map(|worker| (id, worker.pid())));
     let Some((worker, pid)) = worker else {
+        close_connection(serv, reactor, conn.socket());
         return false;
     };
     if !track_worker_close(serv, reactor, conn) {

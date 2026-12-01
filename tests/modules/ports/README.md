@@ -216,6 +216,10 @@ by RESUME_RECV, a stale waiting entry after a generation change, and closed queu
 data preserving the last error. They do not claim to port every ConnectionState
 or ConnectionHandoff TEST.
 
+`invalid_active_close_worker_releases_the_transport` checks that an active close
+targeting an absent worker or an out-of-range worker ID retires the transport
+without queuing a callback or leaving recovery state, while retaining other sessions.
+
 The unchanged PHPTs `swoole_server/close_callback_once.phpt`,
 `swoole_thread/server/close_callback_once.phpt`,
 `swoole_server/close_after_worker_exit.phpt`, and

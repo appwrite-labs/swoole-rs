@@ -1090,6 +1090,43 @@ class FocusedPhases(unittest.TestCase):
             self.assertEqual(report['not_run'], [])
 
 
+
+class PytestRoot(unittest.TestCase):
+    """#6006: pytest's rootdir, and pytest.ini's pythonpath with it, is the common ancestor
+    of every path-like argument, so an absolute --php outside a nested worktree moved it to
+    the enclosing checkout, whose tools.harness and fixtures were then silently collected."""
+
+    def collect(self, *options):
+        return subprocess.run([sys.executable, '-m', 'pytest', '--collect-only', '-q', *options,
+                               'tests/modules/integration/test_lifetimes.py'],
+                              cwd=ROOT, capture_output=True, text=True, timeout=120)
+
+    def test_gate_pytest_runs_are_pinned_to_this_checkout(self):
+        import contextlib
+        import io
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), \
+             patch('sys.argv', ['dev.py', 'integrate', '--module', 'http', '--phase', 'http-abuse', '--plan']):
+            dev.main()
+        commands = [row['command'] for row in json.loads(output.getvalue()) if '-m' in row['command']]
+        self.assertTrue(commands)
+        for command in commands:
+            self.assertEqual(command[command.index('-c') + 1], str(dev.ROOT / 'pytest.ini'))
+            self.assertEqual(command[command.index('--rootdir') + 1], str(dev.ROOT))
+
+    @unittest.skipUnless(importlib.util.find_spec('pytest'), 'pytest is required to run pytest')
+    def test_another_rootdir_fails_instead_of_collecting_another_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.collect('--rootdir', directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not this checkout', result.stdout + result.stderr)
+
+    @unittest.skipUnless(importlib.util.find_spec('pytest'), 'pytest is required to run pytest')
+    def test_the_pinned_invocation_collects_with_an_outside_php(self):
+        result = self.collect('-c', str(ROOT / 'pytest.ini'), '--rootdir', str(ROOT), '--php', str(ROOT.parent))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'\d+ tests? collected')
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
 

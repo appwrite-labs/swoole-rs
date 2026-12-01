@@ -400,6 +400,20 @@ still serves. The bounds come from today's limits (`package_max_length`, the 64 
 limit, `send_timeout`, `http_header_timeout`), not from another engine (#5707). A case whose protection hasn't
 landed is `xfail(strict=True)` naming the issue it waits on, so the fix must remove it.
 
+The same lane also runs four TCP non-reader cases (`nonreader.php`, #5960): HTTP/1
+and h2c, each in BASE and PROCESS mode. A streamed 64 MiB response reuses a 64 KiB
+chunk; the client grants 128 MiB of HTTP/2 stream and connection credit but reads
+no TCP bytes until the server retires the session. Small kernel buffers and an
+observed output queue above 64 KiB prove transport backpressure. The fixture sets
+a 4 MiB connection budget, a 256 KiB socket queue threshold, a 0.5-second send
+timeout and a 1-second idle timeout. Within 3 seconds the writer must fail, the
+session must retire, its queue must empty and exactly one close callback must run.
+Peak RSS growth across the whole server process group must stay below the existing
+32 MiB bound, measured after warming the response path and settling idle RSS.
+A fresh request must succeed with the original worker, process group, connection
+count and coroutine count. These cases have no sanitizer exclusion; the suite's
+Linux-only `/proc` requirement still applies.
+
 `test_header_reentry.py` (`http-header-reentry`, Cargo build only) sends responses
 from `header_reentry.php`. In each one, a header or trailer value's `__toString`
 replaces or writes into `$response->header` (or `->trailer`, or a nested

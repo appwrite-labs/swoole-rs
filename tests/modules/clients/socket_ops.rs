@@ -102,7 +102,16 @@ fn native_socket_control_connects_and_keeps_failed_assignment_atomic() {
             let mut timeout: libc::timeval = swoole_rs_corebase::sys::zeroed();
             swoole_rs_corebase::sys::getsockopt(fd, libc::SOL_SOCKET, option, &mut timeout)
                 .unwrap();
-            assert_eq!((timeout.tv_sec, timeout.tv_usec), (0, 250_000));
+            // The kernel keeps a timeout in ticks and rounds it up (#5987): 250 ms reads
+            // back as 252 ms at HZ=250, and at most one 10 ms tick more at HZ=100. So
+            // the socket must hold what this host stores for 0.25 s, which is that.
+            let (sec, usec) = kernel_round_trip(option, 250_000);
+            assert_eq!(sec, 0);
+            assert!(
+                (250_000..260_000).contains(&usec),
+                "this host stores {usec} us"
+            );
+            assert_eq!((timeout.tv_sec, timeout.tv_usec), (sec, usec));
         }
         this.set_timeout(1.0);
         if let Some(mode) = mode {
@@ -120,6 +129,25 @@ fn native_socket_control_connects_and_keeps_failed_assignment_atomic() {
         // This thread has no reactor.
         assert!(!(effects.event)(this, EventOp::Add, Events::READ));
     }
+}
+
+/// What this host's kernel stores for a `usec` microsecond `option` timeout: set it
+/// on a throwaway socket and read it back, as `SO_RCVTIMEO`/`SO_SNDTIMEO` round.
+fn kernel_round_trip(
+    option: core::ffi::c_int,
+    usec: libc::suseconds_t,
+) -> (libc::time_t, libc::suseconds_t) {
+    use std::os::fd::AsRawFd;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let fd = socket.as_raw_fd();
+    let set = libc::timeval {
+        tv_sec: 0,
+        tv_usec: usec,
+    };
+    swoole_rs_corebase::sys::setsockopt(fd, libc::SOL_SOCKET, option, &set).unwrap();
+    let mut stored: libc::timeval = swoole_rs_corebase::sys::zeroed();
+    swoole_rs_corebase::sys::getsockopt(fd, libc::SOL_SOCKET, option, &mut stored).unwrap();
+    (stored.tv_sec, stored.tv_usec)
 }
 
 /// A manually driven thread timer keeps this test independent of signals and
