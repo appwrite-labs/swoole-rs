@@ -35,6 +35,7 @@ const AIO_CANCELED: c_int = swoole_rs_error::ErrorCode::SW_ERROR_AIO_CANCELED as
 /// completion pipe (the master end writes, the worker end reads) and the pool.
 pub struct AsyncThreads {
     task_num: usize,
+    completed_bytes: Vec<u8>,
     pipe: SocketPair,
     pool: Option<&'static Pool>,
 }
@@ -90,15 +91,31 @@ impl HeapEvent {
 
     /// Hands the copy to the reactor thread that owns its pipe, or frees it if the
     /// write fails.
+    #[inline(always)]
     fn send(self) -> bool {
+        static SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // A token may need several writes. Serialize their fragments and the
+        // shared socket's bookkeeping across pool workers.
+        let _send = SEND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pipe = self.event().pipe_socket;
         // SAFETY: the type's invariant: the live write end of the event's pipe.
         let socket = unsafe { Socket::from_ptr(pipe.cast()) };
         let token = self.0.expose_provenance().to_ne_bytes();
-        if socket.and_then(|socket| write_sync(socket, &token)) > Some(0) {
+        if write_token(&token, |bytes| {
+            socket.and_then(|socket| write_sync(socket, bytes))
+        }) {
             // The reactor thread owns it now.
             _ = self.into_raw();
             return true;
+        }
+        if let Some(socket) = socket {
+            // Once a fragment cannot be finished, no later token may follow it.
+            // EOF wakes the reactor instead of leaving it waiting for this task.
+            let error = crate::sys::errno();
+            _ = crate::sys::shutdown(socket.fd(), libc::SHUT_WR);
+            crate::sys::set_errno(error);
         }
         log::sys_warning(
             c"ThreadPool::main_func",
@@ -106,6 +123,28 @@ impl HeapEvent {
         );
         false
     }
+}
+
+/// Transfer ownership only after the complete token was written.
+fn write_token(mut token: &[u8], mut write: impl FnMut(&[u8]) -> Option<usize>) -> bool {
+    while !token.is_empty() {
+        match write(token) {
+            Some(written) if written == token.len() => return true,
+            Some(0) => {
+                crate::sys::set_errno(libc::EPIPE);
+                return false;
+            }
+            Some(written) => {
+                let Some(left) = token.get(written..) else {
+                    return false;
+                };
+                token = left;
+            }
+            None if crate::sys::errno() == libc::EINTR => {}
+            None => return false,
+        }
+    }
+    true
 }
 
 impl Drop for HeapEvent {
@@ -253,6 +292,7 @@ fn create_with(
 ) -> *mut AsyncThreads {
     let mut threads = Box::new(AsyncThreads {
         task_num: 0,
+        completed_bytes: Vec::new(),
         pipe,
         pool: None,
     });
@@ -331,13 +371,26 @@ fn complete(token: usize) {
 
 /// Upstream's `AsyncThreads::callback`, the pipe's reactor handler: completes every event
 /// waiting on the pipe.
-pub fn callback(_: Running<'_>, event: &mut Event) -> bool {
-    if pool_complete(event.fd(), complete).is_none() {
+pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
+    let mut events = [0; 128 * size_of::<usize>()];
+    let tokens = with_current(|threads| {
+        pool_complete(event.fd(), &mut threads.completed_bytes, &mut events)
+    });
+    let Some(Some(tokens)) = tokens else {
+        if crate::sys::errno() == libc::EPIPE {
+            log::set_last_error(swoole_rs_error::ErrorCode::SW_ERROR_SOCKET_CLOSED as c_int);
+        }
         log::sys_warning(
             c"AsyncThreads::callback",
             format_args!("read() aio events failed"),
         );
+        reactor.with(|state| state.fields.running = false);
         return false;
+    };
+    // Completion callbacks may dispatch again or yield; release the handle's
+    // mutable borrow before running any of them.
+    for token in tokens {
+        complete(usize::from_ne_bytes(*token));
     }
     true
 }
@@ -412,5 +465,122 @@ mod tests {
                 assert_eq!(crate::sys::errno(), libc::EBADF);
             }
         }
+    }
+
+    thread_local! {
+        static COMPLETED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn record_completion(event: &AsyncEvent) {
+        COMPLETED.with_borrow_mut(|done| done.push(event.object().addr()));
+    }
+
+    #[test]
+    fn concurrent_workers_deliver_each_completion_once() {
+        crate::register_upper_layer();
+        let mut pipe = unix_socket_for(FD_AIO, false, libc::SOCK_STREAM);
+        let address = pipe.raw_ends().0.expose_provenance();
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                scope.spawn(move || {
+                    for event in 0..16 {
+                        let request = AsyncEvent::new(
+                            ptr::without_provenance_mut(worker * 16 + event),
+                            None,
+                            Some(record_completion),
+                            ptr::with_exposed_provenance_mut(address),
+                        );
+                        assert!(HeapEvent::copy(&request).send());
+                    }
+                });
+            }
+        });
+        let mut pending = Vec::new();
+        let mut completed = 0;
+        while completed < 64 {
+            let mut events = [0; 128 * size_of::<usize>()];
+            let tokens =
+                pool_complete(pipe.worker_end().unwrap().fd(), &mut pending, &mut events).unwrap();
+            assert!(
+                !tokens.is_empty(),
+                "joined workers already wrote every token"
+            );
+            completed += tokens.len();
+            for token in tokens {
+                complete(usize::from_ne_bytes(*token));
+            }
+        }
+        let mut tokens = COMPLETED.take();
+        tokens.sort_unstable();
+        assert_eq!(tokens, (0..64).collect::<Vec<_>>());
+        assert_eq!(pending, Vec::<u8>::new());
+        drop(&mut pipe);
+    }
+
+    #[test]
+    fn completion_writes_retry_interruptions_and_short_progress() {
+        let token = 0x1234_usize.to_ne_bytes();
+        let mut written = Vec::new();
+        let mut interrupted = false;
+        assert!(write_token(&token, |left| {
+            if !interrupted {
+                interrupted = true;
+                crate::sys::set_errno(libc::EINTR);
+                return None;
+            }
+            let n = left.len().min(2);
+            written.extend_from_slice(&left[..n]);
+            interrupted = false;
+            Some(n)
+        }));
+        assert_eq!(written, token);
+        for result in [Some(0), None] {
+            let mut calls = 0;
+            assert!(!write_token(&token, |_| {
+                calls += 1;
+                if calls == 1 {
+                    Some(1)
+                } else {
+                    crate::sys::set_errno(libc::EIO);
+                    result
+                }
+            }));
+            assert_eq!(calls, 2, "failed writes do not transfer ownership");
+        }
+    }
+
+    #[test]
+    fn completion_eof_stops_the_reactor_with_tasks_outstanding() {
+        crate::register_upper_layer();
+        assert_eq!(crate::reactor::swoole_event_init(0), Ok(()));
+        let mut threads = Box::new(AsyncThreads {
+            task_num: 1,
+            completed_bytes: vec![1],
+            pipe: unix_socket_for(FD_AIO, false, libc::SOCK_STREAM),
+            pool: None,
+        });
+        assert!(
+            threads
+                .pipe
+                .worker_event()
+                .unwrap()
+                .add(crate::reactor::Events::READ)
+        );
+        crate::sys::shutdown(threads.pipe.master_end().unwrap().fd(), libc::SHUT_WR).unwrap();
+        let mut event = Event::of(threads.pipe.worker_end().unwrap().fd(), 0, FD_AIO, None);
+        set_thread_async_threads(ptr::from_mut(&mut *threads).cast());
+        THREADS.set(Some(threads));
+        on_destroy(destroyed);
+        crate::reactor::event_api::swoole_event_set_running(true);
+        let reactor = crate::reactor::event_api::running().unwrap();
+        assert!(!callback(reactor, &mut event));
+        assert!(!crate::reactor::event_api::swoole_event_is_running());
+        assert_eq!(
+            with_current(|threads| threads.task_num),
+            Some(1),
+            "no forged completion from EOF"
+        );
+        assert!(crate::reactor::swoole_event_free());
+        assert!(thread_async_threads().is_null());
     }
 }

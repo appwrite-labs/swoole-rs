@@ -449,13 +449,17 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
             for port in serv.ports() {
                 _ = port.with_socket(|sock| reactor.del(*sock));
             }
-            crate::reactor_thread::each_connection(serv.state(), |conn| {
-                if readable(conn)
-                    && let Some(sock) = conn.socket()
-                {
-                    reactor.unread(sock);
-                }
-            });
+            crate::reactor_thread::each_connection_on_reactor(
+                serv.state(),
+                reactor.handle().id(),
+                |conn| {
+                    if readable(conn)
+                        && let Some(sock) = conn.socket()
+                    {
+                        reactor.unread(sock);
+                    }
+                },
+            );
             crate::control::clear_timer(serv);
         }
         Mode::Base => {}
@@ -479,9 +483,8 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
             }
             // Only reads stop; sends may still be in flight until the reactor is
             // destroyed.
-            crate::reactor_thread::each_connection(serv.state(), |conn| {
-                if u16::from(conn.reactor_id()) == me
-                    && readable(conn)
+            crate::reactor_thread::each_connection_on_reactor(serv.state(), me, |conn| {
+                if readable(conn)
                     && let Some(sock) = conn.socket()
                 {
                     reactor.unread(sock);
@@ -671,18 +674,20 @@ pub fn drain_worker_pipe(serv: view::Server<'_>) {
 
 /// `Server::clean_worker_connections(worker)`: close the connections the worker's
 /// reactor holds (all of them in base mode).
-pub fn clean_worker_connections(serv: view::Server<'_>, worker: Worker<'_>) {
+pub fn clean_worker_connections(serv: view::Server<'_>) {
     let reactor = Reactor::thread();
     reactor.handle().set_destroyed(true);
     let mode = serv.config().mode_;
     if mode != Mode::Base && mode != Mode::Thread {
         return;
     }
-    crate::reactor_thread::each_connection(serv.state(), |conn| {
-        if mode == Mode::Base || u32::from(conn.reactor_id()) == worker.id() {
+    crate::reactor_thread::each_connection_on_reactor(
+        serv.state(),
+        reactor.handle().id(),
+        |conn| {
             crate::conn_io::close_connection(serv, reactor, conn.socket());
-        }
-    });
+        },
+    );
 }
 
 /// `worker->coroutine_num = Coroutine::count()`, after each round of the loop, of the
