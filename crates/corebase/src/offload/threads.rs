@@ -433,6 +433,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no socket options on a socketpair")]
     fn failed_startup_unregisters_and_closes_both_pipe_ends() {
         crate::register_upper_layer();
         for registration_fails in [true, false] {
@@ -476,6 +477,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no socket options on a socketpair")]
     fn concurrent_workers_deliver_each_completion_once() {
         crate::register_upper_layer();
         let mut pipe = unix_socket_for(FD_AIO, false, libc::SOCK_STREAM);
