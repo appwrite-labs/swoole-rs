@@ -20,6 +20,35 @@ witness is crates/server's `worker_methods::tests::abort_and_reset`.
 protocol/type/request settings, start-id narrowing, allocation refusal and the
 missing-listener error. Production callers pass the server's native effects
 explicitly; there is no test-only replacement for method routing.
+It also checks that pool cleanup unlinks only Unix socket paths, including when
+a TCP listener uses port zero. The methods' scripted listener test covers failed
+creation leaving no address, retry succeeding, and a second listen preserving
+the first listener and address without attempting another socket creation.
+
+The v6.3.0 `core-tests/src/os/process_pool.cpp` cases below run against real sockets
+in `native_methods.rs`; a failed Unix bind preserves its regular file, a repeated
+TCP listen preserves the first listener and address, and TCP teardown preserves
+a file named for its host. The tests initialize the socket IPC record directly;
+pool allocation is covered separately above.
+
+| Upstream test | Rust test |
+| --- | --- |
+| `process_pool.failed_unix_listen_can_retry` | `failed_unix_listen_can_retry` |
+| `process_pool.listen_only_once` | `listen_only_once` |
+| `process_pool.tcp_listener_destroy_does_not_unlink_address` | `tcp_listener_destroy_does_not_unlink_address` |
+
+`fork_exec.rs` checks refusal without invoking the callback and verifies that the
+child resets the parent's reactor and signal handlers while the parent keeps them.
+The existing lifecycle test preserves a child callback's deferred error.
+The Linux `process-failures` gate (`failures.py`/`failures.php`) runs real PHP callback replacement,
+pipe-construction failure/retry under a temporary descriptor limit, Unix listen
+failure/retry and double-listen checks against both engines in the merge tier.
+The Cargo `process-listener-rollback` gate injects an `F_GETFL` failure
+on a listening socket and checks the exception, immediate Unix path cleanup and
+successful retry on the same pool. Both gates load POSIX when PHP builds it as a module.
+Immediate rollback after descriptor-option failure is a Cargo guarantee, not a
+reference-parity assertion. The same fixture assertions run in the candidate and
+merge tiers; original process/pool PHPTs still run against both engines.
 
 `pool_owners.rs` checks reentrant bus ownership and IPC visibility across processes.
 The IPC regression places the pool record in shared memory and uses a pipe to make
@@ -53,3 +82,8 @@ The task packet and temporary-file GoogleTests from v6.2.6 run as Rust tests in
 | --- | --- |
 | `server/task_packet.cpp` | `inline_lengths_must_fit_storage`, `file_header_lengths_must_match`, `file_paths_must_have_a_terminator`, `valid_file_packets_can_be_peeked_then_consumed` |
 | `server/task_tmpfile.cpp` | `failed_writes_leave_no_files`, `successful_inline_and_file_packets_preserve_bytes`, `creation_failure_preserves_the_error_and_leaves_no_files` |
+
+`test_pool_diagnostics.py` checks final 6.3 `Pool::sendMessage` warnings for the
+unsupported IPC mode and negative/out-of-range worker IDs. `test_queue_diagnostic.py`
+uses a real SysV permission failure to check `MsgQueue::MsgQueue`'s key, effective
+uid and errno diagnostic; it requires a non-root Linux process.

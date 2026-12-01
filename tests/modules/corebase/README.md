@@ -20,7 +20,11 @@ because a new thread resolves through its parent's registration. Context tests
 also cover family changes and exhausted resolvers. Existing original
 `swoole_function/name_resolver_contract.phpt`, `name_resolver_lifetime.phpt`, and
 `swoole_thread/name_resolver.phpt` exercise the PHP contract, coroutine suspension,
-and ZTS request teardown without changing their assertions.
+and ZTS request teardown without changing their assertions. Thread-context coroutines
+retain their activating thread's registry, including nested context capture and
+registration changes; independent OS threads still start empty. The socket-cancel
+gate asserts that its registered resolver actually ran before cancellation, so a
+canceled fallback DNS request cannot hide a missing registry.
 
 `available_cpu.rs` exercises final v6.3 `src/os/available_cpu.cc` policy through
 pure fixtures: v1/v2 controller discovery, finite/fractional/unlimited quotas,

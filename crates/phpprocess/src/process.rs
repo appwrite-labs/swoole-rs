@@ -392,12 +392,14 @@ fn construct(call: &Call) {
         Ok(()) => {}
     }
     drop(name);
-    // A new worker the object owns from here.
-    process.worker.set(worker::new());
-    let Some(worker) = process.worker.get() else {
+    // Publish only after the worker's fallible pipe setup succeeds.
+    let prepared = WorkerSlot::default();
+    prepared.set(worker::new());
+    let Some(worker) = prepared.get() else {
         return;
     };
-    if !worker::share(&process.worker, worker) {
+    let mut pipe = None;
+    if !worker::share(&prepared, worker) {
         if redirect {
             worker::redirect(worker);
             pipe_type = PIPE_TYPE_STREAM;
@@ -414,7 +416,7 @@ fn construct(call: &Call) {
             } else {
                 libc::SOCK_DGRAM
             };
-            let Some(fd) = process.worker.open_pipe(socket_type) else {
+            let Some(fd) = prepared.open_pipe(socket_type) else {
                 call.throw(
                     swoole_rs_phpswoole::exception(),
                     c"failed to create unix soccket",
@@ -423,10 +425,19 @@ fn construct(call: &Call) {
                 call.set_bool(false);
                 return;
             };
-            call.update_property_long(Some(&PROCESS), c"pipe", i64::from(fd));
+            pipe = Some(fd);
         }
     }
-    call.update_property_long(Some(&PROCESS), c"id", i64::from(view(worker).id));
+    let id = view(worker).id;
+    if !process.worker.publish(prepared) {
+        call.throw_constructed_twice();
+        call.set_bool(false);
+        return;
+    }
+    if let Some(fd) = pipe {
+        call.update_property_long(Some(&PROCESS), c"pipe", i64::from(fd));
+    }
+    call.update_property_long(Some(&PROCESS), c"id", i64::from(id));
     if let Some((props, callback)) = object.props(Some(&PROCESS)).zip(call.value(1)) {
         props.value(c"callback", callback);
     }

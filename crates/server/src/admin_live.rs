@@ -101,6 +101,10 @@ struct Live<'a> {
     connections: Vec<crate::Connection<'a>>,
 }
 
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/admin_scans.rs"]
+mod scan_tests;
+
 impl Live<'_> {
     /// `serv->get_thread(SwooleTG.id)`.
     fn thread_record(&self) -> &ThreadRecord {
@@ -183,38 +187,38 @@ impl Facts for Live<'_> {
 
     fn connections(&mut self) -> u64 {
         self.connections.clear();
-        let bounds = self.serv.fd_bounds();
-        let mode = self.config.mode_;
-        let reactor_id = i64::from(swoole_rs_corebase::thread_id());
-        // This process's worker's id, if it runs one.
-        let worker =
-            swoole_rs_corebase::process::worker_globals::with_current(|worker| worker.id());
-        // Server::foreach_connection: each valid connection, max_fd read afresh.
-        let mut fd = bounds.min_fd();
-        while fd <= bounds.max_fd() {
-            let conn = self.serv.at(fd);
-            fd += 1;
-            let Some((conn, socket)) = conn
-                .filter(|conn| conn.is_active())
-                .and_then(|conn| Some((conn, conn.socket()?)))
-            else {
-                continue;
-            };
-            let owner = i64::from(conn.reactor_id());
-            let other_worker = || worker.is_some_and(|id| owner != i64::from(id));
-            if !socket.read(|s| s.dispatches_to(FD_SESSION))
-                || (mode == Mode::Process && owner != reactor_id)
-                || (mode == Mode::Base && other_worker())
-            {
-                continue;
-            }
-            self.connections.push(conn);
-        }
+        crate::reactor_thread::each_connection_on_reactor(
+            self.state,
+            swoole_rs_corebase::thread_id(),
+            |conn| {
+                if conn
+                    .socket()
+                    .is_some_and(|socket| socket.read(|s| s.dispatches_to(FD_SESSION)))
+                {
+                    self.connections.push(conn);
+                }
+            },
+        );
         self.connections.len() as u64
     }
 
     fn session(&mut self, id: i64) -> bool {
-        let conn = self.serv.verified(id);
+        let conn = self.state.session(id).and_then(|session| {
+            let fd = session.fd();
+            if fd < 0
+                || session.id() != id
+                || (self.config.mode_ != Mode::Base
+                    && fd % i32::from(self.config.reactor_num.get().max(1))
+                        != i32::from(swoole_rs_corebase::thread_id()))
+            {
+                return None;
+            }
+            // Keep the descriptor whose owner we checked: resolving the session
+            // again could select a different descriptor after slot reuse.
+            self.tables
+                .connection_at(fd)
+                .filter(|conn| conn.is_active() && conn.session_id() == id)
+        });
         self.connections = conn.into_iter().collect();
         !self.connections.is_empty()
     }

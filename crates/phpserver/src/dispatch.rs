@@ -11,7 +11,6 @@ use std::{
     any::Any,
     ffi::{CStr, c_int},
     mem::ManuallyDrop,
-    sync::Arc,
 };
 use swoole_rs_clients::address::{address_port, with_host};
 use swoole_rs_corebase::ServerEvent;
@@ -182,7 +181,7 @@ pub(crate) fn use_zend_strings(server: view::Server<'_>) {
 }
 
 /// onWorkerStart's preparation: a task worker without coroutines unhooks the
-/// runtime (not in thread mode), and the worker's bus allocates Zend strings.
+/// runtime, and process workers' buses allocate Zend strings.
 fn prepare_worker(server: view::Server<'_>) {
     let config = server.config();
     let worker_type = crate::server::worker_type();
@@ -202,7 +201,9 @@ fn prepare_worker(server: view::Server<'_>) {
         // Worker startup continues after disabling hooks, as in php_swoole_server_onWorkerStart.
         let _unhooked = swoole_rs_phpruntime::php_coroutine_disable_hook();
     }
-    server.set_bus_allocator(true, swoole_rs_phpswoole::zend_string_allocator());
+    if config.mode_ != Mode::Thread {
+        server.set_bus_allocator(true, swoole_rs_phpswoole::zend_string_allocator());
+    }
 }
 
 /// The running server's object, held as a callback's first argument.
@@ -942,31 +943,22 @@ pub(crate) fn install(server: view::Server<'_>, which: Install) {
     }
 }
 
-/// The `dispatch_func` setting: `callable`, which the config's slot holds until
-/// `release_dispatch_func`, picks the worker of each event from now on, in the
-/// reactor's one thread; the previous one is released.
+/// Publish a reader of the object's dispatch slot. The object owns and reports
+/// the PHP reference; an active dispatch takes its own callable reference.
 /// # Errors
-/// The previous one's destructor bailed out.
+/// The previous callable's destructor bailed out.
 pub(crate) fn set_dispatch_func(
     server: view::Server<'_>,
+    object: ServerObject<'_>,
     callable: Callable,
 ) -> Result<(), Bailout> {
+    let (reader, previous) = object.own_dispatch(callable);
     let config = server.config();
-    let owner: Box<dyn Any> = Box::new(callable);
-    let previous = config.private_data_3.replace(Some(owner));
+    let reader: Box<dyn Any> = Box::new(reader);
+    drop(config.private_data_3.replace(Some(reader)));
     server.set_callback(Callback::DispatchFunc(on_dispatch));
     config.single_thread.set(true);
-    release_dispatch_func(previous)
-}
-
-/// Drop a `dispatch_func` callable the config's slot gave back, if any.
-/// # Errors
-/// A destructor bailed out.
-pub(crate) fn release_dispatch_func(owner: Option<Arc<Box<dyn Any>>>) -> Result<(), Bailout> {
-    if owner.is_none() {
-        return Ok(());
-    }
-    drop(owner);
+    drop(previous);
     bailout::outcome(())
 }
 
@@ -990,12 +982,13 @@ fn on_dispatch(
     send: Option<&swoole_rs_server::SendData<'_>>,
 ) -> Result<u32, c_int> {
     let config = server.config();
-    // Its own reference for the call: the `Rc` inside is only read, so a thread-mode
-    // worker leaves the master's count alone.
+    // Process mode invokes this on the owner reactor. Keep the callable live
+    // through the call even if its owning slot is replaced or released.
     let owner = config.private_data_3.get();
     let Some(dispatch) = owner
         .as_deref()
-        .and_then(|owner| owner.downcast_ref::<Callable>())
+        .and_then(|owner| owner.downcast_ref::<std::rc::Rc<callable::SlotsRef<1>>>())
+        .and_then(|slots| slots.get(0))
     else {
         return Err(-1);
     };
@@ -1019,7 +1012,7 @@ fn on_dispatch(
     let retval = Owned::default();
     let mut worker_id = -1;
     let called = with_server(used(&args, argc), |argv| {
-        call_unlimited(dispatch, argv, &retval)
+        call_unlimited(&dispatch, argv, &retval)
     });
     match called {
         Ok(false) => {
@@ -1042,6 +1035,7 @@ fn on_dispatch(
     // Released first: `finish` may jump over this frame.
     drop(retval);
     drop(args);
+    drop(dispatch);
     drop(owner);
     stop_if_bailed();
     let id = c_int::try_from(worker_id).unwrap_or(-1);
@@ -1052,8 +1046,15 @@ fn on_dispatch(
 pub(crate) struct Length;
 
 impl swoole_rs_phpswoole::length::PackageLength for Length {
-    fn callable(owner: std::rc::Rc<dyn Any>) -> Option<Callable> {
-        crate::port::length_callable(&*owner)
+    fn callable(owner: Option<std::rc::Rc<dyn Any>>) -> Option<Callable> {
+        let callable = owner.and_then(|owner| crate::port::length_callable(&*owner));
+        if callable.is_none() {
+            crate::server::fatal(
+                E_WARNING,
+                c"package_length_func is not registered in the current thread",
+            );
+        }
+        callable
     }
 
     fn length(callable: &callable::Callable, bytes: &[u8]) -> Option<usize> {

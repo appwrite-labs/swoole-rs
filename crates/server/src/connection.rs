@@ -23,7 +23,6 @@ use swoole_rs_corebase::sys::errno;
 /// `Server::accept_connection`: up to `SW_ACCEPT_MAX_COUNT` sockets per readable
 /// event on `reactor`, this thread's.
 pub(crate) fn accept(serv: view::Server<'_>, reactor: Reactor, event: &Event) {
-    let server_fd = event.fd();
     let Some(listener) = event.socket() else {
         return;
     };
@@ -56,29 +55,9 @@ pub(crate) fn accept(serv: view::Server<'_>, reactor: Reactor, event: &Event) {
             disable_accept(serv);
             return;
         }
-        if port.config().ssl {
-            if !crate::port_tls::ssl_create(port.config(), sock.socket()) {
-                discard(serv, Some(port), sock);
-                return;
-            }
-        } else {
-            sock.socket().edit(|s| s.set_ssl(None));
-        }
-        let conn = match add(serv, port, sock, server_fd) {
-            Ok(conn) => conn,
-            Err(sock) => return discard(serv, Some(port), sock),
-        };
-        let Some(sock) = conn.socket() else {
-            return;
-        };
-        sock.edit(swoole_rs_corebase::reactor::SocketFields::send_in_chunks);
-        let started = if serv.config().single_thread.get() {
+        if !dispatch(serv, reactor, port, sock, |port, conn| {
             incoming(serv, reactor, port, conn)
-        } else {
-            to_reactor_thread(serv, conn).is_some()
-        };
-        if !started {
-            abort(serv, reactor, Some(port), sock);
+        }) {
             return;
         }
     }
@@ -100,16 +79,123 @@ fn accept_failed(serv: view::Server<'_>, errno: c_int) -> bool {
     false
 }
 
-/// `serv->send_to_reactor_thread()` of the connection's `SW_SERVER_EVENT_INCOMING`.
-fn to_reactor_thread(serv: view::Server<'_>, conn: Connection<'_>) -> Option<usize> {
+/// Transfer an unpublished socket to the reactor selected by its descriptor.
+pub(crate) fn dispatch<'a>(
+    serv: view::Server<'a>,
+    reactor: Reactor,
+    port: view::Port<'a>,
+    sock: OwnedSocket,
+    start: impl FnOnce(view::Port<'a>, Connection<'a>) -> bool,
+) -> bool {
+    let owner = sock.socket().fd() % c_int::from(serv.config().reactor_num.get());
+    if serv.config().mode_ == Mode::Base
+        || serv.config().single_thread.get()
+        || (swoole_rs_corebase::thread_kind() != crate::THREAD_MASTER
+            && c_int::from(reactor.handle().id()) == owner)
+    {
+        return initialize(serv, reactor, port, sock, start);
+    }
+    handoff(serv, port, sock)
+}
+
+/// The registry keeps the socket alive across queued and kernel-buffered sends.
+/// Once sent, the producer must not access it: the owner may already have closed it.
+fn handoff(serv: view::Server<'_>, port: view::Port<'_>, sock: OwnedSocket) -> bool {
+    let fd = sock.socket().fd();
     let head = swoole_rs_corebase::DataHead {
-        fd: conn.session_id(),
-        reactor_id: conn.reactor_id().into(),
+        fd: c_long::from(fd),
+        reactor_id: (fd % c_int::from(serv.config().reactor_num.get())).c_cast(),
         kind: ServerEvent::Incoming.code(),
-        server_fd: u16::try_from(conn.server_fd()).unwrap_or(u16::MAX),
+        server_fd: u16::try_from(port.fd()).unwrap_or(u16::MAX),
         ..swoole_rs_corebase::DataHead::default()
     };
-    crate::hybrid::hybrid().to_reactor_thread(serv, &head)
+    serv.state().queue_connection(port.fd(), sock);
+    if crate::event_worker::native::send_to_reactor_thread(serv, &head).is_some() {
+        return true;
+    }
+    discard_pending(serv, fd);
+    false
+}
+
+/// Consume a notification once, including when shutdown rejects it.
+pub(crate) fn adopt<'a>(
+    serv: view::Server<'a>,
+    reactor: Reactor,
+    fd: c_int,
+    start: impl FnOnce(view::Port<'a>, Connection<'a>) -> bool,
+) {
+    let pending = serv.state().take_connection(fd);
+    let Some((server_fd, sock)) = pending else {
+        return;
+    };
+    let port = serv.port_by_server_fd(server_fd);
+    if !reactor.handle().wait_exit()
+        && let Some(port) = port
+    {
+        initialize(serv, reactor, port, sock, start);
+    } else {
+        discard(serv, port, sock);
+    }
+}
+
+/// Release an unsent or unread notification's socket, if no consumer took it.
+pub(crate) fn discard_pending(serv: view::Server<'_>, fd: c_int) {
+    let pending = serv.state().take_connection(fd);
+    if let Some((server_fd, sock)) = pending {
+        discard(serv, serv.port_by_server_fd(server_fd), sock);
+    }
+}
+
+/// After all consumers stop, reclaim even handoffs whose pipe wrapper was destroyed.
+pub(crate) fn discard_all_pending(serv: view::Server<'_>) {
+    for (server_fd, sock) in serv.state().drain_connections() {
+        discard(serv, serv.port_by_server_fd(server_fd), sock);
+    }
+}
+
+/// Only the owning reactor sets up TLS, publishes the session and calls onConnect.
+fn initialize<'a>(
+    serv: view::Server<'a>,
+    reactor: Reactor,
+    port: view::Port<'a>,
+    sock: OwnedSocket,
+    start: impl FnOnce(view::Port<'a>, Connection<'a>) -> bool,
+) -> bool {
+    debug_assert!(
+        serv.config().mode_ == Mode::Base
+            || sock.socket().fd() % c_int::from(serv.config().reactor_num.get())
+                == c_int::from(reactor.handle().id()),
+        "only the owning reactor initializes an accepted socket"
+    );
+    if i64::from(sock.socket().fd()) >= i64::from(serv.max_connection())
+        || (port.config().ssl
+            && !sock.socket().read(|s| s.tls.dtls)
+            && !crate::port_tls::ssl_create(port.config(), sock.socket()))
+    {
+        discard(serv, Some(port), sock);
+        return false;
+    }
+    sock.socket().edit(|s| {
+        if s.tls.dtls {
+            s.send_in_dtls_records();
+        } else {
+            s.send_in_chunks();
+        }
+    });
+    let conn = match add(serv, port, sock, port.fd()) {
+        Ok(conn) => conn,
+        Err(sock) => {
+            discard(serv, Some(port), sock);
+            return false;
+        }
+    };
+    if start(port, conn) {
+        return true;
+    }
+    if let Some(sock) = conn.socket() {
+        abort(serv, reactor, sock);
+    }
+    false
 }
 
 /// `Server::add_connection(port, sock, server_fd)`: the next free session slot after
@@ -162,6 +248,9 @@ pub fn add<'a>(
             break;
         }
     }
+    if found {
+        gs.session_round.store(session_id, Relaxed);
+    }
     gs.spinlock.store(0, Release);
     if !found {
         let m = format_args!("no available session slot, fd={fd}");
@@ -173,7 +262,6 @@ pub fn add<'a>(
         );
         return Err(sock);
     }
-    gs.session_round.store(session_id, Relaxed);
     conn.open_session(session_id);
     let buffer_size = ls.socket_buffer_size.get().cast_unsigned();
     let socket = sock.socket();
@@ -298,15 +386,8 @@ fn init(
     conn.active().store(true, Release);
 }
 
-/// `Server::abort_connection(reactor, port, sock)` of a connection's socket: counted,
-/// then the connection closed.
-pub(crate) fn abort(
-    serv: view::Server<'_>,
-    reactor: Reactor,
-    port: Option<view::Port<'_>>,
-    sock: Heap<'_>,
-) {
-    count_abort(serv, port);
+/// Close a published accept on its owner, balancing it with one close count.
+pub(crate) fn abort(serv: view::Server<'_>, reactor: Reactor, sock: Heap<'_>) {
     crate::conn_io::close_connection(serv, reactor, Some(sock));
 }
 
@@ -634,14 +715,19 @@ mod tests {
             .unwrap()
             .socket()
             .unwrap();
-        let port = live.server().port_by_server_fd(live.listener_fd);
-        abort(live.server(), live.reactor(), port, sock);
-        assert_eq!(live.counters().abort_count.load(Relaxed), 1, "counted");
+        abort(live.server(), live.reactor(), sock);
+        assert_eq!(
+            live.counters().abort_count.load(Relaxed),
+            0,
+            "published accepts close"
+        );
         assert_eq!(
             live.port_counters().abort_count.load(Relaxed),
-            1,
-            "on the port"
+            0,
+            "published accepts close on the port"
         );
+        assert_eq!(live.counters().close_count.load(Relaxed), 1);
+        assert_eq!(live.port_counters().close_count.load(Relaxed), 1);
         assert_closed(live, &mut client);
     }
 
@@ -798,3 +884,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/connection_handoff.rs"]
+mod handoff_tests;

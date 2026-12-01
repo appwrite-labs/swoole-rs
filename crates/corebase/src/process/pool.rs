@@ -228,9 +228,8 @@ pub struct PoolIpc {
 struct Stream {
     listener: Option<Connection>,
     file: Option<CString>,
-    /// The listener is a unix stream socket, whose `file` is unlinked when freed.
-    unix: bool,
-    port: c_int,
+    /// A TCP port, including port zero; Unix listeners have no port.
+    port: Option<c_int>,
     connection: Option<Connection>,
     response: Option<Vec<u8>>,
 }
@@ -735,8 +734,7 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
     let stream = listener.then_some(Stream {
         listener: None,
         file: None,
-        unix: false,
-        port: 0,
+        port: None,
         connection: None,
         response: None,
     });
@@ -747,41 +745,46 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
 }
 
 /// Free the state, which the caller takes back from the handle [`pool_ipc_new`]
-/// leaked; `close` frees the listener. A unix listener's socket file is unlinked;
-/// a TCP listener's host is only an address, never a file to remove.
-pub fn pool_ipc_free(ipc: PoolIpc, close: impl FnOnce(Connection)) {
-    if let Some(stream) = ipc.stream
-        && let Some(listener) = stream.listener
+/// leaked; `close` frees the listener. Only a Unix listener's address names a
+/// socket file to unlink; a TCP host is never a file owned by the pool.
+pub fn pool_ipc_free(mut ipc: PoolIpc, close: impl FnOnce(Connection)) {
+    close_listener(&mut ipc, close);
+}
+
+/// Remove a listener and its address, keeping the pool available for another listen.
+pub(crate) fn close_listener(ipc: &mut PoolIpc, close: impl FnOnce(Connection)) {
+    if let Some(stream) = ipc.stream.as_mut()
+        && let Some(listener) = stream.listener.take()
     {
-        if stream.unix
-            && let Some(file) = &stream.file
+        if stream.port.is_none()
+            && let Some(file) = stream.file.as_ref()
         {
             _ = crate::sys::unlink(file);
         }
+        stream.file = None;
+        stream.port = None;
         close(listener);
     }
 }
 
-/// Record a stream listener's address before it is created (`unix`: a socket file):
-/// false when the pool has no stream socket.
+/// Record a stream listener's address after it is created: false when the pool
+/// has no stream socket.
 pub(crate) fn swr_v1_process_pool_ipc_address(
     ipc: &mut PoolIpc,
     host: &CStr,
-    port: c_int,
-    unix: bool,
+    port: Option<c_int>,
 ) -> bool {
     let Some(stream) = ipc.stream.as_mut() else {
         return false;
     };
     stream.file = Some(host.to_owned());
     stream.port = port;
-    stream.unix = unix;
     true
 }
 
 /// `ProcessPool::dispatch_sync(data, len)` (`blocking`): connect to the stream listener, send
 /// `data` length-prefixed (big-endian) and close; false on any failure. A unix
-/// listener records port 0, which a TCP one can't be reached on.
+/// listener has no port, distinct from TCP port zero.
 ///
 /// `ProcessPool::dispatch(data)`: the same over a [`crate::process::stream::Stream`], which, as upstream's,
 /// connects a Unix socket whatever the listener's port, and fails only when that connect does.
@@ -813,14 +816,14 @@ pub(crate) fn swr_v1_process_pool_ipc_send(
         stream.flush();
         return true;
     }
-    if stream.port == 0 {
+    let Some(port) = stream.port else {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::OsStr::from_bytes(file.as_bytes());
         return std::os::unix::net::UnixStream::connect(path)
             .and_then(|socket| send(socket, data))
             .is_ok();
-    }
-    let (Ok(host), Ok(port)) = (file.to_str(), u16::try_from(stream.port)) else {
+    };
+    let (Ok(host), Ok(port)) = (file.to_str(), u16::try_from(port)) else {
         return false;
     };
     std::net::TcpStream::connect((host, port))
@@ -853,7 +856,7 @@ pub fn swr_v1_process_pool_ipc_listener(ipc: &PoolIpc) -> Option<&Connection> {
 #[cfg(test)]
 pub(crate) fn pool_ipc_address(ipc: &PoolIpc) -> Option<(&CStr, c_int)> {
     let stream = ipc.stream.as_ref()?;
-    Some((stream.file.as_deref()?, stream.port))
+    Some((stream.file.as_deref()?, stream.port.unwrap_or(0)))
 }
 
 /// The connection being served (`stream_info_->last_connection`), if any.
@@ -1089,7 +1092,9 @@ mod tests {
         // SAFETY: a live handle.
         unsafe {
             assert!(!swr_v1_process_pool_ipc_address(
-                &mut *ipc, c"/tmp/x", 1, true
+                &mut *ipc,
+                c"/tmp/x",
+                Some(1)
             ));
             assert!(pool_ipc_address(&*ipc).is_none());
             assert!(swr_v1_process_pool_ipc_listener(&*ipc).is_none());

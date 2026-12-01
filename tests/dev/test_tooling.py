@@ -632,6 +632,17 @@ class Lanes(unittest.TestCase):
                           if argument == '--php-extension']
                 self.assertEqual(loaded.count('curl'), expected)
 
+    def test_process_failures_load_posix_once_unless_compiled_in(self):
+        for explicit, compiled_in, expected in [([], '', 1), (['posix'], '', 1), ([], 'Core\nposix\n', 0)]:
+            args = SimpleNamespace(lane='candidate', module=['process'], all_modules=False,
+                                   php='php', php_extension=explicit, jobs=2, test=None, case=None,
+                                   benchmark=False, compare=False, fix_halfclose=False)
+            with patch.object(dev.sys, 'platform', 'linux'), patch.object(dev.shutil, 'which', return_value='/php'), \
+                    patch.object(dev.subprocess, 'run', return_value=SimpleNamespace(stdout=compiled_in)):
+                command = dict(dev.plan(args, ROOT / 'target/reports/process'))['process-failures']
+            loaded = [command[i+1] for i, argument in enumerate(command) if argument == '--php-extension']
+            self.assertEqual(loaded.count('posix'), expected)
+
     def test_child_php_selection_is_explicit_and_scoped_to_direct_official_runner(self):
         args = SimpleNamespace(lane='integrate', module=None, all_modules=True, php='php', php_extension=[],
                                jobs=2, test=None, case=None, benchmark=False, compare=False, fix_halfclose=True)

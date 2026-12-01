@@ -3,7 +3,11 @@
 use crate::CellExt;
 use core::any::Any;
 use core::ffi::{c_int, c_void};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 /// `NameResolver::Context`. Native code only holds a pointer to one.
 #[derive(Default)]
@@ -139,14 +143,21 @@ pub const TYPE_PHP: c_int = 1;
 struct Resolver {
     resolve: Resolve,
     hold: Option<Hold>,
-    private_data: *mut c_void,
+    /// Exposed for transport to serialized coroutine threads; callbacks retain their owner.
+    private_data: usize,
     kind: c_int,
     /// Its place in the list: ids rise along it, and are never reused.
     id: i64,
 }
 
+impl Resolver {
+    fn private_data(self) -> *mut c_void {
+        core::ptr::with_exposed_provenance_mut(self.private_data)
+    }
+}
+
 /// The resolvers, and the ids the next prepended and appended ones take.
-struct List {
+pub(crate) struct List {
     entries: Vec<Resolver>,
     front: i64,
     back: i64,
@@ -162,16 +173,56 @@ impl Default for List {
     }
 }
 
+/// Independent threads own separate registries; coroutine threads retain their owner's.
+pub(crate) type SharedRegistry = Arc<Mutex<List>>;
+
+enum Registry {
+    Local(List),
+    Shared(SharedRegistry),
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::Local(List::default())
+    }
+}
+
 thread_local! {
-    static RESOLVERS: Cell<List> = const { Cell::new(List {
+    static RESOLVERS: Cell<Registry> = const { Cell::new(Registry::Local(List {
         entries: Vec::new(), front: 0, back: 1,
-    }) };
+    })) };
+}
+
+/// Retains the registry for serialized thread-context coroutines.
+pub(crate) fn shared_registry() -> SharedRegistry {
+    RESOLVERS.with(|registry| {
+        registry.with_taken(|registry| match registry {
+            Registry::Local(list) => {
+                let shared = Arc::new(Mutex::new(std::mem::take(list)));
+                *registry = Registry::Shared(Arc::clone(&shared));
+                shared
+            }
+            Registry::Shared(shared) => Arc::clone(shared),
+        })
+    })
+}
+
+/// Adopts the registry captured with the rest of the serialized coroutine context.
+pub(crate) fn adopt_registry(registry: &SharedRegistry) {
+    RESOLVERS.set(Registry::Shared(Arc::clone(registry)));
 }
 
 // Only list edits and snapshots run here; owner retention and callbacks run
-// after the list is restored, so no reference into thread state crosses a yield.
+// after the lock is released and the list restored, so neither crosses a yield.
 fn resolvers<R>(f: impl FnOnce(&mut List) -> R) -> R {
-    RESOLVERS.with(|list| list.with_taken(f))
+    RESOLVERS.with(|registry| {
+        registry.with_taken(|registry| match registry {
+            Registry::Local(list) => f(list),
+            Registry::Shared(shared) => {
+                f(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+        })
+    })
 }
 
 /// `swoole_name_resolver_add({resolve, private_data, kind, owner}, append)`.
@@ -187,7 +238,7 @@ pub fn swr_v1_core_name_resolver_add(
         let resolver = Resolver {
             resolve,
             hold,
-            private_data,
+            private_data: private_data.expose_provenance(),
             kind,
             id,
         };
@@ -210,9 +261,9 @@ pub fn swr_v1_core_name_resolver_remove(
         let found = list
             .entries
             .iter()
-            .position(|r| same(r.private_data, r.kind));
+            .position(|r| same(r.private_data(), r.kind));
         found.map_or(core::ptr::null_mut(), |index| {
-            list.entries.remove(index).private_data
+            list.entries.remove(index).private_data()
         })
     })
 }
@@ -243,7 +294,7 @@ pub fn swr_v1_core_name_resolver_resolve(
     let mut listed: Vec<(Resolver, Option<Box<dyn Any>>)> = snapshot
         .into_iter()
         .filter_map(|r| match r.hold {
-            Some(hold) => Some((r, Some(hold(r.private_data)?))),
+            Some(hold) => Some((r, Some(hold(r.private_data())?))),
             None => Some((r, None)),
         })
         .collect();
@@ -257,7 +308,7 @@ pub fn swr_v1_core_name_resolver_resolve(
             continue;
         }
         let answered =
-            (resolver.resolve)(resolver.private_data, held.as_deref(), name, context, out);
+            (resolver.resolve)(resolver.private_data(), held.as_deref(), name, context, out);
         context.asked(resolver.id, held);
         if answered || context.is_final {
             return true;
@@ -338,6 +389,43 @@ mod tests {
         let mut out = Vec::new();
         let found = swr_v1_core_name_resolver_resolve(name.as_bytes(), &mut context, &mut out);
         (found, out)
+    }
+
+    #[test]
+    fn coroutine_threads_share_the_activating_threads_registry() {
+        swr_v1_core_name_resolver_clear();
+        swr_v1_core_name_resolver_add(
+            answer,
+            None,
+            c"127.0.0.10".as_ptr().cast_mut().cast(),
+            2,
+            true,
+        );
+        let shared = crate::shared_thread();
+        std::thread::spawn(move || {
+            assert!(!lookup("name1").0, "an independent thread starts empty");
+            crate::adopt_shared_thread(&shared);
+            assert_eq!(lookup("name1"), (true, b"127.0.0.10".to_vec()));
+            let nested = crate::shared_thread();
+            std::thread::spawn(move || {
+                crate::adopt_shared_thread(&nested);
+                assert_eq!(lookup("name1"), (true, b"127.0.0.10".to_vec()));
+                swr_v1_core_name_resolver_remove(|_, kind| kind == 2);
+                swr_v1_core_name_resolver_add(
+                    answer,
+                    None,
+                    c"127.0.0.11".as_ptr().cast_mut().cast(),
+                    2,
+                    true,
+                );
+            })
+            .join()
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(lookup("name1"), (true, b"127.0.0.11".to_vec()));
+        swr_v1_core_name_resolver_clear();
     }
 
     #[test]

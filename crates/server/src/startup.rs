@@ -390,6 +390,9 @@ pub(crate) fn start_master_thread(serv: view::Server<'_>, reactor: Reactor) -> b
         );
     }
     reactor.hold_server(serv);
+    if mode != Mode::Base && !single {
+        crate::server_methods::init_pipe_sockets(serv, state.message_bus(), None);
+    }
     let accept: swoole_rs_corebase::reactor::Handler = crate::server_methods::accept_connection;
     reactor.set_handlers(FD_STREAM_SERVER, Some(accept), None, ConnectionDefault);
     if let Some(pipe) = config.command_pipe() {
@@ -413,6 +416,8 @@ pub(crate) fn start_master_thread(serv: view::Server<'_>, reactor: Reactor) -> b
     }
     if mode == Mode::Process {
         hybrid().step(serv, Step::ManagerBarrier);
+    } else if mode == Mode::Thread {
+        hybrid().step(serv, Step::StartManagerThread);
     }
     state.callbacks.call_server(ServerSlot::Start, serv);
     if swoole_rs_corebase::process::pool::bailout_pending() {
@@ -928,7 +933,11 @@ mod tests {
 
     #[test]
     fn master_thread_by_mode() {
-        let live = LiveServer::new();
+        let mut live = LiveServer::new();
+        live.tables_mut().message_bus = Some(Box::new(crate::reactor_ops::PoolBus::std(
+            swoole_rs_bus::MessageBus::create(8192),
+        )));
+        live.counters().start.store(true, Relaxed);
         config(&live).reactor_num.set(4);
         let master = |mode: Mode| {
             set_mode(&live, mode);
@@ -970,8 +979,11 @@ mod tests {
         );
         assert_eq!(
             master(Mode::Thread),
-            (true, steps(&[TimerReinit, MasterTimer, EventWait])),
-            "no barriers"
+            (
+                true,
+                steps(&[TimerReinit, MasterTimer, StartManagerThread, EventWait])
+            ),
+            "the manager starts after the master timer"
         );
         assert_eq!(
             live.counters().master_pid.load(Relaxed),
@@ -985,6 +997,11 @@ mod tests {
             master(Mode::Base),
             (false, steps(&[TimerReinit, MasterTimer, EventFree])),
             "the event loop freed"
+        );
+        assert_eq!(
+            master(Mode::Thread),
+            (false, steps(&[TimerReinit, MasterTimer, EventFree])),
+            "a failed master setup must not start the manager"
         );
         fail(None);
         assert_eq!(swoole_rs_corebase::thread_id(), 0, "single thread is 0");

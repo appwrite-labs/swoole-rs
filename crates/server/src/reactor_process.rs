@@ -57,8 +57,11 @@ pub(crate) fn start_reactor_processes(serv: view::Server<'_>) -> bool {
     }
     let started = if serv.is_single_worker() {
         let worker = crate::shared::ServerShared::of(serv).event_pool().worker(0);
-        serv.enter_worker(worker);
-        worker.is_some_and(|worker| main_loop(serv, worker))
+        worker.is_some_and(|worker| {
+            swoole_rs_corebase::process::worker_globals::with_worker(worker, || {
+                main_loop(serv, worker)
+            })
+        })
     } else {
         hybrid().step(serv, Step::StartManager)
     };
@@ -169,9 +172,13 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
         return false;
     }
     // Close every connection.
-    crate::reactor_thread::each_connection(serv.state(), |conn| {
-        crate::server_methods::close(serv, conn.session_id(), true);
-    });
+    crate::reactor_thread::each_connection_on_reactor(
+        serv.state(),
+        reactor.handle().id(),
+        |conn| {
+            crate::server_methods::close(serv, conn.session_id(), true);
+        },
+    );
     hybrid().step(serv, Step::EventFree);
     hybrid().step(serv, Step::WorkerStop(id));
     waited
@@ -203,19 +210,23 @@ fn on_close(reactor: Running<'_>, event: &mut Event) -> bool {
 /// tell their worker.
 pub(crate) fn heartbeat(serv: view::Server<'_>, reactor: Reactor) {
     let now = swoole_rs_corebase::microtime();
-    crate::reactor_thread::each_connection(serv.state(), |conn| {
-        if serv.healthy(now, conn) {
-            return;
-        }
-        if !crate::connection::begin_idle_close(serv, reactor, conn) {
-            return;
-        }
-        peer_close(
-            serv,
-            reactor,
-            &conn.event(i16::from(conn.reactor_id()), FD_SESSION),
-        );
-    });
+    crate::reactor_thread::each_connection_on_reactor(
+        serv.state(),
+        reactor.handle().id(),
+        |conn| {
+            if serv.healthy(now, conn) {
+                return;
+            }
+            if !crate::connection::begin_idle_close(serv, reactor, conn) {
+                return;
+            }
+            peer_close(
+                serv,
+                reactor,
+                &conn.event(i16::from(conn.reactor_id()), FD_SESSION),
+            );
+        },
+    );
 }
 
 /// MSHUTDOWN after `exit()` or a fatal error in a single base-mode worker's callback:
@@ -446,3 +457,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/lifecycle.rs"]
+mod lifecycle_tests;

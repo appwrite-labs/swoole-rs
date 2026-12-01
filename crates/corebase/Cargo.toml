@@ -56,6 +56,10 @@ name = "locks_constructor"
 path = "../../tests/modules/locks/constructor.rs"
 
 [[test]]
+name = "locks_futex"
+path = "../../tests/modules/locks/futex.rs"
+
+[[test]]
 name = "hash_originals"
 path = "../../tests/modules/utilities/hash.rs"
 

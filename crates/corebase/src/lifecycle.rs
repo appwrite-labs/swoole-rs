@@ -359,13 +359,13 @@ pub fn swoole_daemon(nochdir: c_int, noclose: c_int) -> Result<(), DaemonError> 
 }
 
 /// `swoole_fork_exec`: the child runs `child` and exits 0; the parent gets the
-/// pid, and 0 when fork fails (upstream returns `false`). A child error returns
+/// pid, or -1 when the fork is refused. The child resets inherited runtime state
+/// through `swoole_fork`. A child error returns
 /// to its caller so a deferred native escape reaches its boundary.
 /// # Errors
 /// The child callback stopped with an error.
 pub fn fork_exec<E>(child: impl FnOnce() -> Result<(), E>) -> Result<libc::pid_t, E> {
-    match crate::sys::fork() {
-        pid if pid < 0 => Ok(0),
+    match swoole_fork(0) {
         0 => {
             child()?;
             // The child ends here, as upstream's exit(0).
@@ -377,21 +377,24 @@ pub fn fork_exec<E>(child: impl FnOnce() -> Result<(), E>) -> Result<libc::pid_t
 
 /// The `SwooleTG` members a thread-context coroutine's thread shares with the
 /// thread that activated coroutines: the buffer stack, reactor, timer and async
-/// threads.
-pub struct SharedThread([AtomicPtr<c_void>; 4]);
+/// threads, plus the resolver registry.
+pub struct SharedThread([AtomicPtr<c_void>; 4], crate::name_resolver::SharedRegistry);
 
 /// This thread's [`SharedThread`].
 #[must_use]
 pub fn shared_thread() -> SharedThread {
-    SharedThread(with(|thread| {
-        [
-            thread_buffer(),
-            crate::reactor::thread_reactor(),
-            thread.timer.get(),
-            thread.async_threads.get(),
-        ]
-        .map(AtomicPtr::new)
-    }))
+    SharedThread(
+        with(|thread| {
+            [
+                thread_buffer(),
+                crate::reactor::thread_reactor(),
+                thread.timer.get(),
+                thread.async_threads.get(),
+            ]
+            .map(AtomicPtr::new)
+        }),
+        crate::name_resolver::shared_registry(),
+    )
 }
 
 /// Adopts `shared` in this new thread.
@@ -406,6 +409,7 @@ pub fn adopt_shared_thread(shared: &SharedThread) {
     });
     set_thread_buffer(buffer_stack);
     crate::reactor::set_thread_reactor(reactor);
+    crate::name_resolver::adopt_registry(&shared.1);
 }
 
 #[cfg(test)]
@@ -417,6 +421,12 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot fork a process")]
     fn fork_exec_returns_child_error_before_success_exit() {
+        if crate::utilities::isolated_process::run_in_child(
+            "lifecycle::tests::fork_exec_returns_child_error_before_success_exit",
+        ) {
+            return;
+        }
+        assert!(crate::swr_v1_core_init());
         let _children = crate::process::wait::tests::CHILDREN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -555,3 +565,7 @@ mod tests {
         swoole_thread_clean(true);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/process/fork_exec.rs"]
+mod fork_exec_tests;

@@ -888,28 +888,58 @@ fn futex(word: &AtomicU32, op: Futex, value: c_int, timeout: Option<&timespec>) 
 
 /// Futex wait on an atomic word (process-shared for a forked waiter) until `deadline`
 /// ([`Deadline::from_futex_timeout`] of upstream's): consume a ready token, otherwise
-/// one `FUTEX_WAIT` syscall for the time left. None is a timeout past what a `timespec`
+/// retry interruptions and wakeup races with the time left. None is a timeout past what a `timespec`
 /// holds, which the syscall refuses (`EINVAL`) as upstream's did. Whether it took the
 /// word's token.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn wait(a: &AtomicU32, deadline: Option<Deadline>) -> bool {
-    if a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        return true;
-    }
-    // A wakeup between the check above and the syscall makes FUTEX_WAIT fail with
-    // EAGAIN; its token is still in the word, so the result alone doesn't decide.
+    wait_with(a, deadline, |timeout| futex(a, Futex::Wait, 0, timeout))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_with(
+    a: &AtomicU32,
+    deadline: Option<Deadline>,
+    mut park: impl FnMut(Option<&timespec>) -> c_long,
+) -> bool {
     let refused = timespec {
         tv_sec: 0,
         tv_nsec: 1_000_000_000,
     };
-    let left = deadline.map_or(Some(refused), |deadline| deadline.remaining().map(relative));
-    futex(a, Futex::Wait, 0, left.as_ref());
-    a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+    let take_token = || a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst);
+    loop {
+        if take_token().is_ok() {
+            return true;
+        }
+        let left = deadline.map_or(Some(refused), |deadline| deadline.remaining().map(relative));
+        if left.is_some_and(|left| left.tv_sec == 0 && left.tv_nsec == 0) {
+            // A wakeup can publish after the first CAS while the clock is read.
+            // A nonzero word cannot wait: preserve FUTEX_WAIT's EAGAIN even
+            // when the deadline expired before the first syscall.
+            match take_token() {
+                Ok(_) => return true,
+                Err(0) => crate::set_errno(ETIMEDOUT),
+                Err(_) => crate::set_errno(EAGAIN),
+            }
+            return false;
+        }
+        let result = park(left.as_ref());
+        let error = crate::sys::errno();
+        if result == -1 && matches!(error, EAGAIN | EINTR) {
+            // Only 0/1 changes are wakeup races. Other values retain EAGAIN.
+            if error == EAGAIN && a.load(Ordering::SeqCst) > 1 {
+                return false;
+            }
+            continue;
+        }
+        return result == 0 && take_token().is_ok();
+    }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../../tests/modules/locks/futex_policy.rs"]
+mod futex_policy;
 /// Futex wake on an atomic word: the waiters woken, or none when the wake failed.
 #[cfg(target_os = "linux")]
 #[must_use]
