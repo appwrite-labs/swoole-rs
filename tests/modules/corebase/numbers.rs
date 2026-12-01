@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use swoole_rs_corebase::sys::{errno, set_errno};
 use swoole_rs_corebase::{
-    get_env, parse_stoi, swoole_common_divisor, swoole_common_multiple, swoole_dec2hex,
+    get_env, parse_env_int, swoole_common_divisor, swoole_common_multiple, swoole_dec2hex,
     swoole_hex2dec, swoole_itoa, swoole_type_size, swoole_version_compare,
 };
 use swoole_rs_oracle::corebase as pinned;
@@ -508,9 +508,13 @@ fn corpus_version() {
     assert_eq!(cases + unavailable * 800, 4000);
 }
 
-/// `envstoi`: the pinned `swoole_get_env` (`std::stoi`) from errno 34 against
-/// `parse_stoi`, which is none exactly where `std::stoi` throws, and `get_env`, which
-/// reads the variable itself.
+/// `envstoi`: the pinned v6.2.5 `swoole_get_env` (`std::stoi`) from errno 34 against
+/// `parse_env_int` and `get_env`, which reads the variable itself. They agree on a
+/// whole `int`. v6.3.0 (#5654 row 8.3) returns false where `std::stoi` took only a
+/// numeric prefix ([`PREFIX_ONLY`]) or threw, which aborted the process before.
+/// The values `std::stoi` parsed a prefix of, which v6.3.0's whole-text parse refuses.
+const PREFIX_ONLY: [&[u8]; 3] = [b"  +42tail", b"\t-2147483648x", b"12.34"];
+
 #[test]
 fn corpus_envstoi() {
     let _guard = exclusive();
@@ -553,16 +557,20 @@ fn corpus_envstoi() {
             let (status, pin_errno) = observed(34, || unsafe {
                 pinned::get_env(name.as_ptr(), &raw mut output)
             });
-            let (parsed, rust_errno) = observed(34, || parse_stoi(value.to_bytes()));
-            if status == 1 {
+            let (parsed, rust_errno) = observed(34, || parse_env_int(value.to_bytes()));
+            let prefix_only = PREFIX_ONLY.contains(&value.to_bytes());
+            if status == 1 && !prefix_only {
                 let pin = (Some(output), pin_errno);
                 assert_eq!((parsed, rust_errno), pin, "{value:?} {locale:?}");
                 assert_eq!(observed(34, || get_env(name)), pin, "{value:?} {locale:?}");
             } else {
-                // `std::stoi` threw, with the output left alone.
-                assert!(matches!(status, -1 | -2), "{value:?} {locale:?}: {status}");
-                let untouched = (None, 0x1357_9bdf);
-                assert_eq!((parsed, output), untouched, "{value:?} {locale:?}");
+                if status != 1 {
+                    // `std::stoi` threw, with the output left alone.
+                    assert!(matches!(status, -1 | -2), "{value:?} {locale:?}: {status}");
+                    assert_eq!(output, 0x1357_9bdf, "{value:?} {locale:?}");
+                }
+                assert_eq!(parsed, None, "{value:?} {locale:?}");
+                assert_eq!(get_env(name), None, "{value:?} {locale:?}");
             }
             cases += 1;
         }
