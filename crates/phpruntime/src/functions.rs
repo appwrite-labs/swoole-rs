@@ -108,6 +108,7 @@ struct Hooked {
     function: Entry,
     ori_handler: zif_handler,
     ori_arg_info: *mut zend_internal_arg_info,
+    ori_fn_flags: u32,
     /// The arginfo copy installed with the handler, freed at RSHUTDOWN.
     arg_info_copy: Option<ArgInfoCopy>,
     /// The library replacement's callable (`sw_callable_create`), released
@@ -209,6 +210,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
                 function,
                 ori_handler,
                 ori_arg_info,
+                ori_fn_flags: entry.fn_flags,
                 arg_info_copy,
                 callable: None,
             }
@@ -259,13 +261,73 @@ fn unhook(name: &CStr) {
     });
 }
 
-/// Only this switch changes when the main thread activates its coroutine runtime.
+/// `disable_func` on builds without Swoole threads. No other PHP compiler can
+/// read these entries while the main request switches its runtime.
+fn disable(name: &CStr, handler: zif_handler) {
+    let mut table = table();
+    let Some(hooked) = table.hooked.as_mut() else {
+        return;
+    };
+    if let Some(record) = hooked.get(name.to_bytes()) {
+        record.function.with(|function| function.handler = handler);
+        return;
+    }
+    let Some(function) = Entry::find(name.to_bytes()) else {
+        return;
+    };
+    let record = function.with(|entry| {
+        let record = Hooked {
+            function,
+            ori_handler: entry.handler,
+            ori_arg_info: entry.arg_info,
+            ori_fn_flags: entry.fn_flags,
+            arg_info_copy: None,
+            callable: None,
+        };
+        entry.handler = handler;
+        entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
+        record
+    });
+    hooked.insert(name.to_bytes().into(), record);
+}
+
+/// `enable_func(name)`.
+fn enable(name: &CStr) {
+    let table = table();
+    if let Some(record) = table
+        .hooked
+        .as_ref()
+        .and_then(|hooked| hooked.get(name.to_bytes()))
+    {
+        record.function.with(|function| {
+            function.handler = record.ori_handler;
+            function.fn_flags = record.ori_fn_flags;
+        });
+    }
+}
+
+/// Only this switch changes in a thread build when the main request activates its runtime.
 /// Zend's compiler and workers can read the installed functions without taking
 /// our table lock, so their handlers and flags stay fixed for the request.
 static UNSAFE_DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn unsafe_functions(disable: bool) {
-    UNSAFE_DISABLED.store(disable, Ordering::Relaxed);
+    if built_with(Switch::Thread) {
+        UNSAFE_DISABLED.store(disable, Ordering::Relaxed);
+        return;
+    }
+    for name in unsafe_names() {
+        if disable {
+            let handler = if name == c"http_get_last_response_headers" {
+                swr_zend_runtime_unsupported
+            } else {
+                swr_zend_runtime_disabled
+            };
+            self::disable(name, Some(handler));
+        } else {
+            enable(name);
+        }
+    }
 }
 
 /// The stable handler installed before any worker can compile or call a function.
@@ -326,13 +388,13 @@ fn guard_unsafe_functions() {
     }
 }
 
-/// RINIT on the main thread: a new hook table and unsafe-function guards,
-/// with `exit` and `putenv` replaced where the build does.
+/// RINIT on the main thread: a new hook table; thread builds install stable guards
+/// before workers start. Replace `exit` and `putenv` where the build does.
 pub(crate) fn start() {
     table().hooked = Some(HashMap::new());
-    unsafe_functions(false);
-    guard_unsafe_functions();
     if built_with(Switch::Thread) {
+        UNSAFE_DISABLED.store(false, Ordering::Relaxed);
+        guard_unsafe_functions();
         hook(c"putenv", raw(crate::putenv::zif_swoole_putenv), None);
     }
     if PHP_VERSION_ID >= 80400 {
@@ -406,6 +468,7 @@ pub(crate) fn finish() {
         record.function.with(|function| {
             function.handler = record.ori_handler;
             function.arg_info = record.ori_arg_info;
+            function.fn_flags = record.ori_fn_flags;
         });
     }
     for guard in guards.into_iter().flatten() {

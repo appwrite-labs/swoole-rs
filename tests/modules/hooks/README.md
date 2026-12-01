@@ -1,5 +1,9 @@
 # Hooks
 
+Thread builds install stable unsafe-function handlers before workers start and
+change only their atomic disable flag. Builds without Swoole threads retain the
+existing function-table switching and hook storage.
+
 `test_unsafe_functions.py` checks the unsafe-function guards across repeated
 coroutine runs: warnings and NULL returns while active, original argument
 validation between runs, throwing warning handlers, and functions removed by
