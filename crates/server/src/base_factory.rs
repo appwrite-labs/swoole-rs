@@ -476,12 +476,6 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
     }
     if call_close && let Some(info) = info {
         state.callbacks.event(EventSlot::Close, serv, &info);
-        if let Some(conn) = serv.verified(id) {
-            let _guard_slot = conn.hold_slot();
-            if conn.current_session(id) {
-                conn.set_closing(false);
-            }
-        }
         if swoole_rs_corebase::process::pool::bailout_pending() {
             close.info.ext_flags |= low16(crate::factory::CLOSE_ABORT);
         }
@@ -489,6 +483,13 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
     let Some(conn) = serv.verified(id) else {
         return true;
     };
+    if call_close {
+        let _guard_slot = conn.hold_slot();
+        if !conn.current_session(id) {
+            return true;
+        }
+        conn.set_closing(false);
+    }
     let sent = if serv.config().mode_ == crate::Mode::Process {
         crate::process_factory::finish(serv, &close)
     } else {

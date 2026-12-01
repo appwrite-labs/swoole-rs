@@ -517,7 +517,7 @@ pub(crate) fn close_on_owner(
         || conn.peer_closed()
         || sock.read(SocketFields::output_drained)
     {
-        crate::conn_io::close_connection(serv, reactor, Some(sock));
+        crate::conn_io::close_owned_connection(serv, reactor, conn, sock);
         return true;
     }
     if !queue_close(reactor, conn, sock) {

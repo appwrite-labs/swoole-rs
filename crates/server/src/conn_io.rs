@@ -595,7 +595,20 @@ pub(crate) fn close_connection(
     else {
         return false;
     };
-    let port = serv.port_by_fd(fd).map(view::Port::config);
+    close_owned_connection(serv, reactor, conn, sock)
+}
+
+/// Retire the transport already verified by its owning reactor. Callers keep the
+/// connection/socket pair together and enter no callbacks before this operation.
+pub(crate) fn close_owned_connection(
+    serv: view::Server<'_>,
+    reactor: Reactor,
+    conn: Connection<'_>,
+    sock: Heap<'_>,
+) -> bool {
+    let state = serv.state();
+    let fd = sock.fd();
+    let port = serv.port_of_server_fd(conn.server_fd());
     if let Some(timer) = conn.timer() {
         del_id(timer);
         conn.set_timer(None);
