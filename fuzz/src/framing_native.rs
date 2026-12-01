@@ -4,7 +4,9 @@
 //! the arguments and `call(context, op, arg)` performs each effect and refreshes
 //! `io.flags`. The hybrid runs the loop over crates/ports' effects instead.
 use std::ffi::c_void;
-use swoole_rs_framing::recv::{self, Buffer, Effects, FLAG_REMOVED, Mode, Op, Received, recv};
+use swoole_rs_framing::recv::{
+    self, Buffer, Effects, FLAG_PAUSED, FLAG_REMOVED, Length, Mode, Op, Received, recv,
+};
 
 const SW_ERR: i32 = -1;
 
@@ -135,8 +137,13 @@ impl Effects for NativeEffects {
         b.length += n;
         Received::Bytes(n)
     }
-    fn length(&mut self, from: usize, flags: &mut u32) -> recv::Length {
-        self.count(GET_LENGTH, from, flags).into()
+    fn length(&mut self, from: usize, flags: &mut u32) -> Length {
+        let length = self.count(GET_LENGTH, from, flags);
+        if *flags & (FLAG_REMOVED | FLAG_PAUSED) == FLAG_REMOVED {
+            Length::Closed
+        } else {
+            length.into()
+        }
     }
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {
         self.call(DISPATCH, from, flags).is_some_and(|n| n >= 0)
@@ -224,7 +231,11 @@ pub unsafe extern "C" fn swr_v1_framing_recv(
     let status = recv(mode, head, &mut flags, &mut effects);
     // SAFETY: the caller's live receive.
     unsafe { (*io).flags = flags };
-    if effects.thrown { SW_ERR } else { status as i32 }
+    if effects.thrown {
+        SW_ERR
+    } else {
+        status as i32
+    }
 }
 
 #[cfg(test)]
