@@ -260,6 +260,8 @@ pub(crate) mod tests {
     thread_local! {
         pub(crate) static BASE_PAYLOAD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         pub(crate) static FAIL_NOTIFY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(crate) static FAIL_PROCESS_SEND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(crate) static REAL_PROCESS_SEND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
         static FAILING: core::cell::Cell<Option<Step>> = const { core::cell::Cell::new(None) };
         static ON_STEP: RefCell<Option<StepCheck>> = const { RefCell::new(None) };
@@ -410,11 +412,14 @@ pub(crate) mod tests {
 
         fn process_send(
             &self,
-            _: Server<'_>,
+            serv: Server<'_>,
             to: crate::process_factory::Pipe,
             send: &mut crate::base_factory::SendData,
         ) -> bool {
-            hear(Call::Process(to, send.info().fd, send.info().kind))
+            if REAL_PROCESS_SEND.get() {
+                return crate::process_factory::native::send(serv, to, send);
+            }
+            hear(Call::Process(to, send.info().fd, send.info().kind)) && !FAIL_PROCESS_SEND.get()
         }
 
         fn step(&self, serv: Server<'_>, step: Step) -> bool {
