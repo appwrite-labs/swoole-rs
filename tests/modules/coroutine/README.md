@@ -49,3 +49,10 @@ python3 tools/cargo_asan.py --package swoole-rs-corebase --report OUT.json
   shows from upstream's `std::unordered_map` (#357).
 
 The C ABI contract is [native/coroutine/contract.md](../../../native/coroutine/contract.md).
+
+Thread-context activation creates the shared timer owner directly, without a dummy
+1 ms callback. That callback could reorder equal-deadline coroutine sleeps before
+any termination was raised. The unchanged
+`swoole_coroutine/memory_limit_unwind_exit.phpt` exercises ready siblings during
+termination; the thread-context variant runs it alongside coroutine, channel,
+scheduler and event lifecycle originals. Timer heap tie ordering is unchanged.
