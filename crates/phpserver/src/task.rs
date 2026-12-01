@@ -675,13 +675,15 @@ fn unpack_method(call: &Call) {
     if call.arity(1, 1).is_err() {
         return call.set_bool(false);
     }
-    // A packed task: a string of a head and the payload it counts.
-    let task = call
-        .value(1)
-        .and_then(Value::bytes)
-        .and_then(Packed::from_bytes);
-    let done = task.is_some_and(|task| return_decoded(call, decode(task)));
-    if !done {
+    let Ok(bytes) = call.string(1, b"") else {
+        return;
+    };
+    let Some(task) = Packed::from_package(bytes) else {
+        call.set_bool(false);
+        swoole_rs_zend::bailout::defer(event_warning(c"invalid task package"));
+        return;
+    };
+    if !return_decoded(call, decode(task)) {
         call.set_bool(false);
     }
 }

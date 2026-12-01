@@ -6,7 +6,7 @@ use crate::records::Lookup;
 use crate::view::{Port, Server};
 use crate::{DispatchMode, Mode};
 use core::ffi::{CStr, c_char, c_int, c_long};
-use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+use core::sync::atomic::Ordering::{Acquire, Relaxed};
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::constants::SocketType;
@@ -167,16 +167,10 @@ pub(crate) fn idle_workers(serv: Server<'_>, task: bool) -> u32 {
     u32::try_from(idle).unwrap_or(u32::MAX)
 }
 
-/// `Server::get_tasking_num`: a negative count is reset to 0.
+/// `Server::get_tasking_num`: an acquire snapshot, without changing the counter.
 #[must_use]
 pub(crate) fn tasking(serv: Server<'_>) -> u32 {
-    let tasking = &serv.counters().tasking_num;
-    let count = tasking.load(SeqCst);
-    if count.cast_signed() < 0 {
-        tasking.store(0, SeqCst);
-        return 0;
-    }
-    count
+    serv.counters().tasking_num.load(Acquire)
 }
 
 /// `Server::feedback(session_id, event)`: a connection event from a worker to the master,
@@ -493,6 +487,7 @@ fn import_sockets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::Ordering::SeqCst;
 
     use crate::fixture::LiveServer;
     use swoole_rs_corebase::process::worker_record::{WorkerRecord, WorkerStatus};
@@ -691,8 +686,8 @@ mod tests {
         tasking.store(3, SeqCst);
         assert_eq!(super::tasking(w.serv()), 3);
         tasking.store(u32::MAX, SeqCst);
-        assert_eq!(super::tasking(w.serv()), 0, "reset");
-        assert_eq!(tasking.load(SeqCst), 0, "stored");
+        assert_eq!(super::tasking(w.serv()), u32::MAX, "raw counter snapshot");
+        assert_eq!(tasking.load(SeqCst), u32::MAX, "query preserves updates");
     }
 
     #[test]

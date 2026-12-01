@@ -38,6 +38,14 @@ swoole-rs-ports --all-features server_protocols`). The rest of server.cpp is
 
 ### Lifetimes
 
+`task_worker_lifecycle.rs` covers final v6.3 task-worker initialization before
+`WorkerStart`, shutdown requested by that callback, deferred log signals, invalid
+finish sources, and counter conservation under concurrent dispatch/completion.
+`task_result_close.rs` checks immediate descriptor closure and reactor-pass record
+retirement. These are regressions for `src/server/task_worker.cc`, not GoogleTest
+ports. `lifetimes/task_unpack.php` compares Zend string conversion, invalid-package
+warnings (including a throwing handler), and inline/file round trips with the pin.
+
 `connection_scans.rs` and `admin_scans.rs` cover the server's descriptor scans:
 fixed bounds despite callback changes, concurrent bounds updates, closing a later
 slot from a callback, and fd-based ownership before any socket borrow in PROCESS
