@@ -11,6 +11,10 @@ use swoole_rs_corebase::{CellExt, StringSlot};
 
 use crate::view::Port;
 
+/// `http_header_timeout`'s default (#5931): far longer than a client needs to send a
+/// request head, and short enough that a peer trickling one can't keep it open.
+pub const HTTP_HEADER_TIMEOUT: f64 = 5.0;
+
 /// A readable event on a live connection of `server`, which the server's connection
 /// read lends a port's [`Reader`] on the connection's reactor thread, which alone
 /// touches the connection meanwhile. Only that read makes one.
@@ -135,6 +139,9 @@ pub struct PortConfig {
     /// `connection_max_memory` (ours, #5704): the bytes one connection's buffers may
     /// hold together, as a [`Budget`](swoole_rs_corebase::buffer::Budget)'s limit.
     pub connection_max_memory: Setting<u32>,
+    /// `http_header_timeout` (ours, #5931): the seconds an HTTP/1 request head may take
+    /// to arrive, counted from its first bytes; 0 never ends one.
+    pub http_header_timeout: Setting<f64>,
     pub buffer_high_watermark: Setting<u32>,
     pub buffer_low_watermark: Setting<u32>,
     pub r#type: c_int,
@@ -421,6 +428,7 @@ impl PortConfig {
             connection_max_memory: Setting::new(
                 swoole_rs_corebase::buffer::Budget::DEFAULT.limit(),
             ),
+            http_header_timeout: Setting::new(HTTP_HEADER_TIMEOUT),
             buffer_high_watermark: Setting::new(0),
             buffer_low_watermark: Setting::new(0),
             r#type: 1,

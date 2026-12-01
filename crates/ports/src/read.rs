@@ -129,6 +129,10 @@ pub(crate) trait Connection {
     fn parse_multipart(&mut self) -> bool;
     /// The client a log names: `conn->session_id`, `port->host`, `port->port`.
     fn client(&mut self) -> (i64, String, i64);
+    /// When this read arrived (`conn->last_recv_time`), in seconds.
+    fn now(&mut self) -> f64;
+    /// The port's `http_header_timeout` (#5931), or 0 for none.
+    fn header_timeout(&mut self) -> f64;
 }
 
 /// `readable_callback_http`'s logs, in upstream's wording.
@@ -142,6 +146,8 @@ enum Log {
     ChunkedError,
     ChunkedTooLarge,
     TooLarge,
+    /// Ours (#5931).
+    HeadTimeout,
 }
 
 /// `SW_HTTP_PRI`, `SW_HTTP_HEADER_MAX_SIZE`, `sizeof(SW_HTTP2_PRI_STRING) - 1`,
@@ -312,6 +318,16 @@ fn log(n: &mut impl Connection, which: Log) {
                 ),
             )
         }
+        Log::HeadTimeout => {
+            let timeout = n.header_timeout();
+            (
+                WARNING,
+                format!(
+                    "Request Timeout: the request header did not complete within \
+                     http_header_timeout({timeout})"
+                ),
+            )
+        }
         Log::TooLarge => {
             let request = n.request();
             let (header, content) = (request.header_length, request.content_length);
@@ -357,7 +373,7 @@ fn parse(n: &mut impl Connection) -> Step {
 fn head(n: &mut impl Connection) -> Option<Step> {
     if n.request().method == 0 && !n.parse(Request::get_protocol) {
         if !n.request().excepted && (n.buffer().len() as u64) < HEADER_MAX_SIZE {
-            return Some(Step::Done);
+            return Some(incomplete(n, Step::Done));
         }
         return Some(bad(n, Log::UnknownProtocol));
     }
@@ -373,7 +389,7 @@ fn head(n: &mut impl Connection) -> Option<Step> {
         if buffer.size() == buffer.len() {
             return Some(bad(n, Log::HeaderTooLarge));
         }
-        return Some(Step::Receive);
+        return Some(incomplete(n, Step::Receive));
     }
     if !n.request().header_parsed {
         n.parse(|r, b| r.parse_header_info(b.view()));
@@ -409,6 +425,20 @@ fn head(n: &mut impl Connection) -> Option<Step> {
         }
     }
     None
+}
+
+/// A request head still incomplete after a read: `then`, or a close once it has taken
+/// longer than `http_header_timeout` since its first incomplete read (#5931).
+fn incomplete(n: &mut impl Connection, then: Step) -> Step {
+    let (now, timeout) = (n.now(), n.header_timeout());
+    let request = n.request();
+    if request.head_since == 0.0 {
+        request.head_since = now;
+    } else if timeout > 0.0 && now - request.head_since > timeout {
+        log(n, Log::HeadTimeout);
+        return Step::Close;
+    }
+    then
 }
 
 fn preface(n: &mut impl Connection) -> Step {
@@ -614,6 +644,9 @@ pub(crate) mod tests {
         urls: Vec<Vec<u8>>,
         effects: Vec<Effect>,
         sent: Vec<Reply>,
+        /// The read's time and `http_header_timeout`.
+        now: f64,
+        header_timeout: f64,
     }
 
     fn fake(chunks: &[&[u8]]) -> Fake {
@@ -640,6 +673,8 @@ pub(crate) mod tests {
             urls: Vec::new(),
             effects: Vec::new(),
             sent: Vec::new(),
+            now: 100.0,
+            header_timeout: 5.0,
         }
     }
 
@@ -789,6 +824,12 @@ pub(crate) mod tests {
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)
         }
+        fn now(&mut self) -> f64 {
+            self.now
+        }
+        fn header_timeout(&mut self) -> f64 {
+            self.header_timeout
+        }
     }
 
     /// The logs this thread's runs made since the last call.
@@ -862,6 +903,43 @@ pub(crate) mod tests {
             f.effects.contains(&Effect::Release),
             "large buffers released after dispatch"
         );
+    }
+
+    #[test]
+    fn a_trickled_head_closes_past_the_header_timeout() {
+        // A request line, then a header that never ends: each read is one more byte.
+        for (head, more, timeout, closes) in [
+            (&b"GET / HTTP/1.1\r\nHost: x\r\nX"[..], b"xy", 5.0, true),
+            (b"GET / HT", b"TP", 5.0, true),
+            (b"GET / HTTP/1.1\r\nX", b"xy", 0.0, false),
+        ] {
+            let mut f = fake(&[head]);
+            f.header_timeout = timeout;
+            run(Readable::Http, &mut f);
+            for (now, byte) in [104.0, 105.5].into_iter().zip(more) {
+                f.now = now;
+                f.incoming.insert(0, vec![*byte]);
+                run(Readable::Http, &mut f);
+                if now < 105.0 {
+                    assert!(!f.effects.contains(&Effect::Close), "within the timeout");
+                }
+            }
+            assert_eq!(f.effects.contains(&Effect::Close), closes, "{head:?}");
+            assert!(f.dispatched.is_empty(), "nothing dispatched");
+        }
+        let logs = logged();
+        assert!(
+            logs.iter()
+                .any(|(_, _, m)| m.contains("http_header_timeout(5)")),
+            "{logs:?}"
+        );
+        // A head completed on a later read is dispatched whatever the time.
+        let mut f = fake(&[b"GET / HTTP/1.1\r\n"]);
+        run(Readable::Http, &mut f);
+        f.now = 200.0;
+        f.incoming.insert(0, b"\r\n".to_vec());
+        run(Readable::Http, &mut f);
+        assert_eq!(f.dispatched.len(), 1, "dispatched");
     }
 
     include!("../../../tests/modules/ports/upload_dispatch.rs");

@@ -133,6 +133,9 @@ pub struct HttpRequest {
     pub chunk_length: usize,
     pub chunk_offset: usize,
     pub chunk_scan_offset: usize,
+    /// Ours (#5931): when the head's first incomplete read arrived, in seconds, or 0
+    /// before one; `http_header_timeout` counts from it.
+    pub head_since: f64,
 }
 
 impl swoole_rs_corebase::buffer::Footprint for HttpRequest {
@@ -166,6 +169,7 @@ impl Default for HttpRequest {
             chunk_length: 0,
             chunk_offset: 0,
             chunk_scan_offset: 0,
+            head_since: 0.0,
         }
     }
 }

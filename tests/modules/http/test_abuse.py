@@ -199,9 +199,7 @@ CASES = {
     'h2-rapid-reset': (h2_rapid_reset, {'ack', 'goaway 11', 'closed'}, 5),
     'h2-no-window-update': (h2_no_window_update, {'goaway 0'}, 3),
 }
-BLOCKED = {
-    'http-slowloris': '#5702: nothing ends a request head that never completes; no ticket yet',
-}
+BLOCKED = {}
 # Under tools/asan.py, ASan's quarantine (256 MiB by default) keeps freed blocks resident:
 # peak growth was +42.5 MiB (http-header-count) and +184.9 MiB (h2-rapid-reset), and +1.2 and
 # +0.1 MiB without it. An 8 MiB quarantine (+3.0 and +8.4 MiB) still catches recent

@@ -238,6 +238,10 @@ fn framing(s: &impl Source) -> Step {
         let idle = if v > TIMER_MIN_SEC { v } else { TIMER_MIN_SEC };
         s.config(|c| c.max_idle_time.set(idle));
     }
+    if let Some(v) = s.double(c"http_header_timeout")? {
+        // Ours (#5931): not positive, or NaN, never ends a request head.
+        s.config(|c| c.http_header_timeout.set(if v > 0.0 { v } else { 0.0 }));
+    }
     if let Some(v) = s.long(c"tcp_keepidle")? {
         s.config(|c| c.tcp_keepidle.set(i32_of(v)));
     }
@@ -746,6 +750,7 @@ mod tests {
             "bool:open_mqtt_protocol",
             "long:open_redis_protocol",
             "double:max_idle_time",
+            "double:http_header_timeout",
             "long:tcp_keepidle",
             "long:tcp_keepinterval",
             "long:tcp_keepcount",
@@ -889,6 +894,20 @@ mod tests {
             let table = Table::default().with("max_idle_time", value);
             assert!(apply(&table, &c).is_ok());
             assert_eq!(c.max_idle_time.get().to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn http_header_timeout_off_when_not_positive() {
+        for (v, expected) in [(0.0, 0.0_f64), (-1.0, 0.0), (f64::NAN, 0.0), (0.5, 0.5)] {
+            let c = port();
+            let value = Fixture {
+                real: v,
+                ..fixture(0)
+            };
+            let table = Table::default().with("http_header_timeout", value);
+            assert!(apply(&table, &c).is_ok());
+            assert_eq!(c.http_header_timeout.get().to_bits(), expected.to_bits());
         }
     }
 
