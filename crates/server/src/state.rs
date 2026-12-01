@@ -63,6 +63,10 @@ pub struct ServerState {
     /// Thread mode's factory's manager, from its factory's creation to its deletion.
     pub(crate) thread_manager:
         std::sync::Mutex<Option<std::sync::Arc<crate::thread_mode::ThreadManager>>>,
+    /// Unpublished accepted sockets. The mutex transfers exclusive ownership from
+    /// the acceptor to the reactor; pipe events carry only the descriptor key.
+    pending_connections:
+        std::sync::Mutex<Vec<Option<(c_int, swoole_rs_corebase::reactor::OwnedSocket)>>>,
     /// `Server::reactor_thread_barrier`.
     pub(crate) reactor_thread_barrier: swoole_rs_corebase::locks::Barrier,
 }
@@ -276,8 +280,46 @@ impl ServerState {
             task_pipes: OnceLock::new(),
             worker_pipes: std::sync::Mutex::new(Vec::new()),
             thread_manager: std::sync::Mutex::new(None),
+            pending_connections: std::sync::Mutex::default(),
             reactor_thread_barrier: swoole_rs_corebase::locks::Barrier::new(),
         }
+    }
+
+    /// Publish only the pending ownership; no session or connection slot is active.
+    pub(crate) fn queue_connection(
+        &self,
+        server_fd: c_int,
+        socket: swoole_rs_corebase::reactor::OwnedSocket,
+    ) {
+        let index = usize::try_from(socket.socket().fd()).unwrap_or_default();
+        let mut pending = lock(&self.pending_connections);
+        if pending.len() <= index {
+            pending.resize_with(index + 1, || None);
+        }
+        let slot = pending
+            .get_mut(index)
+            .unwrap_or_else(|| swoole_rs_corebase::fatal("pending table lacks the accepted fd"));
+        debug_assert!(slot.is_none(), "an accepted descriptor has only one owner");
+        *slot = Some((server_fd, socket));
+    }
+
+    /// The receiving reactor, or discard path, takes the sole socket owner once.
+    pub(crate) fn take_connection(
+        &self,
+        fd: c_int,
+    ) -> Option<(c_int, swoole_rs_corebase::reactor::OwnedSocket)> {
+        lock(&self.pending_connections)
+            .get_mut(usize::try_from(fd).ok()?)
+            .and_then(Option::take)
+    }
+
+    /// After all producers and consumers stop, take every unconsumed socket.
+    pub(crate) fn drain_connections(
+        &self,
+    ) -> impl Iterator<Item = (c_int, swoole_rs_corebase::reactor::OwnedSocket)> {
+        core::mem::take(&mut *lock(&self.pending_connections))
+            .into_iter()
+            .flatten()
     }
 
     /// `new UnixSocket(true, SOCK_DGRAM)` for `worker`'s pipes: false, closing it,
@@ -642,6 +684,15 @@ fn lock<T>(list: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Drop for ServerState {
     fn drop(&mut self) {
+        // Normal shutdown already counted and drained these. Failed startup still
+        // closes any unconsumed descriptors before freeing their ports and SSL contexts.
+        let pending = self
+            .pending_connections
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, socket) in core::mem::take(pending).into_iter().flatten() {
+            swoole_rs_corebase::tls::upstream::socket_free(Some(socket));
+        }
         // `~Server` closes `task_notify_pipes` and `worker_pipes`.
         {
             let worker = self.worker_pipes.get_mut();

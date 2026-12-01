@@ -7,15 +7,15 @@
 use core::ffi::{CStr, c_int};
 
 use crate::client::ClientFraming;
-use crate::protocol::{Package, Protocol};
+use crate::protocol::{GetPackageLength, Package, Protocol};
 use swoole_rs_corebase::buffer::string::StringBuffer;
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_ERROR as LOG_ERROR, SW_LOG_WARNING as LOG_WARNING};
 use swoole_rs_corebase::net_types::{PacketLength, SocketAddress};
 use swoole_rs_corebase::reactor::{Caught, Socket, SocketFields, swr_v1_socket_reset_on_close};
 use swoole_rs_corebase::{log, swr_v1_core_pagesize};
 use swoole_rs_error::ErrorCode;
-use swoole_rs_framing::recv::{self, Buffer, Effects, Received, Status, recv};
-use swoole_rs_framing::recv::{FLAG_DYNAMIC, FLAG_WAIT, Mode, Op};
+use swoole_rs_framing::recv::{self, Buffer, Effects, Length, Received, Status, recv};
+use swoole_rs_framing::recv::{FLAG_DYNAMIC, FLAG_PAUSED, FLAG_REMOVED, FLAG_WAIT, Mode, Op};
 use swoole_rs_framing::{DefaultLength, default_length};
 
 /// One receive: the protocol and socket each effect acts on, live for the receive.
@@ -46,40 +46,37 @@ pub trait Source: Copy {
 
 /// How a length receive measures and hands on each package.
 pub trait Packages {
-    /// False only for a built-in parser that cannot call user code.
-    const LENGTH_CAN_CLOSE: bool = true;
     /// The fixed length header size, or `None` to ask the protocol's callbacks.
     const HEAD: Option<u32>;
     fn dynamic_header(&self, _: &Protocol) -> Option<u8> {
         None
     }
-    /// `get_package_length` over the buffered `bytes`: `None` for malformed bytes,
-    /// `Some(0)` while the header is incomplete. The protocol's, `None` without one.
+    /// Measures the buffered bytes. After a user callback, `after_callback` refreshes
+    /// the socket state and reports whether it closed; that overrides its length.
     #[inline(always)]
-    fn length(&self, r: &Recv<'_, impl Source>, bytes: &[u8], flags: &mut u32) -> Option<usize> {
+    fn length(
+        &self,
+        r: &Recv<'_, impl Source>,
+        bytes: &[u8],
+        after_callback: impl FnOnce() -> bool,
+    ) -> Length {
         let mut pl = PacketLength::new(bytes);
         // A copy: the callback may run PHP that rewrites the protocol.
         let protocol = r.owner.protocol();
-        let get = protocol.get_package_length?;
-        let header = self.dynamic_header(&protocol);
-        let default: crate::protocol::GetPackageLength = default_length_func;
-        if std::ptr::fn_addr_eq(get, default) {
-            return measure_default(&protocol, header, &mut pl);
-        }
-        let owner = if Self::LENGTH_CAN_CLOSE {
-            r.owner.length_owner()
-        } else {
-            None
+        let Some(get) = protocol.get_package_length else {
+            return Length::Malformed;
         };
-        let length = get(&protocol, header, owner, &mut pl);
-        if Self::LENGTH_CAN_CLOSE {
-            let live = r.owner.is_live(r.socket);
-            *flags = r.socket.read(|s| s.framing_flags(|| live && self.paused()));
-            if !live {
-                *flags = (*flags | recv::FLAG_REMOVED) & !recv::FLAG_PAUSED;
-            }
+        let header = self.dynamic_header(&protocol);
+        let default: GetPackageLength = default_length_func;
+        if std::ptr::fn_addr_eq(get, default) {
+            return measure_default(&protocol, header, &mut pl).into();
         }
-        length
+        let length = get(&protocol, header, r.owner.length_owner(), &mut pl);
+        if after_callback() {
+            Length::Closed
+        } else {
+            length.into()
+        }
     }
     /// `onPackage` over a whole package; whether it succeeded. No reference to the
     /// protocol is held across it: the callback may run PHP that rewrites it.
@@ -167,7 +164,6 @@ fn proto_error(socket: Socket<'_>, code: ErrorCode, origin: &CStr, message: &str
 }
 
 impl<S: Source, K: Packages> Effects for With<'_, S, K> {
-    const LENGTH_CAN_CLOSE: bool = K::LENGTH_CAN_CLOSE;
     #[inline(always)]
     fn admits(&mut self, size: usize) -> bool {
         self.0.owner.admits_growth(self.0.socket, size)
@@ -194,15 +190,21 @@ impl<S: Source, K: Packages> Effects for With<'_, S, K> {
     }
     /// Custom length callbacks refresh the socket state; built-in lengths cannot close it.
     #[inline(always)]
-    fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize> {
+    fn length(&mut self, from: usize, flags: &mut u32) -> Length {
         self.apply_wait(*flags);
-        let length = self.2.length(
+        self.2.length(
             &self.0,
             self.3.view().get(from..).unwrap_or_default(),
-            flags,
-        );
-        self.1 = *flags & FLAG_WAIT != 0;
-        length
+            || {
+                let live = self.0.owner.is_live(self.0.socket);
+                *flags = self
+                    .0
+                    .socket
+                    .read(|s| s.framing_flags(|| live && self.2.paused()));
+                self.1 = *flags & FLAG_WAIT != 0;
+                !live || *flags & (FLAG_REMOVED | FLAG_PAUSED) == FLAG_REMOVED
+            },
+        )
     }
     #[inline(always)]
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {

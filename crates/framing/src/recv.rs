@@ -13,16 +13,13 @@
 /// Each effect applies [`FLAG_WAIT`] from `flags` to the socket first, and refreshes
 /// `flags` from the socket after, except after a read or a length that succeeded.
 pub trait Effects {
-    /// Whether measuring a package can enter a callback that retires the transport.
-    const LENGTH_CAN_CLOSE: bool = true;
     /// Performs `op`, which reports nothing.
     fn effect(&mut self, op: Op, arg: usize, flags: &mut u32);
     /// `socket->recv` of at most `size` bytes onto the buffer, which then counts them,
     /// with upstream's read-error handling and warning.
     fn recv(&mut self, size: usize, flags: &mut u32) -> Received;
-    /// `get_package_length` over the buffered bytes from byte `from`: `None` for
-    /// malformed bytes, `Some(0)` while the length header is incomplete.
-    fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize>;
+    /// Measures the buffered bytes, reporting a close performed by the callback.
+    fn length(&mut self, from: usize, flags: &mut u32) -> Length;
     /// `onPackage` of the buffer's `offset` bytes (the awaited package) from byte
     /// `from`: false fails the receive.
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool;
@@ -46,6 +43,23 @@ pub trait Effects {
     /// budget, which logs a refusal. A refused growth fails the receive, as a package
     /// past `package_max_length` does.
     fn admits(&mut self, size: usize) -> bool;
+}
+
+/// A length callback's result, including a transport it closed before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Length {
+    /// The packet length, or zero while its header is incomplete.
+    Packet(usize),
+    /// The header is malformed.
+    Malformed,
+    /// The callback closed the transport; its numeric result is irrelevant.
+    Closed,
+}
+
+impl From<Option<usize>> for Length {
+    fn from(length: Option<usize>) -> Self {
+        length.map_or(Self::Malformed, Self::Packet)
+    }
 }
 
 /// The protocol a receive frames by.
@@ -311,16 +325,16 @@ impl<E: Effects> Recv<'_, E> {
     /// here, else read more (unless the socket left the reactor).
     #[inline(always)]
     fn get_length(&mut self, head: u32, drained: bool) -> Step {
-        let packet = self.effects.length(self.start, &mut self.flags);
-        if E::LENGTH_CAN_CLOSE && self.flag(FLAG_REMOVED) && !self.flag(FLAG_PAUSED) {
-            return Step::Wait;
-        }
-        let max = self.max() as usize;
-        let Some(packet) = packet else {
-            self.settle();
-            self.op(Op::LogMalformed, 0);
-            return self.fail(head);
+        let packet = match self.effects.length(self.start, &mut self.flags) {
+            Length::Packet(packet) => packet,
+            Length::Closed => return Step::Wait,
+            Length::Malformed => {
+                self.settle();
+                self.op(Op::LogMalformed, 0);
+                return self.fail(head);
+            }
         };
+        let max = self.max() as usize;
         if packet == 0 {
             self.settle();
             // The whole length header is here and holds no length.
@@ -624,15 +638,20 @@ mod tests {
                 Received::Bytes(read)
             })
         }
-        fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize> {
-            self.sync(flags, |n| {
+        fn length(&mut self, from: usize, flags: &mut u32) -> Length {
+            let length = self.sync(flags, |n| {
                 n.events.push(format!("length:{}", n.buffer.length - from));
                 if let Some((result, gone)) = n.length_result {
                     n.gone = gone;
                     return result;
                 }
                 Some(n.data()[from..].first().map_or(0, |&b| usize::from(b) + 1))
-            })
+            });
+            if *flags & (FLAG_REMOVED | FLAG_PAUSED) == FLAG_REMOVED {
+                Length::Closed
+            } else {
+                length.into()
+            }
         }
         fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {
             self.sync(flags, |n| {

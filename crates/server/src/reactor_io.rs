@@ -85,7 +85,7 @@ pub(crate) fn finish_worker_output(serv: view::Server<'_>, bus: crate::objects::
         }
     }
     for pipe in bus.rust().pipes() {
-        pipe.with_output_queue(discard_queue);
+        pipe.with_output_queue(|queue| discard_queue(serv, queue));
     }
 }
 
@@ -130,40 +130,51 @@ pub(crate) fn discard_shutdown_files(serv: view::Server<'_>) {
     });
     for bus in master.into_iter().chain(threads) {
         for pipe in bus.rust().pipes() {
-            pipe.with_output_queue(discard_queue);
+            pipe.with_output_queue(|queue| discard_queue(serv, queue));
         }
     }
     let mut packet = vec![0; config.ipc_max_size() as usize];
     for id in (0..config.worker_num.get()).map_while(|id| u16::try_from(id).ok()) {
         if let Some(pipe) = serv.worker_pipe(id, true) {
-            discard_unread(pipe.fd(), &mut packet);
+            discard_unread(serv, pipe.fd(), &mut packet);
         }
     }
+    crate::connection::discard_all_pending(serv);
 }
 
-fn discard_queue(queue: Option<&mut swoole_rs_corebase::buffer::Buffer>) {
+pub(crate) fn discard_queue(
+    serv: view::Server<'_>,
+    queue: Option<&mut swoole_rs_corebase::buffer::Buffer>,
+) {
     let Some(queue) = queue else { return };
     while queue.stats().1 != 0 {
-        discard_packet(queue.front_data());
+        discard_packet(serv, queue.front_data());
         let Ok(entry) = queue.pop() else { break };
         entry.dispose();
     }
 }
 
-fn discard_unread(fd: c_int, packet: &mut [u8]) {
+fn discard_unread(serv: view::Server<'_>, fd: c_int, packet: &mut [u8]) {
     loop {
         match swoole_rs_corebase::sys::recv(fd, packet, libc::MSG_DONTWAIT) {
             Some(0) => break,
-            Some(n) => discard_packet(packet.get(..n).unwrap_or_default()),
+            Some(n) => discard_packet(serv, packet.get(..n).unwrap_or_default()),
             None if swoole_rs_corebase::sys::errno() == libc::EINTR => {}
             None => break,
         }
     }
 }
 
-fn discard_packet(packet: &[u8]) {
+fn discard_packet(serv: view::Server<'_>, packet: &[u8]) {
     if let Some((header, payload)) = packet.split_first_chunk::<{ size_of::<DataHead>() }>() {
-        crate::send::discard_file(&DataHead::from_bytes(header), payload);
+        let head = DataHead::from_bytes(header);
+        if head.event() == Some(ServerEvent::Incoming) {
+            if let Ok(fd) = c_int::try_from(head.fd) {
+                crate::connection::discard_pending(serv, fd);
+            }
+        } else {
+            crate::send::discard_file(&head, payload);
+        }
     }
 }
 
@@ -381,8 +392,9 @@ mod tests {
                 sender.send(&packet).unwrap();
             }
         }
-        discard_queue(Some(&mut queue));
-        discard_unread(receiver.as_raw_fd(), &mut [0; 4096]);
+        let live = LiveServer::new();
+        discard_queue(live.server(), Some(&mut queue));
+        discard_unread(live.server(), receiver.as_raw_fd(), &mut [0; 4096]);
         assert_eq!(
             paths.each_ref().map(|path| path.exists()),
             [false, false, true]

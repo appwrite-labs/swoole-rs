@@ -13,3 +13,9 @@ allocator's callable arguments, mock fiber contexts and stdext call records.
 
 `zend-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build,
 every run) runs `lifetimes/`: see [the integration README](../integration/README.md).
+`server_dispatch` checks collection of a Server/dispatch-closure cycle, live
+callback use, and replacement whose destructor reenters `Server::set()`. It clears
+the independent reference in `Co::getOptions()` before checking collection, and
+asserts that replaced and final callables are each released once. The original
+server-port `callback_gc` and server `dispatch_func`/`dispatch_func_memory_leak`
+PHPTs continue to exercise the unchanged PHP contract and real dispatch calls.

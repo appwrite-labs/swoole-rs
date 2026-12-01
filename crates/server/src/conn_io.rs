@@ -95,7 +95,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
                 DtlsRead::Continue => {}
                 DtlsRead::Wait => return true,
                 DtlsRead::Abort => {
-                    crate::connection::abort(serv, reactor, port, sock);
+                    crate::connection::abort(serv, reactor, sock);
                     return true;
                 }
                 DtlsRead::Error(error) => {
@@ -111,7 +111,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
         }
         match verify_ssl(serv, reactor, port, *sock) {
             Handshake::Error => {
-                crate::connection::abort(serv, reactor, port, sock);
+                crate::connection::abort(serv, reactor, sock);
                 return true;
             }
             Handshake::Ready if sock.read(SocketFields::is_dtls) => return true,
@@ -1113,6 +1113,10 @@ pub(crate) mod tests {
         .expect("the session read handler is installed");
         assert!(handler(live.reactor().handle(), &mut conn.event(0, 0)));
         assert!(live.state().connection(id, Lookup::Verified).is_none());
+        assert_eq!(live.counters().abort_count.load(SeqCst), 0);
+        assert_eq!(live.port_counters().abort_count.load(SeqCst), 0);
+        assert_eq!(live.counters().close_count.load(SeqCst), 1);
+        assert_eq!(live.port_counters().close_count.load(SeqCst), 1);
     }
 
     #[test]

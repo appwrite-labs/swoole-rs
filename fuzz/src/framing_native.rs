@@ -135,8 +135,8 @@ impl Effects for NativeEffects {
         b.length += n;
         Received::Bytes(n)
     }
-    fn length(&mut self, from: usize, flags: &mut u32) -> Option<usize> {
-        self.count(GET_LENGTH, from, flags)
+    fn length(&mut self, from: usize, flags: &mut u32) -> recv::Length {
+        self.count(GET_LENGTH, from, flags).into()
     }
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {
         self.call(DISPATCH, from, flags).is_some_and(|n| n >= 0)
