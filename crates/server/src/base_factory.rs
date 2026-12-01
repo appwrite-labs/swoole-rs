@@ -486,13 +486,14 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
             close.info.ext_flags |= low16(crate::factory::CLOSE_ABORT);
         }
     }
-    if serv.verified(id).is_none() {
+    let Some(conn) = serv.verified(id) else {
         return true;
-    }
+    };
     let sent = if serv.config().mode_ == crate::Mode::Process {
         crate::process_factory::finish(serv, &close)
     } else {
-        finish(serv, &close)
+        conn.socket()
+            .is_some_and(|sock| crate::send::close_on_owner(serv, conn, sock, close.info.ext_flags))
     };
     if !sent
         && claimed

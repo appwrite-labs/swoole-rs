@@ -183,3 +183,5 @@ The unchanged PHPTs `swoole_server/close_callback_once.phpt`,
 `swoole_server/close_after_worker_exit_multiple_reactors.phpt` exercise the real
 process/thread workers, forwarded closes and replacement workers through the
 official runner.
+
+The close-command retry regression also checks that `getClientInfo()` retains the original close errno after `onClose`, as v6.3.0 `finish_close_callback` does until transport retirement.

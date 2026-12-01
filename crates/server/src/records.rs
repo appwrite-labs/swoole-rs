@@ -522,13 +522,18 @@ impl Drop for SlotGuard<'_> {
 
 impl<'a> Connection<'a> {
     /// Hold only across native metadata access, never across callbacks, IPC or transport cleanup.
+    #[inline]
     pub(crate) fn hold_slot(self) -> SlotGuard<'a> {
         let lock = self.lock();
-        swoole_rs_corebase::utilities::swr_v1_utils_spinlock(
-            Some(lock),
-            u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()),
-            1024,
-        );
+        // Most owner operations find no concurrent query. Only contention needs
+        // the CPU-dependent spin/backoff policy; both paths acquire the same lock.
+        if lock.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+            swoole_rs_corebase::utilities::swr_v1_utils_spinlock(
+                Some(lock),
+                u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()),
+                1024,
+            );
+        }
         SlotGuard(lock)
     }
 

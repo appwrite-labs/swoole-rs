@@ -41,9 +41,18 @@ fn failed_close_command_can_retry_without_another_callback() {
     CLOSES.set(0);
     let (live, _clients) = accepted();
     let serv = live.server();
-    serv.state().callbacks.set(Callback::Close(on_close));
+    session(&live, 1).set_close_errno(104);
+    serv.state().callbacks.set(Callback::Close(|serv, info| {
+        CLOSES.set(CLOSES.get() + 1);
+        assert_eq!(serv.client_info(info.fd).unwrap().close_errno, 104);
+    }));
     FAIL_PROCESS_SEND.set(true);
     assert!(!crate::base_factory::end(serv, 1, CLOSE_ACTIVELY));
+    assert_eq!(
+        serv.client_info(1).unwrap().close_errno,
+        104,
+        "v6.3 retains the close errno until transport retirement"
+    );
     let conn = session(&live, 1);
     assert!(conn.close_requested());
     assert!(!conn.close_worker_claimed());

@@ -107,3 +107,5 @@ writers with 128 records per file.
 
 - Unqualified originals: Austin signed-shift UB.
 - Native macOS open of an invalid UTF-8 filename fails; that domain is untested.
+
+The Rust logging regression checks that both emitted and filtered diagnostic traces preserve the existing numeric error and error message. Existing logging-kind values remain stable for the host log adapters.

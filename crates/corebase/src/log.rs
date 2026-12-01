@@ -56,8 +56,6 @@ pub mod rotation {
 /// The logging operation, distinct from its severity level and error code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogKind {
-    /// A diagnostic trace, which does not set the last error.
-    Trace,
     /// `swoole_sys_warning`, with errno set to the code first.
     SysWarning,
     /// `swoole_warning`.
@@ -72,6 +70,8 @@ pub enum LogKind {
     SysError,
     /// `swoole_error`; it exits the process.
     Fatal,
+    /// A diagnostic trace, which does not set the last error.
+    Trace,
 }
 
 /// Whether `swoole_init` has run; Rust logs before it are dropped. `swoole_clean`
