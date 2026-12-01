@@ -188,13 +188,14 @@ const SW_ERROR_SERVER_WORKER_TERMINATED: c_int =
 /// `die()` or a fatal error) drains its pipe, shuts down and logs why.
 pub extern "C" fn php_swoole_server_rshutdown() {
     // A worker's server, which its object keeps past the request's end.
-    let Some(share) =
-        SharedServer::current().filter(|_| !worker_globals::current_worker().is_null())
-    else {
+    let Some(share) = SharedServer::current() else {
         return;
     };
     let serv = share.view();
     event_worker::native::drain_worker_pipe(serv);
+    if worker_globals::current_worker().is_null() {
+        return;
+    }
     let kind = crate::server::worker_type();
     if !serv.is_started() || !worker_is_running() || kind == Some(crate::server::WorkerType::User) {
         return;
@@ -202,7 +203,7 @@ pub extern "C" fn php_swoole_server_rshutdown() {
     worker_globals::with_current(|worker| {
         worker_record::swr_v1_worker_shutdown(*worker);
         if kind == Some(crate::server::WorkerType::Event) {
-            event_worker::native::clean_worker_connections(serv, *worker);
+            event_worker::native::clean_worker_connections(serv);
         }
     });
     if let Some(error) = swoole_rs_zend::fatal_error() {

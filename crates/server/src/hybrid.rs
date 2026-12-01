@@ -68,6 +68,8 @@ pub(crate) enum Step {
     CreatePipeBuffers,
     /// `start_manager_process()`.
     StartManager,
+    /// Spawn the thread-mode manager after master startup succeeds.
+    StartManagerThread,
     /// `swoole_event_init(0)`.
     EventInit,
     /// `worker_signal_init()`.

@@ -7,6 +7,13 @@ startup (before any worker and after one worker), cleanup and retry, rejected
 completion-pipe registration, and pool acquisition failure after registration.
 The failure paths must leave no worker, registered socket or open pipe end behind.
 
+`cargo test -p swoole-rs-corebase --lib completion` exercises every split within
+a completion token, interrupted reads and writes, short writes, EOF, and four
+concurrent workers delivering 64 distinct completions exactly once. EOF stops
+the reactor without interpreting a partial token as a completion. Completion
+callbacks run after releasing the handle's mutable borrow so they may dispatch
+more work or yield.
+
 `ossupport::pool::tests::thread_starts_with_signals_blocked` ports
 `core-tests/src/os/async.cpp`'s `async.thread_starts_with_signals_blocked`,
 including both initially blocked and unblocked signal masks.

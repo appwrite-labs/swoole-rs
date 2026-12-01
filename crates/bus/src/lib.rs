@@ -1043,6 +1043,7 @@ mod tests {
         if run_in_child("tests::send_numbers_each_message_from_the_shared_counter") {
             return;
         }
+        assert!(swoole_rs_corebase::swr_v1_core_init());
         swoole_rs_corebase::swr_v1_core_set_pagesize(4096);
         pool::init();
         let mut pipe = Pipe::new(libc::SOCK_STREAM, 64, false);

@@ -458,10 +458,7 @@ pub(crate) fn shutdown(ctx: &ReactorContext<'_>) -> Option<()> {
             reactor.interest(sock, swoole_rs_corebase::reactor::Interest::RemoveRead);
         }
     }
-    each_connection(state, |conn| {
-        if !owns(i64::from(conn.fd()), reactors, id) {
-            return;
-        }
+    crate::reactor_thread::each_connection_on_reactor(state, id, |conn| {
         let Some(sock) = conn.socket() else {
             return;
         };

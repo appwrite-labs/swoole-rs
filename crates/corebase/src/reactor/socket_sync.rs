@@ -56,6 +56,7 @@ pub(crate) use crate::sys::set_errno;
 /// absolute deadline that bounds every wait, its EINTR retries and the ENOBUFS
 /// backoff (v6.3.0, whose `wait_event` re-polls for the same timeout on EINTR).
 /// Returns the bytes moved, or None with the last error and errno set.
+#[inline]
 pub fn swr_v1_socket_sync(
     hooks: &mut impl SyncEffects,
     mode: SyncMode,

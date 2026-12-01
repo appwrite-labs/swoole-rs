@@ -27,7 +27,7 @@ use crate::process::pool::{
     Bailed, PoolCall, PoolIpc, PoolLoop, pool_ipc_free, pool_ipc_new, pool_ipc_prepare, pool_run,
     swr_v1_process_pool_ipc_listener,
 };
-use crate::process::reaper::{self, Reap, ReloadStart, Waited, wait_child};
+use crate::process::reaper::{self, Reap, ReloadStart, Waited};
 use crate::process::reload_task::{ReloadTask, Warn};
 use crate::process::worker_record::WorkerRecord;
 use crate::process::worker_registry::WorkerRegistry;
@@ -2105,6 +2105,7 @@ impl<H: PoolHost> Pool<'_, H> {
         if crate::process::pool::bailout_pending() {
             return;
         }
+        crate::swr_v1_core_set_signal_alarm(false);
         self.op(Op::TimerSelect, 0);
         if crate::process::pool::bailout_pending() {
             return;
@@ -2112,6 +2113,9 @@ impl<H: PoolHost> Pool<'_, H> {
         if !self.read_message() {
             return;
         }
+        // Cleared before the drain, as upstream does: a SIGIO arriving while it runs
+        // sets it again, so the next turn drains what that signal announced.
+        self.set_read_message(false);
         // An EventData's bytes, which each pop overwrites.
         let mut event = [0; crate::constants::SW_IPC_MAX_SIZE as usize];
         while crate::process::methods::pop_message(self.p, &mut event)
@@ -2144,7 +2148,6 @@ impl<H: PoolHost> Pool<'_, H> {
             // A detached worker no longer counts toward a reload.
             _ = self.p.with_reload_task(|task| task.remove(pid));
         }
-        self.set_read_message(false);
     }
 
     /// `ProcessPool::wait`'s reap: restart the exited worker. False when `pid`
@@ -2341,10 +2344,6 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
         true
     }
 
-    fn skip_no_child(&self) -> bool {
-        false
-    }
-
     fn running(&mut self) -> bool {
         Pool::running(self)
     }
@@ -2358,7 +2357,9 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
     }
 
     fn wait(&mut self, nonblock: bool) -> Waited {
-        wait_child(nonblock)
+        reaper::wait_manager_child(|| {
+            !nonblock && self.running() && !self.reload_init() && !self.read_message()
+        })
     }
 
     fn service(&mut self) {
@@ -2607,6 +2608,8 @@ mod tests {
         record: Option<std::ptr::NonNull<PoolRecord>>,
         /// The op that stops the pool, as `$pool->shutdown()` in its callback does.
         stop_op: Option<Op>,
+        /// The op during which a SIGIO arrives, setting `read_message` again.
+        sigio_op: Option<Op>,
     }
 
     impl Script {
@@ -2618,6 +2621,12 @@ mod tests {
             {
                 // SAFETY: the fixture's record, which outlives its pool.
                 unsafe { record.as_ref() }.running.set(false);
+            }
+            if self.sigio_op == Some(op)
+                && let Some(record) = self.record
+            {
+                // SAFETY: as above.
+                unsafe { record.as_ref() }.read_message.set(true);
             }
             if op == Op::KillTimer
                 && let Some(mut record) = self.record
@@ -3102,6 +3111,37 @@ mod tests {
     }
 
     #[test]
+    fn a_sigio_during_the_drain_keeps_the_next_drain() {
+        let mut fixture = Fixture::new(1);
+        let mut script = Script::default();
+        script.answers.insert(Op::Fork, 4321);
+        let mut pool = fixture.pool(script);
+        pool.p.set_registry(Some(Box::default()));
+        let worker = pool.worker(0);
+        assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        pool.set_running(true);
+        pool.p
+            .set_message_box(SharedChannel::make(1024, 256, 0).expect("a box"));
+        let mut event = [0u8; EVENT_DATA + 4];
+        event[EVENT_TYPE] = WORKER_MESSAGE_STOP;
+        event[EVENT_DATA..].copy_from_slice(&4321_i32.to_ne_bytes());
+        let pushed = record(&mut pool)
+            .message_box
+            .get()
+            .is_some_and(|channel| channel.push(&event));
+        assert!(pushed, "queued");
+        // A SIGIO arrives while the stop message's replacement forks.
+        pool.h.sigio_op = Some(Op::Fork);
+        pool.h.answers.insert(Op::Fork, 4322);
+        pool.set_read_message(true);
+        pool.service();
+        assert_eq!(pool.worker_at(0).pid(), 4322, "drained");
+        assert!(pool.read_message(), "the later SIGIO is not lost");
+        record(&mut pool).message_box.free();
+        pool.destroy();
+    }
+
+    #[test]
     fn spawn_registers_the_new_pid() {
         let mut fixture = Fixture::new(1);
         let mut script = Script::default();
@@ -3296,7 +3336,7 @@ mod tests {
         record(&mut pool).use_socket.set(true);
         let ipc = pool_ipc_new(true);
         // SAFETY: a live handle.
-        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, 0, true);
+        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, None);
         record(&mut pool).ipc.set(ipc);
         let mut event = [0u8; 64];
         event[EVENT_LEN] = 3;
@@ -3322,7 +3362,7 @@ mod tests {
         // A pool whose listener is gone fails.
         let ipc = pool_ipc_new(true);
         // SAFETY: as above.
-        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, 0, true);
+        crate::process::pool::swr_v1_process_pool_ipc_address(unsafe { &mut *ipc }, &file, None);
         record(&mut pool).ipc.set(ipc);
         for blocking in [true, false] {
             assert!(!pool.dispatch(&event, None, blocking));

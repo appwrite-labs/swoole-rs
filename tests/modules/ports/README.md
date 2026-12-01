@@ -38,6 +38,15 @@ swoole-rs-ports --all-features server_protocols`). The rest of server.cpp is
 
 ### Lifetimes
 
+`connection_scans.rs` and `admin_scans.rs` cover the server's descriptor scans:
+fixed bounds despite callback changes, concurrent bounds updates, closing a later
+slot from a callback, and fd-based ownership before any socket borrow in PROCESS
+and THREAD modes. Single-session admin queries reject foreign owners and stale
+generations. BASE scans visit their private table. These are Rust regressions
+for final v6.3.0 `foreach_connection`/`foreach_connection_on_reactor`, not GoogleTest
+ports. Run them with `cargo test -p swoole-rs-server --lib scan_tests` (also under
+ThreadSanitizer); original shutdown and heartbeat PHPT assertions remain intact.
+
 `ports-lifetimes` ([test_lifetimes.py](../integration/test_lifetimes.py), Cargo build)
 runs `lifetimes/`: `ports_array.php` (a `Swoole\Server\Port` lives as long as its
 Server, whatever PHP writes to `$server->ports`, in base and process mode) and
@@ -106,3 +115,15 @@ the loaded production extension through PHP's official runner. Candidate loops
 require the selected extension to pass every case; integrate/compare loops run
 both native and selected engines. Missing SSL support remains a failure of this
 required gate, never a passing capability exclusion.
+
+- `test_thread_startup.py` (ZTS variant) injects a throwing `__serialize` and a
+  delayed `listen()` failure, checking the original exception and absence of
+  worker bootstrap side effects. It also checks a throwing `__unserialize`
+  preserves the worker's settings and a library helper's exception stays catchable. It requires a real thread-enabled PHP build.
+- Server unit tests `single_worker_restores_its_caller_on_success_and_failure`
+  and `master_thread_by_mode` cover BASE caller restoration after success and
+  setup/wait failures, and manager publication after successful master setup.
+  These are Rust regressions for the v6.3.0 lifecycle changes, not GoogleTest ports.
+- The unchanged `swoole_http2_server/header_block_send_failure.phpt` also covers
+  response teardown after a BASE server returns to its enclosing Process worker:
+  late response accounting must not access the released server.
