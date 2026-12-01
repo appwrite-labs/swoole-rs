@@ -15,7 +15,10 @@ use std::{
     io::IoSlice,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{
+        LazyLock, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use swoole_rs_corebase::{Switch, built_with};
 use swoole_rs_zend::{
@@ -191,7 +194,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
                 function,
                 ori_handler,
                 ori_arg_info,
-                ori_fn_flags: 0,
+                ori_fn_flags: entry.fn_flags,
                 arg_info_copy,
                 callable: None,
             }
@@ -242,52 +245,42 @@ fn unhook(name: &CStr) {
     });
 }
 
-/// `disable_func(name, handler)`.
-fn disable(name: &CStr, handler: zif_handler) {
-    let mut table = table();
-    let Some(hooked) = table.hooked.as_mut() else {
-        return;
-    };
-    if let Some(record) = hooked.get(name.to_bytes()) {
-        record.function.with(|function| function.handler = handler);
-        return;
-    }
-    let Some(function) = Entry::find(name.to_bytes()) else {
-        return;
-    };
-    let record = function.with(|entry| {
-        let record = Hooked {
-            function,
-            ori_handler: entry.handler,
-            ori_arg_info: entry.arg_info,
-            ori_fn_flags: entry.fn_flags,
-            arg_info_copy: None,
-            callable: None,
-        };
-        entry.handler = handler;
-        entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
-        record
-    });
-    hooked.insert(name.to_bytes().into(), record);
-}
+/// Only this switch changes when the main thread activates its coroutine runtime.
+/// Zend's compiler and workers can read the installed functions without taking
+/// our table lock, so their handlers and flags stay fixed for the request.
+static UNSAFE_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// `enable_func(name)`.
-fn enable(name: &CStr) {
-    let table = table();
-    if let Some(record) = table
-        .hooked
-        .as_ref()
-        .and_then(|hooked| hooked.get(name.to_bytes()))
-    {
-        record.function.with(|function| {
-            function.handler = record.ori_handler;
-            function.fn_flags = record.ori_fn_flags;
-        });
-    }
-}
-
-/// `PHPCoroutine::disable_unsafe_function` and `enable_unsafe_function`.
 pub(crate) fn unsafe_functions(disable: bool) {
+    UNSAFE_DISABLED.store(disable, Ordering::Relaxed);
+}
+
+/// The stable handler installed before any worker can compile or call a function.
+/// Keep the process-wide disable semantics, including calls outside a coroutine
+/// while the main thread's reactor is active.
+pub(crate) fn unsafe_function(call: &Call) -> Result<(), Bailout> {
+    let name = call.function().name().map_or(&[][..], ZStr::bytes);
+    let handler: zif_handler = if UNSAFE_DISABLED.load(Ordering::Relaxed) {
+        Some(if name == b"http_get_last_response_headers" {
+            swr_zend_runtime_unsupported
+        } else {
+            swr_zend_runtime_disabled
+        })
+    } else {
+        table()
+            .hooked
+            .as_ref()
+            .and_then(|hooked| hooked.get(name)?.ori_handler)
+    };
+    if handler.is_some() {
+        call.forward(handler)
+    } else {
+        Ok(())
+    }
+}
+
+/// Install guards at RINIT, before PHP starts child threads. Missing functions
+/// (including php.ini's `disable_functions`) stay absent.
+fn guard_unsafe_functions() {
     const UNSAFE: [&CStr; 6] = [
         c"pcntl_fork",
         c"pcntl_rfork",
@@ -299,27 +292,35 @@ pub(crate) fn unsafe_functions(disable: bool) {
     // HTTP wrapper response headers are request-global; Swoole does not
     // isolate them per coroutine.
     const HEADERS: &CStr = c"http_get_last_response_headers";
-    let headers = PHP_VERSION_ID >= 80400;
-    for name in UNSAFE {
-        if disable {
-            self::disable(name, Some(swr_zend_runtime_disabled));
-        } else {
-            enable(name);
+    for name in UNSAFE
+        .into_iter()
+        .chain((PHP_VERSION_ID >= 80400).then_some(HEADERS))
+    {
+        if Entry::find(name.to_bytes()).is_none() {
+            continue;
         }
-    }
-    if headers {
-        if disable {
-            self::disable(HEADERS, Some(swr_zend_runtime_unsupported));
-        } else {
-            enable(HEADERS);
+        hook(name, raw(crate::zif_swoole_unsafe_function), None);
+        let table = table();
+        if let Some(record) = table
+            .hooked
+            .as_ref()
+            .and_then(|hooked| hooked.get(name.to_bytes()))
+        {
+            // The disabled handler returns NULL, regardless of the original return
+            // type. Keep the same call flags throughout activation and deactivation.
+            record
+                .function
+                .with(|function| function.fn_flags = ZEND_ACC_FAKE_CLOSURE);
         }
     }
 }
 
-/// RINIT on the main thread: a new hook table, and `exit` and `putenv`
-/// replaced where the build does.
+/// RINIT on the main thread: a new hook table and unsafe-function guards,
+/// with `exit` and `putenv` replaced where the build does.
 pub(crate) fn start() {
     table().hooked = Some(HashMap::new());
+    unsafe_functions(false);
+    guard_unsafe_functions();
     if built_with(Switch::Thread) {
         hook(c"putenv", raw(crate::putenv::zif_swoole_putenv), None);
     }
@@ -340,7 +341,8 @@ pub(crate) fn copy_to_thread() {
     };
     for (key, record) in hooked {
         let main = record.function;
-        let (handler, arg_info) = main.handler();
+        let (handler, arg_info, fn_flags) =
+            main.with(|function| (function.handler, function.arg_info, function.fn_flags));
         if same(handler, record.ori_handler) {
             continue;
         }
@@ -354,6 +356,7 @@ pub(crate) fn copy_to_thread() {
             .flatten();
         local.with(|local| {
             local.handler = handler;
+            local.fn_flags = fn_flags;
             if let Some(copy) = copy {
                 local.arg_info = copy.as_ptr();
             }
@@ -365,21 +368,27 @@ pub(crate) fn copy_to_thread() {
 /// and every grafted class detached; a destructor's bailout stays pending for
 /// `rshutdown` to raise last.
 pub(crate) fn finish() {
+    unsafe_functions(false);
     let (hooked, children) = {
         let mut table = table();
         table.originals.clear();
         (table.hooked.take(), std::mem::take(&mut table.children))
     };
-    for (_, record) in hooked.unwrap_or_default() {
-        // `sw_callable_free`: a destructor's bailout stays pending.
+    let hooked = hooked.unwrap_or_default();
+    // A callable destructor can invoke any guarded function. Restore all entries
+    // before releasing callables, now that the dispatch table is gone.
+    for record in hooked.values() {
+        record.function.with(|function| {
+            function.handler = record.ori_handler;
+            function.arg_info = record.ori_arg_info;
+            function.fn_flags = record.ori_fn_flags;
+        });
+    }
+    for record in hooked.into_values() {
         drop(record.callable);
         if let Some(copy) = record.arg_info_copy {
             free_arginfo(copy);
         }
-        record.function.with(|function| {
-            function.handler = record.ori_handler;
-            function.arg_info = record.ori_arg_info;
-        });
     }
     for ce in children.into_values() {
         detach_class(ce);
