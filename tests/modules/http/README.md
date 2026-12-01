@@ -397,7 +397,7 @@ fragments, HPACK dynamic-table references, HTTP/2 stream floods (open and rapid 
 a peer that never sends WINDOW_UPDATE. A case passes when the server's peak RSS grows by
 under 32 MiB, the connection is answered or closed within the case's bound, and the server
 still serves. The bounds come from today's limits (`package_max_length`, the 64 KiB header
-limit, `send_timeout`), not from another engine (#5707). A case whose protection hasn't
+limit, `send_timeout`, `http_header_timeout`), not from another engine (#5707). A case whose protection hasn't
 landed is `xfail(strict=True)` naming the issue it waits on, so the fix must remove it.
 
 `test_header_reentry.py` (`http-header-reentry`, Cargo build only) sends responses

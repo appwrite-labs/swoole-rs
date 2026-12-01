@@ -129,6 +129,8 @@ pub(crate) trait Connection {
     fn parse_multipart(&mut self) -> bool;
     /// The client a log names: `conn->session_id`, `port->host`, `port->port`.
     fn client(&mut self) -> (i64, String, i64);
+    /// The port's `http_header_timeout` (#5931), or 0 for none.
+    fn header_timeout(&mut self) -> f64;
 }
 
 /// `readable_callback_http`'s logs, in upstream's wording.
@@ -142,6 +144,8 @@ enum Log {
     ChunkedError,
     ChunkedTooLarge,
     TooLarge,
+    /// Ours (#5931).
+    HeadTimeout,
 }
 
 /// `SW_HTTP_PRI`, `SW_HTTP_HEADER_MAX_SIZE`, `sizeof(SW_HTTP2_PRI_STRING) - 1`,
@@ -312,6 +316,16 @@ fn log(n: &mut impl Connection, which: Log) {
                 ),
             )
         }
+        Log::HeadTimeout => {
+            let timeout = n.header_timeout();
+            (
+                WARNING,
+                format!(
+                    "Request Timeout: the request header did not complete within \
+                     http_header_timeout({timeout})"
+                ),
+            )
+        }
         Log::TooLarge => {
             let request = n.request();
             let (header, content) = (request.header_length, request.content_length);
@@ -357,7 +371,7 @@ fn parse(n: &mut impl Connection) -> Step {
 fn head(n: &mut impl Connection) -> Option<Step> {
     if n.request().method == 0 && !n.parse(Request::get_protocol) {
         if !n.request().excepted && (n.buffer().len() as u64) < HEADER_MAX_SIZE {
-            return Some(Step::Done);
+            return Some(incomplete(n, Step::Done));
         }
         return Some(bad(n, Log::UnknownProtocol));
     }
@@ -373,7 +387,12 @@ fn head(n: &mut impl Connection) -> Option<Step> {
         if buffer.size() == buffer.len() {
             return Some(bad(n, Log::HeaderTooLarge));
         }
-        return Some(Step::Receive);
+        return Some(incomplete(n, Step::Receive));
+    }
+    if !n.request().header_parsed && late(n, false) {
+        // The whole head must arrive in time, the read that completes it too.
+        log(n, Log::HeadTimeout);
+        return Some(Step::Close);
     }
     if !n.request().header_parsed {
         n.parse(|r, b| r.parse_header_info(b.view()));
@@ -409,6 +428,23 @@ fn head(n: &mut impl Connection) -> Option<Step> {
         }
     }
     None
+}
+
+/// A request head still incomplete after a read: `then`, or a close once it is
+/// [`late`]. Its first incomplete read starts the clock.
+fn incomplete(n: &mut impl Connection, then: Step) -> Step {
+    if late(n, true) {
+        log(n, Log::HeadTimeout);
+        return Step::Close;
+    }
+    then
+}
+
+/// Whether the head, still `incomplete` or not, has taken longer than
+/// `http_header_timeout` since its first incomplete read (#5931).
+fn late(n: &mut impl Connection, incomplete: bool) -> bool {
+    let timeout = n.header_timeout();
+    n.request().head_late(timeout, incomplete)
 }
 
 fn preface(n: &mut impl Connection) -> Step {
@@ -614,6 +650,8 @@ pub(crate) mod tests {
         urls: Vec<Vec<u8>>,
         effects: Vec<Effect>,
         sent: Vec<Reply>,
+        /// `http_header_timeout`.
+        header_timeout: f64,
     }
 
     fn fake(chunks: &[&[u8]]) -> Fake {
@@ -640,6 +678,7 @@ pub(crate) mod tests {
             urls: Vec::new(),
             effects: Vec::new(),
             sent: Vec::new(),
+            header_timeout: 5.0,
         }
     }
 
@@ -789,6 +828,9 @@ pub(crate) mod tests {
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)
         }
+        fn header_timeout(&mut self) -> f64 {
+            self.header_timeout
+        }
     }
 
     /// The logs this thread's runs made since the last call.
@@ -862,6 +904,55 @@ pub(crate) mod tests {
             f.effects.contains(&Effect::Release),
             "large buffers released after dispatch"
         );
+    }
+
+    #[test]
+    fn a_trickled_head_closes_past_the_header_timeout() {
+        // Reads checked in time see a 60 s timeout; reads checked late come at least
+        // 300 ms after the clock started and see 0.2 s. Neither depends on how fast
+        // the test runs.
+        const IN_TIME: f64 = 60.0;
+        const SHORT: f64 = 0.2;
+        let past = || std::thread::sleep(std::time::Duration::from_millis(300));
+        // A request line, then a header that never ends: each read is one more byte.
+        for (head, more, late, closes) in [
+            (&b"GET / HTTP/1.1\r\nHost: x\r\nX"[..], b"xy", SHORT, true),
+            (b"GET / HT", b"TP", SHORT, true),
+            (b"GET / HTTP/1.1\r\nX", b"xy", 0.0, false),
+        ] {
+            let mut f = fake(&[head]);
+            f.header_timeout = IN_TIME;
+            run(Readable::Http, &mut f);
+            f.incoming.insert(0, vec![more[0]]);
+            run(Readable::Http, &mut f);
+            assert!(!f.effects.contains(&Effect::Close), "within the timeout");
+            past();
+            f.header_timeout = late;
+            f.incoming.insert(0, vec![more[1]]);
+            run(Readable::Http, &mut f);
+            assert_eq!(f.effects.contains(&Effect::Close), closes, "{head:?}");
+            assert!(f.dispatched.is_empty(), "nothing dispatched");
+        }
+        let logs = logged();
+        assert!(
+            logs.iter()
+                .any(|(_, _, m)| m.contains("http_header_timeout(0.2)")),
+            "{logs:?}"
+        );
+        // A head completed on a later read is dispatched in time, and closed past it.
+        for late in [false, true] {
+            let mut f = fake(&[b"GET / HTTP/1.1\r\n"]);
+            f.header_timeout = IN_TIME;
+            run(Readable::Http, &mut f);
+            if late {
+                past();
+                f.header_timeout = SHORT;
+            }
+            f.incoming.insert(0, b"\r\n".to_vec());
+            run(Readable::Http, &mut f);
+            assert_eq!(f.dispatched.len(), usize::from(!late), "late: {late}");
+            assert_eq!(f.effects.contains(&Effect::Close), late, "late: {late}");
+        }
     }
 
     include!("../../../tests/modules/ports/upload_dispatch.rs");

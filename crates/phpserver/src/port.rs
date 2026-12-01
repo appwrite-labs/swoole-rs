@@ -396,7 +396,7 @@ fn get_socket(call: &Call) {
 
 /// Our own options, which the library's option tables (upstream's) don't list:
 /// `checkOptions` would warn that each is unsupported.
-const OURS: &[&[u8]] = &[b"connection_max_memory"];
+const OURS: &[&[u8]] = &[b"connection_max_memory", b"http_header_timeout"];
 
 /// The settings `checkOptions` checks: `settings` without [`OURS`], when it has any.
 fn library_options(settings: &Value) -> Option<swoole_rs_zend::OwnedArray> {

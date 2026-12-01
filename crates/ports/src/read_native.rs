@@ -354,6 +354,10 @@ impl Connection for Read<'_> {
         self.socket.edit(SocketFields::skip_next_recv);
     }
 
+    fn header_timeout(&mut self) -> f64 {
+        self.port.http_header_timeout.get()
+    }
+
     #[inline]
     fn max_length(&mut self) -> u64 {
         u64::from(self.port.protocol.get().package_max_length)

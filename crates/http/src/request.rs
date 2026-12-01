@@ -133,6 +133,9 @@ pub struct HttpRequest {
     pub chunk_length: usize,
     pub chunk_offset: usize,
     pub chunk_scan_offset: usize,
+    /// Ours (#5931): when the head's first incomplete read arrived, in seconds, or 0
+    /// before one; `http_header_timeout` counts from it.
+    head_since: f64,
 }
 
 impl swoole_rs_corebase::buffer::Footprint for HttpRequest {
@@ -166,6 +169,7 @@ impl Default for HttpRequest {
             chunk_length: 0,
             chunk_offset: 0,
             chunk_scan_offset: 0,
+            head_since: 0.0,
         }
     }
 }
@@ -188,6 +192,19 @@ impl HttpRequest {
                 .form
                 .as_deref()
                 .map_or(0, |form| form.footprint(Some(body)))
+    }
+
+    /// Whether more than `timeout` seconds (0 for none) have passed since the head's
+    /// first incomplete read (#5931). A read that leaves the head `incomplete` starts
+    /// the clock if none runs; a head that arrived whole has none.
+    pub fn head_late(&mut self, timeout: f64, incomplete: bool) -> bool {
+        if self.head_since == 0.0 {
+            if incomplete {
+                self.head_since = swoole_rs_corebase::microtime();
+            }
+            return false;
+        }
+        timeout > 0.0 && swoole_rs_corebase::microtime() - self.head_since > timeout
     }
 
     /// `memset(&method, 0, offsetof(HttpRequest, form_data_))`: the form stays.
