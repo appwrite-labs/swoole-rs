@@ -645,8 +645,10 @@ def stalled_main():
     leaves an abandoned run unfinished too, and it blocks nothing."""
     # By status: the hourly runs behind a stalled run each leave a cancelled one, which would bury it in
     # a plain window of the newest runs (34 in five hours on 2026-11-12).
-    runs = {status: json.loads(gh('run', 'list', '--workflow', 'merge.yml', '--branch', 'main', '--event', 'schedule',
-                                  '--status', status, '--limit', '5', '--json', 'databaseId,status,createdAt,url'))
+    # Older gh versions reject `run list --status pending` before contacting GitHub.
+    runs = {status: json.loads(gh('api', f'repos/{{owner}}/{{repo}}/actions/workflows/merge.yml/runs'
+                                  f'?branch=main&event=schedule&status={status}&per_page=5', '--jq',
+                                  '[.workflow_runs[] | {databaseId: .id, status, createdAt: .created_at, url: .html_url}]'))
             for status in ('pending', 'queued', 'in_progress')}
     # GitHub fails a job that has waited a day for a runner, so an unfinished run older than that is
     # one it abandoned, in a concurrency group no run uses any more.

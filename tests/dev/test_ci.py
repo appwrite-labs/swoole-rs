@@ -100,11 +100,20 @@ elif args[0] == 'api' and '/compare/' in args[1]:
 elif args[0] == 'api' and '/actions/artifacts?' in args[1]:
     for row in data.get('artifacts', []):
         print(json.dumps({'expired': False, 'head_branch': 'main', 'repository_id': 1, 'head_repository_id': 1, **row}))
+elif args[0] == 'api' and '/actions/workflows/merge.yml/runs?' in args[1]:
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(args[1]).query)
+    assert params['branch'] == ['main']
+    print(json.dumps([row for row in data.get('history', [])
+                      if row.get('status') == params['status'][0]
+                      and row.get('event') == params['event'][0]][:int(params['per_page'][0])]))
 elif args[0] == 'api':
     print('c' * 40)
 elif args[:2] == ['run', 'list'] and '--commit' not in args:
     # History rows are completed runs unless they say otherwise.
     status = args[args.index('--status') + 1] if '--status' in args else None
+    if status == 'pending':
+        sys.stderr.write('invalid argument "pending" for "-s, --status" flag\\n')
+        sys.exit(1)
     event = args[args.index('--event') + 1] if '--event' in args else None
     limit = int(args[args.index('--limit') + 1])
     print(json.dumps([{'headSha': 'h' * 40, **row} for row in data.get('history', [])
@@ -325,7 +334,10 @@ class Ci(unittest.TestCase):
                               (6, ['no required check']), (12, ['required'])]))
         # The PRs in one GraphQL query, and main's merge-tier runs for a stalled one.
         self.assertEqual([call.split(' -F')[0].split(' --')[0] for call in self.gh_calls if call.startswith(('api', 'run'))],
-                         ['api -i graphql', 'run list', 'run list', 'run list'])
+                         ['api -i graphql'] + [
+                             'api repos/{owner}/{repo}/actions/workflows/merge.yml/runs'
+                             f'?branch=main&event=schedule&status={status}&per_page=5'
+                             for status in ('pending', 'queued', 'in_progress')])
         code, result, _ = self.ci('stuck', runs={}, flags=('--json',), queue=[])
         self.assertEqual((code, result), (2, []))
 
