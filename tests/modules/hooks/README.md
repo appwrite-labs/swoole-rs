@@ -414,6 +414,9 @@ this fixture's `rust_worker_retirement.abort_and_reset`) is crates/server's
 | `process_pool.stream_protocol_msgqueue_ignores_package_size` | `process_pool.stream_protocol_msgqueue_ignores_package_size` |
 | `process_pool.stream_protocol_with_msgq` | `process_pool.stream_protocol_with_msgq` |
 | `process_pool.shutdown` | `process_pool.shutdown` |
+| `process_pool.shutdown_after_reaped_worker` | `process_pool.shutdown_after_reaped_worker` |
+| `process_pool.shutdown_cancels_timeout` | `process_pool.shutdown_cancels_timeout` |
+| `process_pool.kill_all_workers_before_start` | `process_pool.kill_all_workers_before_start` |
 | `process_pool.reload` | `process_pool.reload` |
 | `process_pool.async` | `process_pool.async` |
 | `process_pool.async_mb` | `process_pool.async_mb` |
@@ -427,6 +430,7 @@ this fixture's `rust_worker_retirement.abort_and_reset`) is crates/server's
 | `process_pool.worker` | `process_pool.worker` |
 | `process_pool.add_worker` | `process_pool.add_worker` |
 | `process_pool.reload_from_child_exit_callback` | `process_pool.reload_from_child_exit_callback` |
+| `process_pool.reload_reaped_worker` | `process_pool.reload_reaped_worker` |
 
 `core-tests/src/coroutine/async.cpp` is Rust in `system/src/co_async.rs`, run by
 `hooks-system-rust`. `coroutine::async(handler, event, timeout)` and `async(fn)` are

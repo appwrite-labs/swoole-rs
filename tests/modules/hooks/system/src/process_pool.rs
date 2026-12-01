@@ -2032,6 +2032,223 @@ fn reload_from_child_exit_callback() {
     swoole_signal_clear();
 }
 
+fn kill_all_workers_before_start() {
+    // Unspawned worker slots hold pid 0. Without the guard in kill_all_workers() this becomes
+    // kill(0, SIGTERM) and signals the whole process group, so the child moves into its own group
+    // first and the parent checks it exited normally rather than dying from the signal.
+    let pid = spawn_exec(|| {
+        // SAFETY: setpgid(2) on this child; exit(3) ends it.
+        if unsafe { libc::setpgid(0, 0) } < 0 {
+            unsafe { exit(1) };
+        }
+        let pool = new_pool();
+        if create(pool, 2, 0, SW_IPC_NONE) != SW_OK {
+            // SAFETY: the child's end.
+            unsafe { exit(1) };
+        }
+        // SAFETY: the created pool.
+        pm::kill_all_workers(
+            swoole_rs_server::process_pool_native(),
+            unsafe { PoolRef::new(pool) },
+            SIGTERM,
+        );
+        destroy(pool);
+    });
+    let mut status = 0;
+    // SAFETY: the child and a writable status.
+    assert_eq!(unsafe { waitpid(pid, &raw mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+}
+
+fn reaped_on_worker_start(_: PoolRef<'_>, _: WorkerHandle<'_>) {
+    // SAFETY: kill(2) on this worker.
+    unsafe { kill(getpid(), SIGKILL) };
+}
+
+fn reaped_on_worker_error(pool: PoolRef<'_>, _: WorkerHandle<'_>, _: &ExitStatus) {
+    // SAFETY: the started pool.
+    unsafe { (*pool.raw()).running.set(false) };
+}
+
+fn reaped_on_shutdown(pool: PoolRef<'_>) {
+    // EXPECT_EQ(pool->get_worker(0)->pid, 0), read after wait().
+    // SAFETY: the started pool's worker 0.
+    counter_set(0, unsafe { (*get_worker(pool.raw(), 0)).pid() });
+}
+
+fn shutdown_after_reaped_worker() {
+    let pool = new_pool();
+    counter_init();
+    counter_set(0, -1);
+    assert_eq!(create(pool, 1, 0, SW_IPC_NONE), SW_OK);
+    // SAFETY: the case's pool.
+    unsafe { PoolRef::new(pool) }.clear_main_loop();
+    install(
+        pool,
+        Hooks {
+            on_worker_start: Some(reaped_on_worker_start),
+            on_worker_error: Some(reaped_on_worker_error),
+            on_shutdown: Some(reaped_on_shutdown),
+            ..Hooks::default()
+        },
+    );
+    assert_eq!(start(pool), SW_OK);
+    assert_eq!(wait(pool), SW_OK);
+    destroy(pool);
+    assert_eq!(counter_get(0), 0, "onShutdown saw worker 0's pid cleared");
+}
+
+fn cancels_timeout_on_worker_start(_: PoolRef<'_>, _: WorkerHandle<'_>) {
+    _ = signal::set(SIGTERM, SignalHandler::new(shutdown_current_worker), false);
+    counter_set(0, 1);
+    while !pm::worker_is_shutdown() {
+        ms_sleep(1000);
+    }
+}
+
+fn cancels_timeout_on_start(pool: PoolRef<'_>) {
+    let pool = pool.raw();
+    _ = tick(10, move |tnode| {
+        if counter_get(0) != 0 {
+            swoole_rs_corebase::timer::del_id(tnode);
+            // SAFETY: the started pool.
+            unsafe { pool_shutdown(pool) };
+        }
+    });
+}
+
+fn shutdown_cancels_timeout() {
+    let pool = new_pool();
+    counter_init();
+    assert_eq!(create(pool, 1, 0, SW_IPC_NONE), SW_OK);
+    // SAFETY: the case's pool.
+    unsafe { (*pool).max_wait_time.set(1) };
+    // SAFETY: the case's pool.
+    unsafe { PoolRef::new(pool) }.clear_main_loop();
+    install(
+        pool,
+        Hooks {
+            on_worker_start: Some(cancels_timeout_on_worker_start),
+            on_start: Some(cancels_timeout_on_start),
+            ..Hooks::default()
+        },
+    );
+    let watchdog = after(5000, move |_| {
+        counter_set(31, 1);
+        // SAFETY: the case's pool.
+        unsafe { pool_shutdown(pool) };
+    });
+    assert_eq!(start(pool), SW_OK);
+    assert_eq!(wait(pool), SW_OK);
+    assert_eq!(counter_get(31), 0);
+    _ = swoole_timer_clear(watchdog);
+    // A stale timer would access this pool after destroy(), potentially during the next pool's reload.
+    let timers = swoole_rs_corebase::timer::php::stats().map_or(0, |(count, _)| count);
+    assert_eq!(timers, 0);
+    destroy(pool);
+    swoole_timer_free();
+    swoole_signal_clear();
+}
+
+fn reaped_reload_on_worker_start(_: PoolRef<'_>, worker: WorkerHandle<'_>) {
+    let worker = worker.raw();
+    _ = signal::set(SIGTERM, SignalHandler::new(shutdown_current_worker), false);
+    // SAFETY: the worker's record.
+    let id = unsafe { (*worker).id() };
+    if counter_incr(id as usize) == 1 && id == 0 {
+        while counter_get(8) == 0 {
+            ms_sleep(1000);
+        }
+        // SAFETY: this worker's end.
+        unsafe { _exit(0) };
+    }
+    while !pm::worker_is_shutdown() {
+        ms_sleep(1000);
+    }
+}
+
+fn reaped_reload_on_after_reload(_: PoolRef<'_>) {
+    counter_incr(25);
+}
+
+extern "C" fn reload_current_pool_once(_: c_int) {
+    // SAFETY: the case set the pool before starting it.
+    if counter_incr(10) == 1 && !unsafe { pool_reload(current_pool()) } {
+        counter_incr(26);
+    }
+}
+
+fn reload_reaped_worker() {
+    let pool = new_pool();
+    counter_init();
+    assert_eq!(create(pool, 2, 0, SW_IPC_NONE), SW_OK);
+    // SAFETY: the case's pool.
+    unsafe { (*pool).max_wait_time.set(1) };
+    // SAFETY: the case's pool.
+    unsafe { PoolRef::new(pool) }.clear_main_loop();
+    install(
+        pool,
+        Hooks {
+            on_worker_start: Some(reaped_reload_on_worker_start),
+            on_after_reload: Some(reaped_reload_on_after_reload),
+            ..Hooks::default()
+        },
+    );
+    CURRENT_POOL.store(pool, SeqCst);
+    _ = signal::set(
+        libc::SIGCHLD,
+        SignalHandler::new(reload_current_pool_once),
+        true,
+    );
+    let watchdog = after(5000, move |_| {
+        counter_set(31, 1);
+        // SAFETY: the case's pool.
+        unsafe { (*pool).running.set(false) };
+    });
+    let completion = tick(10, move |tnode| {
+        if counter_get(25) == 1 && counter_get(0) == 2 && counter_get(1) == 2 {
+            swoole_rs_corebase::timer::del_id(tnode);
+            // SAFETY: the case's pool.
+            unsafe { (*pool).running.set(false) };
+        }
+    });
+    assert_eq!(start(pool), SW_OK);
+    counter_set(8, 1);
+    // Worker 0 exits before the master waits: waitid without reaping it.
+    // SAFETY: the started pool's worker 0.
+    let first = unsafe { (*get_worker(pool, 0)).pid() };
+    let rc = loop {
+        // SAFETY: a zeroed siginfo the call fills.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid(2) on the pool's own child.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                first.cast_unsigned(),
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break rc;
+        }
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(wait(pool), SW_OK);
+    destroy(pool);
+    _ = swoole_timer_clear(watchdog);
+    _ = swoole_timer_clear(completion);
+    swoole_timer_free();
+    swoole_rs_corebase::process::signal::swoole_signal_dispatch();
+    swoole_signal_clear();
+    assert_eq!(counter_get(31), 0);
+    assert_eq!(counter_get(26), 0);
+    assert_eq!(counter_get(0), 2);
+    assert_eq!(counter_get(1), 2);
+    assert_eq!(counter_get(25), 1);
+}
+
 /// `SwooleWG.worker`, as its record.
 fn current_worker() -> *mut Worker {
     swoole_rs_corebase::process::worker_globals::current_worker().cast()
@@ -2065,6 +2282,13 @@ pub(super) const CASES: super::Cases = &[
     ),
     ("stream_protocol_with_msgq", stream_protocol_with_msgq),
     ("shutdown", shutdown_),
+    ("shutdown_after_reaped_worker", shutdown_after_reaped_worker),
+    ("shutdown_cancels_timeout", shutdown_cancels_timeout),
+    (
+        "kill_all_workers_before_start",
+        kill_all_workers_before_start,
+    ),
+    ("reload_reaped_worker", reload_reaped_worker),
     ("reload", reload),
     ("async", async_),
     ("async_mb", async_mb),
