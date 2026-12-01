@@ -13,7 +13,7 @@ listen = Swoole\\Server\\Port
 #2 FIXTURE(7): {closure}()
 #3 FIXTURE(31): s()
 set = true
-setting = {"open_eof_check":false,"no_such_option":1,"open_length_check":false}
+setting = {"open_eof_check":false,"no_such_option":1,"connection_max_memory":4096,"open_length_check":false}
 on = true
   destruct
   nested on = true
