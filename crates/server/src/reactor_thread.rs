@@ -132,7 +132,9 @@ pub(crate) fn each_connection(state: &ServerState, mut each: impl FnMut(Connecti
     let mut fd = bounds.min_fd();
     while fd <= bounds.max_fd() {
         let conn = state.connection(c_long::from(fd), Lookup::ByFd);
-        if let Some(conn) = conn.filter(|_| crate::reactor_ops::valid(conn)) {
+        // Only accepted session slots are active. Inspecting their socket here
+        // would race another reactor closing it, before `each` selects its owner.
+        if let Some(conn) = conn.filter(|conn| conn.is_active()) {
             each(conn);
         }
         fd = fd.saturating_add(1);
@@ -237,6 +239,17 @@ pub(crate) fn send_event(sock: Option<Heap<'_>>, fd: c_long, kind: ServerEvent) 
 mod tests {
     use super::*;
     use swoole_rs_corebase::reactor::Events;
+
+    #[test]
+    fn connection_scan_needs_no_socket_borrow() {
+        let (live, _clients) = crate::conn_io::tests::accepted();
+        let conn = crate::conn_io::tests::session(&live, 1);
+        let mut sessions = Vec::new();
+        conn.socket().unwrap().edit(|_| {
+            each_connection(live.state(), |conn| sessions.push(conn.session_id()));
+        });
+        assert_eq!(sessions, [1, 2], "only active sessions, not the listener");
+    }
 
     /// A UDP socket listed as a datagram port of `live`, as `store_listen_socket`
     /// leaves one, and a client that sends to it.
