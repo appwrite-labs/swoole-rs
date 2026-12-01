@@ -891,8 +891,10 @@ fn futex(word: &AtomicU32, op: Futex, value: c_int, timeout: Option<&timespec>) 
 /// `FUTEX_WAIT` for the time left, as v6.3.0's `sw_atomic_futex_wait` (#5654 row
 /// 10.4). A signal (`EINTR`) or a wakeup race on a 0/1 word (`EAGAIN`) waits again
 /// until the deadline, then fails with `ETIMEDOUT`; `EAGAIN` on a word above 1 fails
-/// at once. None is a timeout past what a `timespec` holds, which the syscall
-/// refuses (`EINVAL`) as upstream's does. Whether it took the word's token.
+/// at once. A wake whose token another waiter took first fails too, as upstream's
+/// `ret == 0 && cas(1, 0)` does. None is a timeout past what a `timespec` holds,
+/// which the syscall refuses (`EINVAL`) as upstream's does. Whether it took the
+/// word's token.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn wait(a: &AtomicU32, deadline: Option<Deadline>) -> bool {
@@ -918,6 +920,7 @@ pub fn wait(a: &AtomicU32, deadline: Option<Deadline>) -> bool {
             Some(Some(left)) => Some(relative(left)),
         };
         if futex(a, Futex::Wait, 0, left.as_ref()) == 0 {
+            // Woken: the token, unless another waiter took it first.
             return take();
         }
         match crate::sys::errno() {
