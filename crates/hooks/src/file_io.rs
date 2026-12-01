@@ -103,6 +103,9 @@ impl Job<'_> {
         error
     }
 
+    // This runs inside the worker callback. Keep its result construction there
+    // instead of returning the same file result through another call boundary.
+    #[inline(always)]
     fn read(&self, lock: bool) -> io::Result<Vec<u8>> {
         let Some(file) = open(self.file, libc::O_RDONLY) else {
             return Err(self.warn(c"System::read_file", "open", ", O_RDONLY"));
