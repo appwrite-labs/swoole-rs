@@ -1114,12 +1114,14 @@ class PytestRoot(unittest.TestCase):
             self.assertEqual(command[command.index('-c') + 1], str(dev.ROOT / 'pytest.ini'))
             self.assertEqual(command[command.index('--rootdir') + 1], str(dev.ROOT))
 
+    @unittest.skipUnless(importlib.util.find_spec('pytest'), 'pytest is required to run pytest')
     def test_another_rootdir_fails_instead_of_collecting_another_tree(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self.collect('--rootdir', directory)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('not this checkout', result.stdout + result.stderr)
 
+    @unittest.skipUnless(importlib.util.find_spec('pytest'), 'pytest is required to run pytest')
     def test_the_pinned_invocation_collects_with_an_outside_php(self):
         result = self.collect('-c', str(ROOT / 'pytest.ini'), '--rootdir', str(ROOT), '--php', str(ROOT.parent))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
