@@ -18,6 +18,7 @@ pub type WakerSlot = core::cell::Cell<Option<Waker>>;
     reason = "async_job's pool thread resumes it when the job ends; socket_poll arms its own \
               timer for a positive timeout and, like upstream's poll, waits forever for -1"
 )]
+#[inline(always)]
 pub fn park(waker: &WakerSlot) {
     let co = crate::coroutine::current_safe().cast();
     _ = crate::coroutine::park(co, Deadline::never(), |park| waker.set(Some(park)));

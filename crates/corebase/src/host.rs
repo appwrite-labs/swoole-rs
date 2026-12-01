@@ -574,24 +574,46 @@ pub fn swoole_system_random(min: c_int, max: c_int) -> std::io::Result<c_int> {
             return Ok(swoole_rand(min, max));
         }
     }
-    let mut value = [0u8; 4];
-    if let Err(error) = match crate::sys::read(fd, &mut value) {
-        Some(4) => Ok(()),
-        Some(_) => Err(std::io::ErrorKind::UnexpectedEof.into()),
-        None => Err(std::io::Error::last_os_error()),
-    } {
-        crate::log::sys_warning(
-            c"swoole_system_random",
-            format_args!("read() from /dev/urandom failed"),
-        );
-        return Err(error);
-    }
-    // Upstream's `min + (random % (max - min + 1))` in unsigned arithmetic.
-    let width = max.wrapping_sub(min).wrapping_add(1).cast_unsigned();
-    let value = u32::from_ne_bytes(value);
-    let offset = value.checked_rem(width).unwrap_or(value);
-    Ok(min.cast_unsigned().wrapping_add(offset).cast_signed())
+    system_random_with(min, max, || {
+        let mut value = [0u8; 4];
+        if let Err(error) = match crate::sys::read(fd, &mut value) {
+            Some(4) => Ok(()),
+            Some(_) => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            None => Err(std::io::Error::last_os_error()),
+        } {
+            crate::log::sys_warning(
+                c"swoole_system_random",
+                format_args!("read() from /dev/urandom failed"),
+            );
+            return Err(error);
+        }
+        Ok(u32::from_ne_bytes(value))
+    })
 }
+
+/// Accept whole sets of residues, including the full signed-int range.
+fn system_random_with(
+    min: c_int,
+    max: c_int,
+    mut draw: impl FnMut() -> std::io::Result<u32>,
+) -> std::io::Result<c_int> {
+    let width = (i64::from(max) - i64::from(min) + 1).cast_unsigned();
+    let draws = u64::from(u32::MAX) + 1;
+    let limit = draws - draws % width;
+    loop {
+        let value = u64::from(draw()?);
+        if value < limit {
+            // The accepted offset lies in 0..width, so the sum is in min..=max.
+            return Ok(
+                c_int::try_from(i64::from(min) + (value % width).cast_signed()).unwrap_or(max),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/modules/corebase/system_random.rs"]
+mod system_random_tests;
 
 /// `dup2` onto stdout, then stderr: each call's errno, 0 when it succeeded.
 fn redirect(new_fd: c_int) -> [c_int; 2] {

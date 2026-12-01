@@ -27,6 +27,14 @@ const NO_MEMORY: i32 = -2;
 /// `SW_MIN_PAGE_SIZE`.
 const MIN_PAGE_SIZE: u32 = 4096;
 
+/// A global pool allocation failed before handing out a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationError {
+    InvalidSize,
+    InvalidPool,
+    NoMemory,
+}
+
 // ---------------------------------------------------------------- GlobalMemory
 
 /// `GlobalMemoryImpl`: the pages, under the lock `alloc` holds.
@@ -188,14 +196,16 @@ impl GlobalMemory {
         }
     }
 
-    /// `void *GlobalMemory::alloc(uint32_t size)`: a zeroed block, or null with
-    /// upstream's warning.
+    /// `void *GlobalMemory::alloc(uint32_t size)`: a zeroed small block.
     ///
     /// # Errors
-    /// `INVALID` once the pool is deleted, or what `GlobalMemory::new` returns when a
-    /// forked process's fresh pool can't be had.
-    pub fn alloc(&self, size: u32) -> Result<*mut c_void, i32> {
+    /// Rejects requests above half a page, deleted pools and allocation failures.
+    pub fn alloc(&self, size: u32) -> Result<*mut c_void, AllocationError> {
         self.with(|pool| alloc(&mut pool.pages(), size))
+            .map_err(|error| match error {
+                INVALID => AllocationError::InvalidPool,
+                _ => AllocationError::NoMemory,
+            })?
     }
 
     /// `size_t GlobalMemory::capacity() const`: zero without a pool.
@@ -224,24 +234,16 @@ impl Drop for GlobalMemory {
     }
 }
 
-/// `GlobalMemoryImpl::alloc`'s body: a block, or null with upstream's warning.
-fn alloc(pages: &mut Global, size: u32) -> *mut c_void {
+/// Validate before alignment or growth, leaving existing blocks intact on failure.
+fn alloc(pages: &mut Global, size: u32) -> Result<*mut c_void, AllocationError> {
     if !pages.fits(size) {
-        log::warning(
-            c"GlobalMemory::alloc",
-            format_args!(
-                "failed to alloc {} bytes, exceed the maximum size[{}]",
-                size.checked_add(7).map_or(0, |n| n & !7).cast_signed(),
-                pages.page_size.cast_signed()
-            ),
-        );
-        return ptr::null_mut();
+        return Err(AllocationError::InvalidSize);
     }
     let block = pages.alloc(size);
     if block.is_null() {
-        log::warning(c"GlobalMemory::alloc", format_args!("alloc memory error"));
+        return Err(AllocationError::NoMemory);
     }
-    block
+    Ok(block)
 }
 
 // ---------------------------------------------------------------- sw_shm_*
@@ -518,13 +520,11 @@ pub mod pool {
 
     pub use crate::utilities::wait_registry_init;
 
-    /// `sw_mem_pool()->alloc(size)`: a zeroed block, or null with upstream's warning.
-    /// Where upstream throws (no pool, or a forked process's fresh pool can't be had),
-    /// the process aborts.
+    /// `sw_mem_pool()->alloc(size)`: a zeroed block, or null for the caller's
+    /// existing allocation-failure cleanup.
     #[must_use]
     pub fn alloc(size: u32) -> *mut std::ffi::c_void {
-        POOL.alloc(size)
-            .unwrap_or_else(|_| crate::fatal("no memory pool to allocate from"))
+        POOL.alloc(size).unwrap_or(ptr::null_mut())
     }
 
     /// `sw_mem_pool()->get_memory_size()`, or 0 before `swoole_init`.
@@ -661,9 +661,10 @@ pub mod pool {
             Storage::Pool => POOL
                 .with(|pool| {
                     let mut pages = pool.pages();
-                    (super::alloc(&mut pages, size), pages.last_page().cloned())
+                    let block = super::alloc(&mut pages, size).ok()?;
+                    Some((block, pages.last_page().cloned()))
                 })
-                .unwrap_or_else(|_| crate::fatal("no memory pool to allocate from")),
+                .ok()??,
             Storage::WaitRegistry => (super::sw_shm_malloc(size as usize), None),
         };
         let block = block.cast::<W>();
@@ -766,3 +767,7 @@ impl Drop for SharedTable {
 #[path = "../../../../tests/modules/memory/members.rs"]
 #[expect(clippy::disallowed_methods, reason = "tests wake their own waits")]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/modules/memory/global_limits.rs"]
+mod limit_tests;

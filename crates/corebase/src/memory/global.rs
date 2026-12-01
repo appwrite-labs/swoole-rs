@@ -62,14 +62,18 @@ impl Global {
         true
     }
 
-    /// Whether a block of `requested` bytes fits in a page.
+    /// Small requests are bounded before alignment, including the half-page limit.
     pub(crate) fn fits(&self, requested: u32) -> bool {
-        block(requested).is_some_and(|total| total <= self.page_size as usize)
+        requested <= self.page_size / 2
+            && block(requested).is_some_and(|total| total <= self.page_size as usize)
     }
 
     /// A zeroed block of `requested` bytes, which `fits`, from the last page or a new
     /// one; null if a new page can't be had.
     pub(crate) fn alloc(&mut self, requested: u32) -> *mut c_void {
+        if !self.fits(requested) {
+            return ptr::null_mut();
+        }
         let Some(total) = block(requested) else {
             return ptr::null_mut();
         };
