@@ -24,7 +24,7 @@ use swoole_rs_server::{
     server_methods, swr_v1_server_add_command, swr_v1_server_command, swr_v1_server_command_forget,
     view,
 };
-use swoole_rs_zend::host::callable::Callable as Kept;
+use swoole_rs_zend::host::callable::{Callable as Kept, Slots, SlotsRef};
 use swoole_rs_zend::{
     ArrayMut, Call, Class, Custom, CustomClass, E_ERROR, E_WARNING, Message, Owned, Value, ZString,
     bailout, message, report,
@@ -239,12 +239,12 @@ const fn no_callbacks() -> Callbacks {
 /// callables. User worker `id` runs the process at `id - worker_num -
 /// task_worker_num`: the server numbers the workers it adds in order and refuses
 /// every add once it is created, so a failed add's copy comes after all of theirs.
-/// The `dispatch_func` callable stays unreported, which only keeps a cycle through it.
+/// The dispatch slot owns its callable; the server config only keeps a reader.
 type Holds = (
     Callbacks,
     Cell<Vec<Owned>>,
     Cell<Vec<Owned>>,
-    Cell<Vec<Callable>>,
+    (Cell<Vec<Callable>>, Cell<Option<Slots<1>>>),
 );
 
 /// Nothing held: a constant, so that no step of building it can unwind and drop
@@ -255,7 +255,7 @@ const fn holds_nothing() -> Holds {
             no_callbacks(),
             Cell::new(Vec::new()),
             Cell::new(Vec::new()),
-            Cell::new(Vec::new()),
+            (Cell::new(Vec::new()), Cell::new(None)),
         )
     }
 }
@@ -444,6 +444,25 @@ impl<'a> ServerObject<'a> {
         self.data.serv.get_or_init(|| serv);
     }
 
+    /// The dispatch callable's sole owning slot and the previous callable, which
+    /// the caller releases after publishing the new slot reader.
+    pub(crate) fn own_dispatch(self, callable: Callable) -> (Rc<SlotsRef<1>>, Option<Callable>) {
+        self.data.held.3.1.with_taken(|slots| {
+            let slots = slots.get_or_insert_with(Slots::default);
+            let previous = slots.replace(0, Some(callable));
+            (slots.share(), previous)
+        })
+    }
+
+    /// Keep the old callable through `set()` so its destructor sees committed settings.
+    pub(crate) fn dispatch_func(self) -> Option<Callable> {
+        self.data
+            .held
+            .3
+            .1
+            .with_taken(|slots| slots.as_ref()?.share().get(0))
+    }
+
     /// `init_arguments`, with a reference of its own; null without one.
     pub(crate) fn init_arguments(self) -> Owned {
         let kept = self.data.init_arguments.replace(Owned::null());
@@ -553,10 +572,10 @@ impl ServerData {
         };
         if owns_shared() {
             // Freed on the one thread that owns the config's slots.
-            let dispatch = server.config().private_data_3.replace(None);
-            bailout::defer(crate::dispatch::release_dispatch_func(dispatch));
+            drop(server.config().private_data_3.replace(None));
+            drop(self.held.3.1.take());
         }
-        let (callbacks, ports, processes, commands) = &self.held;
+        let (callbacks, ports, processes, (commands, _dispatch)) = &self.held;
         drop(callbacks.each_ref().map(Cell::take));
         // `sw_zval_free`: each copy's reference goes.
         drop(processes.take());
@@ -951,7 +970,7 @@ fn add_command(call: &Call) {
         drop(callable);
         return call.set_bool(false);
     }
-    let commands = &ServerObject::this(call).data.held.3;
+    let commands = &ServerObject::this(call).data.held.3.0;
     commands.with_taken(|commands| commands.push(callable));
     call.set_bool(true);
 }
@@ -1545,10 +1564,11 @@ mod tests {
         // Not dropped: its drop would link `Owned`'s Zend destructor, which the test
         // binary has no PHP to resolve; nothing held owns nothing to free.
         let held = std::mem::ManuallyDrop::new(holds_nothing());
-        let (callbacks, ports, processes, commands) = &*held;
+        let (callbacks, ports, processes, (commands, dispatch)) = &*held;
         let empty = |list: &Cell<Vec<Owned>>| std::mem::ManuallyDrop::new(list.take()).is_empty();
         assert!(empty(ports) && empty(processes));
         assert!(std::mem::ManuallyDrop::new(commands.take()).is_empty());
+        assert!(std::mem::ManuallyDrop::new(dispatch.take()).is_none());
         assert!(
             callbacks
                 .iter()

@@ -130,17 +130,6 @@ pub(crate) fn init_pipe_sockets(
     mb.init_pipe_sockets(ends.flatten().chain(command));
 }
 
-/// `Server::connection_incoming(reactor, conn)`, over the port `conn` arrived on:
-/// `reactor`, this thread's, takes one of `serv`'s live connections.
-pub(crate) fn connection_incoming(
-    serv: view::Server<'_>,
-    reactor: crate::reactor_handle::Reactor,
-    conn: crate::Connection<'_>,
-) -> bool {
-    serv.port_by_server_fd(conn.server_fd())
-        .is_some_and(|port| crate::connection::incoming(serv, reactor, port, conn))
-}
-
 /// `Server::accept_connection(reactor, event)`: the master reactor's read handler
 /// for listening sockets, over the server the reactor carries.
 ///

@@ -445,6 +445,7 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
         log::set_last_error(SESSION_NOT_EXIST);
         return false;
     }
+    conn.prevent_connect(id);
     let claimed = !conn.close_worker_claimed();
     let call_close = claimed
         && conn.closed().load(Ordering::Relaxed) == 0
@@ -456,7 +457,6 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
     };
     let info = if claimed {
         conn.set_close_worker_claimed(true);
-        conn.set_close_worker_started(true);
         conn.close_callback_pid()
             .store(std::process::id().cast_signed(), Ordering::Release);
         if flags & CLOSE_ACTIVELY != 0 {

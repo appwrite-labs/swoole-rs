@@ -5,7 +5,7 @@
 //! crates/ports', reached under their upstream symbols.
 use crate::Mode;
 use crate::reactor_thread::{each_connection, send_event};
-use crate::records::{Connection, Lookup};
+use crate::records::Connection;
 use core::ffi::{c_int, c_long};
 use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::constants::SocketTypeCode;
@@ -369,11 +369,10 @@ fn pipe_read(ctx: &ReactorContext<'_>, event: &Event) -> Option<c_int> {
         let session = head.fd;
         match head.event() {
             Some(ServerEvent::Incoming) => {
-                if let Some(conn) = state.connection(session, Lookup::Verified)
-                    && !methods::connection_incoming(serv, reactor, conn)
-                    && let Some(sock) = conn.socket()
-                {
-                    crate::conn_io::close_connection(serv, reactor, Some(sock));
+                if let Ok(fd) = c_int::try_from(session) {
+                    crate::connection::adopt(serv, reactor, fd, |port, conn| {
+                        crate::connection::incoming(serv, reactor, port, conn)
+                    });
                 }
             }
             Some(ServerEvent::CommandRequest) => {
