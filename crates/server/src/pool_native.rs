@@ -231,21 +231,48 @@ fn recv_packet(_: Running<'_>, event: &mut Event) -> bool {
         fd(event.socket()),
         packet.get_mut(..size).unwrap_or_default(),
     );
-    if n.is_none() && errno() != libc::EINTR {
-        log::sys_warning(
-            c"ProcessPool::recv_packet",
-            format_args!("failed to read({}) pipe", event.fd()),
-        );
-    }
-    let info = DataHead {
-        reactor_id: -1,
-        ..DataHead::default()
+    let ok = match packet_read(n, errno()) {
+        PacketRead::Dispatch(n) => {
+            let info = DataHead {
+                reactor_id: -1,
+                ..DataHead::default()
+            };
+            let read = packet.get(..n).unwrap_or_default();
+            pool.call_on_message(&mut RecvData::new(info, read));
+            true
+        }
+        PacketRead::Wait => true,
+        PacketRead::Fail => {
+            log::sys_warning(
+                c"ProcessPool::recv_packet",
+                format_args!("failed to read({}) pipe", event.fd()),
+            );
+            false
+        }
     };
-    // The bytes read: none when the read failed.
-    let read = packet.get(..n.unwrap_or(0)).unwrap_or_default();
-    pool.call_on_message(&mut RecvData::new(info, read));
     pool.restore_ipc_packet(packet);
-    true
+    ok
+}
+
+/// What [`recv_packet`] does with its read.
+#[derive(Debug, PartialEq, Eq)]
+enum PacketRead {
+    /// The bytes read, zero at the peer's end, go to `onMessage`.
+    Dispatch(usize),
+    /// Interrupted, or nothing to read yet: nothing dispatched, no warning.
+    Wait,
+    /// Any other failure: a warning and `SW_ERR`, nothing dispatched.
+    Fail,
+}
+
+/// `recv_packet`'s read of `n` bytes, none on failure with `errno` set (#5654 row
+/// 4.15): a failed read is never dispatched as an empty message.
+fn packet_read(n: Option<usize>, errno: c_int) -> PacketRead {
+    match n {
+        Some(n) => PacketRead::Dispatch(n),
+        None if errno == libc::EINTR || errno == libc::EAGAIN => PacketRead::Wait,
+        None => PacketRead::Fail,
+    }
 }
 
 /// `ProcessPool::recv_message`: the event loop's pipe handler under the message protocol.
@@ -751,4 +778,18 @@ impl PoolNative for Native {
 #[must_use]
 pub fn process_pool_native() -> &'static dyn PoolNative {
     &NATIVE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PacketRead, packet_read};
+
+    #[test]
+    fn a_failed_packet_read_is_never_dispatched() {
+        assert_eq!(packet_read(Some(5), 0), PacketRead::Dispatch(5));
+        assert_eq!(packet_read(Some(0), 0), PacketRead::Dispatch(0), "EOF");
+        assert_eq!(packet_read(None, libc::EINTR), PacketRead::Wait);
+        assert_eq!(packet_read(None, libc::EAGAIN), PacketRead::Wait);
+        assert_eq!(packet_read(None, libc::EBADF), PacketRead::Fail);
+    }
 }
