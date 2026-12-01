@@ -745,12 +745,24 @@ fn listen(call: &Call) {
         port.c_cast::<c_int>(),
         backlog.c_cast::<c_int>(),
     );
-    if let Some(listener) = swoole_rs_server::view::pool_ipc_listener(view) {
-        _ = listener
-            .socket()
-            .edit(|record| record.set_fd_option_or_warn(0, 1));
+    if !listened {
+        call.set_bool(false);
+        return;
     }
-    call.set_bool(listened);
+    // `set_fd_option(0, 1)` on the listener just made, as upstream sets it before
+    // returning (the message is upstream's).
+    let set = swoole_rs_server::view::pool_ipc_listener(view).is_some_and(|listener| {
+        listener
+            .socket()
+            .edit(|record| record.set_fd_option_or_warn(0, 1))
+    });
+    if !set {
+        let errno = i64::from(crate::report::errno());
+        call.throw(exception(), c"failed to set socket nonblock", errno);
+        call.set_bool(false);
+        return;
+    }
+    call.set_bool(true);
 }
 
 fn write(call: &Call) {
