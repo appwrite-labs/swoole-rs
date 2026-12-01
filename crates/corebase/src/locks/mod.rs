@@ -888,27 +888,44 @@ fn futex(word: &AtomicU32, op: Futex, value: c_int, timeout: Option<&timespec>) 
 
 /// Futex wait on an atomic word (process-shared for a forked waiter) until `deadline`
 /// ([`Deadline::from_futex_timeout`] of upstream's): consume a ready token, otherwise
-/// one `FUTEX_WAIT` syscall for the time left. None is a timeout past what a `timespec`
-/// holds, which the syscall refuses (`EINVAL`) as upstream's did. Whether it took the
-/// word's token.
+/// `FUTEX_WAIT` for the time left, as v6.3.0's `sw_atomic_futex_wait` (#5654 row
+/// 10.4). A signal (`EINTR`) or a wakeup race on a 0/1 word (`EAGAIN`) waits again
+/// until the deadline, then fails with `ETIMEDOUT`; `EAGAIN` on a word above 1 fails
+/// at once. None is a timeout past what a `timespec` holds, which the syscall
+/// refuses (`EINVAL`) as upstream's does. Whether it took the word's token.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn wait(a: &AtomicU32, deadline: Option<Deadline>) -> bool {
-    if a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        return true;
-    }
-    // A wakeup between the check above and the syscall makes FUTEX_WAIT fail with
-    // EAGAIN; its token is still in the word, so the result alone doesn't decide.
+    let take = || {
+        a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    };
     let refused = timespec {
         tv_sec: 0,
         tv_nsec: 1_000_000_000,
     };
-    let left = deadline.map_or(Some(refused), |deadline| deadline.remaining().map(relative));
-    futex(a, Futex::Wait, 0, left.as_ref());
-    a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+    loop {
+        if take() {
+            return true;
+        }
+        let left = match deadline.map(Deadline::remaining) {
+            None => Some(refused),
+            Some(None) => None,
+            Some(Some(left)) if left.is_zero() => {
+                crate::sys::set_errno(libc::ETIMEDOUT);
+                return false;
+            }
+            Some(Some(left)) => Some(relative(left)),
+        };
+        if futex(a, Futex::Wait, 0, left.as_ref()) == 0 {
+            return take();
+        }
+        match crate::sys::errno() {
+            libc::EINTR => {}
+            libc::EAGAIN if a.load(Ordering::SeqCst) <= 1 => {}
+            _ => return false,
+        }
+    }
 }
 /// Futex wake on an atomic word: the waiters woken, or none when the wake failed.
 #[cfg(target_os = "linux")]
@@ -944,6 +961,46 @@ pub fn coroutine_backoff(second: f64, initial: f64, maximum: f64) -> f64 {
 #[expect(clippy::disallowed_methods, reason = "tests wake their own waits")]
 mod tests {
     use super::*;
+
+    /// A signal during the wait doesn't end it: the wait resumes until its deadline.
+    /// Run in its own process: a helper thread sends this thread a SIGUSR2, whose
+    /// handler (without `SA_RESTART`) makes `FUTEX_WAIT` return `EINTR` 50 ms in.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no futex syscall or signals")]
+    fn a_signal_does_not_end_a_futex_wait_early() {
+        extern "C" fn ignore(_: c_int) {}
+        if crate::utilities::isolated_process::run_in_child(
+            "locks::tests::a_signal_does_not_end_a_futex_wait_early",
+        ) {
+            return;
+        }
+        // No SA_RESTART: the signal interrupts FUTEX_WAIT.
+        let installed = crate::process::signal::install(
+            libc::SIGUSR2,
+            crate::process::signal::Handler::new(ignore).0,
+            false,
+            false,
+        );
+        assert!(installed.is_some(), "SIGUSR2 handled");
+        // SAFETY: this thread's own id, signalled only while it waits below.
+        let waiter = unsafe { libc::pthread_self() };
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: the waiting thread, which outlives this one (joined below).
+            unsafe { libc::pthread_kill(waiter, libc::SIGUSR2) }
+        });
+        let word = AtomicU32::new(0);
+        let start = std::time::Instant::now();
+        assert!(!wait(&word, Deadline::from_futex_timeout(0.3)), "no token");
+        let waited = start.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(290),
+            "waited {waited:?}"
+        );
+        assert_eq!(crate::sys::errno(), libc::ETIMEDOUT);
+        assert_eq!(signaller.join().unwrap(), 0, "the signal was sent");
+    }
     use std::{
         ptr,
         sync::Barrier,
