@@ -1055,7 +1055,7 @@ impl crate::ServerState {
     /// The session-table slot of `id`, by the original shared-table modulo rule,
     /// or `None` before the table is mapped.
     pub(crate) fn session(&self, id: libc::c_long) -> Option<Session<'_>> {
-        let index = usize::try_from(id % 1_048_576).ok()?;
+        let index = usize::try_from(id).ok()? % 1_048_576;
         Some(self.tables_ref().session_slot(index)?.into())
     }
 
@@ -1068,7 +1068,10 @@ impl crate::ServerState {
             kind,
             Lookup::BySession | Lookup::Verified | Lookup::VerifiedTls
         ) {
-            // Session ids are positive; a negative key names no session.
+            // Reject non-sessions before indexing; valid ids use unsigned modulo.
+            if key <= 0 {
+                return None;
+            }
             let session = self.session(key)?;
             let fd = session.fd();
             session_id = session.id();
@@ -1084,7 +1087,7 @@ impl crate::ServerState {
         let value = tables.connection_at(fd)?;
         let found = match kind {
             Lookup::ByFd => true,
-            Lookup::BySession => key > 0 && session_id == key && value.session_id() == key,
+            Lookup::BySession => session_id == key && value.session_id() == key,
             _ if !value.is_active() => false,
             Lookup::Verified | Lookup::VerifiedTls
                 if session_id != key || value.session_id() != key =>
