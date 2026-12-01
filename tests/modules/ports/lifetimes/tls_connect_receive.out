@@ -1,0 +1,4 @@
+resume: received
+close: eof
+pause-resume: received
+connects=3 receives=2

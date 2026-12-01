@@ -130,6 +130,29 @@ required gate, never a passing capability exclusion.
   response teardown after a BASE server returns to its enclosing Process worker:
   late response accounting must not access the released server.
 
+### Receive callback transitions
+
+`core-tests/src/server/connection_state.cpp`'s
+`ConnectionState.dtls_read_without_a_session_retires_the_connection` is
+`server::conn_io::tests::dtls_read_without_a_session_retires_the_connection`:
+the published TCP transport is switched to a DTLS port without a DTLS session,
+the installed read handler succeeds, and the session lookup is empty afterward.
+
+The receive-state regressions also cover TLS Connect callbacks that close,
+pause, resume or reenter reads, preserving pending WRITE interest while delayed;
+DTLS empty/retry reads versus terminal errors; and length callbacks returning
+malformed, zero, valid or oversized lengths after closing their connection.
+`lifetimes/length_callback_close.php` exercises those length results through PHP
+in the existing `ports-lifetimes` gate, expecting one close and no receives.
+`lifetimes/length_callback_queued_close.php` checks the same return values with
+queued output: every byte drains, no input is dispatched, and close occurs once.
+`session_validation.rs::length_callback_state_rejects_closing_and_replaced_transports`
+checks that a callback retains paused input but rejects a pending close, a different
+socket, a successor session and an inactive slot before consulting pause state.
+`lifetimes/tls_connect_receive.php` completes real TLS handshakes and checks
+immediate confirm, Connect-triggered close, and pause followed by timer resume.
+It generates a temporary self-signed certificate and removes it after shutdown.
+
 ### Session queries and explicit listener sockets
 
 `session_validation.rs` runs in `cargo test -p swoole-rs-server --lib`.

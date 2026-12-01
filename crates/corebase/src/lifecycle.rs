@@ -166,6 +166,7 @@ pub fn swoole_thread_init(main_thread: bool) {
 
 /// `void swoole_thread_clean(bool main_thread)`.
 pub fn swoole_thread_clean(_main_thread: bool) {
+    crate::swr_v1_core_name_resolver_clear();
     if with(|thread| !thread.timer.get().is_null()) {
         crate::timer::swoole_timer_free();
     }
@@ -193,7 +194,6 @@ pub fn swoole_clean() {
     crate::process::methods::logger_delete();
     pool::delete();
     crate::config_state::reset();
-    crate::swr_v1_core_name_resolver_clear();
     crate::swr_v1_core_reset();
 }
 
@@ -377,21 +377,24 @@ pub fn fork_exec<E>(child: impl FnOnce() -> Result<(), E>) -> Result<libc::pid_t
 
 /// The `SwooleTG` members a thread-context coroutine's thread shares with the
 /// thread that activated coroutines: the buffer stack, reactor, timer and async
-/// threads.
-pub struct SharedThread([AtomicPtr<c_void>; 4]);
+/// threads, plus the resolver registry.
+pub struct SharedThread([AtomicPtr<c_void>; 4], crate::name_resolver::SharedRegistry);
 
 /// This thread's [`SharedThread`].
 #[must_use]
 pub fn shared_thread() -> SharedThread {
-    SharedThread(with(|thread| {
-        [
-            thread_buffer(),
-            crate::reactor::thread_reactor(),
-            thread.timer.get(),
-            thread.async_threads.get(),
-        ]
-        .map(AtomicPtr::new)
-    }))
+    SharedThread(
+        with(|thread| {
+            [
+                thread_buffer(),
+                crate::reactor::thread_reactor(),
+                thread.timer.get(),
+                thread.async_threads.get(),
+            ]
+            .map(AtomicPtr::new)
+        }),
+        crate::name_resolver::shared_registry(),
+    )
 }
 
 /// Adopts `shared` in this new thread.
@@ -406,6 +409,7 @@ pub fn adopt_shared_thread(shared: &SharedThread) {
     });
     set_thread_buffer(buffer_stack);
     crate::reactor::set_thread_reactor(reactor);
+    crate::name_resolver::adopt_registry(&shared.1);
 }
 
 #[cfg(test)]

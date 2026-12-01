@@ -1,0 +1,4 @@
+-1: measured=1 received=0 closed=1 eof=1
+0: measured=2 received=0 closed=2 eof=1
+2: measured=3 received=0 closed=3 eof=1
+65536: measured=4 received=0 closed=4 eof=1
