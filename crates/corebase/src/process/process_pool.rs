@@ -2165,8 +2165,10 @@ impl<H: PoolHost> Pool<'_, H> {
         if !libc::WIFEXITED(status) {
             self.on(worker, Op::WorkerError, exited(pid, status));
         }
-        // Leave the callback bailout pending for the enclosing native boundary.
+        // Leave the callback bailout pending for the enclosing native boundary. The
+        // worker isn't replaced, so its reaped pid goes too.
         if crate::process::pool::bailout_pending() {
+            self.retire(worker, pid);
             return false;
         }
         // onWorkerError may have stopped the pool: never fork a replacement then.
@@ -2395,7 +2397,7 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
         }
     }
 
-    fn reaped_while_stopped(&mut self, pid: c_int) {
+    fn forget_reaped(&mut self, pid: c_int) {
         let worker = self.worker_by_pid(pid);
         if !worker.is_null() {
             self.retire(worker, pid);
@@ -3059,6 +3061,43 @@ mod tests {
         assert_eq!(ops(&pool), [Op::WorkerError], "no fork after the stop");
         assert_eq!(pool.worker_at(0).pid(), 0, "forgotten");
         assert!(pool.worker_by_pid(4321).is_null());
+        pool.destroy();
+    }
+
+    #[test]
+    fn a_worker_that_detaches_mid_reload_leaves_the_reload() {
+        let mut fixture = Fixture::new(1);
+        let mut script = Script::default();
+        script.answers.insert(Op::Fork, 4321);
+        let mut pool = fixture.pool(script);
+        pool.p.set_registry(Some(Box::default()));
+        let worker = pool.worker(0);
+        assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        pool.set_running(true);
+        pool.p.set_reload_task(Some(Box::default()));
+        pool.p.with_reload_task(|task| task.add(4321, 0));
+        // The worker's stop message: its pid at the start of the event's data.
+        pool.p
+            .set_message_box(SharedChannel::make(1024, 256, 0).expect("a box"));
+        let mut event = [0u8; EVENT_DATA + 4];
+        event[EVENT_TYPE] = WORKER_MESSAGE_STOP;
+        event[EVENT_DATA..].copy_from_slice(&4321_i32.to_ne_bytes());
+        let pushed = record(&mut pool)
+            .message_box
+            .get()
+            .is_some_and(|channel| channel.push(&event));
+        assert!(pushed, "queued");
+        pool.set_read_message(true);
+        pool.h.answers.insert(Op::Fork, 4322);
+        pool.service();
+        assert_eq!(pool.worker_at(0).pid(), 4322, "replaced");
+        assert_eq!(
+            pool.p.with_reload_task(|task| task.completed()),
+            Some(true),
+            "the detached pid left the reload"
+        );
+        pool.drop_reload_task();
+        record(&mut pool).message_box.free();
         pool.destroy();
     }
 

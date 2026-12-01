@@ -53,9 +53,10 @@ pub trait Reap {
     /// The reload completed: free it and run the after-reload callback.
     fn finish_reload(&mut self);
     fn warn(&self) -> Warn;
-    /// A [`Reap::leave_when_stopped`] manager reaped `pid` on the turn it stopped:
-    /// forget that worker, so its shutdown neither signals nor waits for the pid.
-    fn reaped_while_stopped(&mut self, _pid: c_int) {}
+    /// The loop leaves with `pid` reaped but not handled: the pool stopped on that
+    /// turn (a [`Reap::leave_when_stopped`] manager), or a callback bailed out.
+    /// Forget that worker, so shutdown neither signals nor waits for the pid.
+    fn forget_reaped(&mut self, _pid: c_int) {}
 }
 
 /// What one wait returned.
@@ -113,12 +114,15 @@ pub fn run(host: &mut impl Reap) -> Result<(), crate::process::pool::Bailed> {
         let Waited { pid, status } = host.wait(nonblock);
         host.service();
         if host.bailed() {
+            if let Ok(Some(pid)) = pid {
+                host.forget_reaped(pid);
+            }
             return Err(crate::process::pool::Bailed);
         }
         // The wait may have reaped a worker before the stop it then dispatched.
         if host.leave_when_stopped() && !host.running() {
             if let Ok(Some(pid)) = pid {
-                host.reaped_while_stopped(pid);
+                host.forget_reaped(pid);
             }
             break;
         }
@@ -272,7 +276,7 @@ mod tests {
         fn warn(&self) -> Warn {
             warn
         }
-        fn reaped_while_stopped(&mut self, pid: c_int) {
+        fn forget_reaped(&mut self, pid: c_int) {
             self.log.push(format!("forget {pid}"));
         }
     }
@@ -321,7 +325,7 @@ mod tests {
             assert!(script.task.is_some());
             assert_eq!(script.waits.len(), 1);
             let expected = if step == "service" {
-                vec!["wait nonblock=false", "service"]
+                vec!["wait nonblock=false", "service", "forget 10"]
             } else {
                 vec!["wait nonblock=false", "service", "reap 10 9"]
             };
