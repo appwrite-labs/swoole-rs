@@ -103,17 +103,23 @@ impl Entry {
     }
 }
 
-/// `PhpFunc`: a hooked or disabled function.
+/// `PhpFunc`: a hooked function.
 struct Hooked {
     function: Entry,
     ori_handler: zif_handler,
     ori_arg_info: *mut zend_internal_arg_info,
-    ori_fn_flags: u32,
     /// The arginfo copy installed with the handler, freed at RSHUTDOWN.
     arg_info_copy: Option<ArgInfoCopy>,
     /// The library replacement's callable (`sw_callable_create`), released
     /// (`sw_callable_free`) with the record. Never cloned: only its cache is lent.
     callable: Option<Rc<Callable>>,
+}
+
+/// A guard changes only a handler and its flags, with no allocated hook metadata.
+struct Guard {
+    function: Entry,
+    handler: zif_handler,
+    flags: u32,
 }
 
 #[derive(Default)]
@@ -125,6 +131,15 @@ struct Table {
     originals: HashMap<Box<[u8]>, (zif_handler, *mut zend_internal_arg_info)>,
     /// `child_class_entries`: classes given a parent, by name.
     children: HashMap<Box<[u8]>, ClassRef>,
+    guards: [Option<Guard>; 7],
+}
+
+impl Table {
+    fn guarded_original(&self, name: &[u8]) -> zif_handler {
+        unsafe_names()
+            .position(|guard| guard.to_bytes() == name)
+            .and_then(|index| self.guards.get(index)?.as_ref()?.handler)
+    }
 }
 
 #[expect(
@@ -194,7 +209,6 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
                 function,
                 ori_handler,
                 ori_arg_info,
-                ori_fn_flags: entry.fn_flags,
                 arg_info_copy,
                 callable: None,
             }
@@ -266,10 +280,7 @@ pub(crate) fn unsafe_function(call: &Call) -> Result<(), Bailout> {
             swr_zend_runtime_disabled
         })
     } else {
-        table()
-            .hooked
-            .as_ref()
-            .and_then(|hooked| hooked.get(name)?.ori_handler)
+        table().guarded_original(name)
     };
     if handler.is_some() {
         call.forward(handler)
@@ -278,40 +289,40 @@ pub(crate) fn unsafe_function(call: &Call) -> Result<(), Bailout> {
     }
 }
 
-/// Install guards at RINIT, before PHP starts child threads. Missing functions
-/// (including php.ini's `disable_functions`) stay absent.
-fn guard_unsafe_functions() {
-    const UNSAFE: [&CStr; 6] = [
+/// Fixed slots shared by installation, lookup and thread copies.
+fn unsafe_names() -> impl Iterator<Item = &'static CStr> {
+    const NAMES: [&CStr; 7] = [
         c"pcntl_fork",
         c"pcntl_rfork",
         c"pcntl_wait",
         c"pcntl_waitpid",
         c"pcntl_sigtimedwait",
         c"pcntl_sigwaitinfo",
+        c"http_get_last_response_headers",
     ];
     // HTTP wrapper response headers are request-global; Swoole does not
     // isolate them per coroutine.
-    const HEADERS: &CStr = c"http_get_last_response_headers";
-    for name in UNSAFE
+    NAMES
         .into_iter()
-        .chain((PHP_VERSION_ID >= 80400).then_some(HEADERS))
-    {
-        if Entry::find(name.to_bytes()).is_none() {
-            continue;
-        }
-        hook(name, raw(crate::zif_swoole_unsafe_function), None);
-        let table = table();
-        if let Some(record) = table
-            .hooked
-            .as_ref()
-            .and_then(|hooked| hooked.get(name.to_bytes()))
-        {
-            // The disabled handler returns NULL, regardless of the original return
-            // type. Keep the same call flags throughout activation and deactivation.
-            record
-                .function
-                .with(|function| function.fn_flags = ZEND_ACC_FAKE_CLOSURE);
-        }
+        .take(if PHP_VERSION_ID >= 80400 { 7 } else { 6 })
+}
+
+/// Install guards at RINIT, before PHP starts child threads. Missing functions
+/// (including php.ini's `disable_functions`) stay absent. These fixed records
+/// need no allocations in the general hook maps.
+fn guard_unsafe_functions() {
+    for (name, guard) in unsafe_names().zip(&mut table().guards) {
+        *guard = Entry::find(name.to_bytes()).map(|function| {
+            function.with(|entry| Guard {
+                function,
+                handler: std::mem::replace(
+                    &mut entry.handler,
+                    raw(crate::zif_swoole_unsafe_function),
+                ),
+                // Disabled calls return NULL regardless of the original return type.
+                flags: std::mem::replace(&mut entry.fn_flags, ZEND_ACC_FAKE_CLOSURE),
+            })
+        });
     }
 }
 
@@ -336,6 +347,16 @@ pub(crate) fn copy_to_thread() {
         return;
     }
     let table = table();
+    for (name, guard) in unsafe_names().zip(&table.guards) {
+        if guard.is_some()
+            && let Some(local) = Entry::find(name.to_bytes())
+        {
+            local.with(|entry| {
+                entry.handler = raw(crate::zif_swoole_unsafe_function);
+                entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
+            });
+        }
+    }
     let Some(hooked) = table.hooked.as_ref() else {
         return;
     };
@@ -369,10 +390,14 @@ pub(crate) fn copy_to_thread() {
 /// `rshutdown` to raise last.
 pub(crate) fn finish() {
     unsafe_functions(false);
-    let (hooked, children) = {
+    let (hooked, children, guards) = {
         let mut table = table();
         table.originals.clear();
-        (table.hooked.take(), std::mem::take(&mut table.children))
+        (
+            table.hooked.take(),
+            std::mem::take(&mut table.children),
+            std::mem::take(&mut table.guards),
+        )
     };
     let hooked = hooked.unwrap_or_default();
     // A callable destructor can invoke any guarded function. Restore all entries
@@ -381,7 +406,12 @@ pub(crate) fn finish() {
         record.function.with(|function| {
             function.handler = record.ori_handler;
             function.arg_info = record.ori_arg_info;
-            function.fn_flags = record.ori_fn_flags;
+        });
+    }
+    for guard in guards.into_iter().flatten() {
+        guard.function.with(|function| {
+            function.handler = guard.handler;
+            function.fn_flags = guard.flags;
         });
     }
     for record in hooked.into_values() {
@@ -398,10 +428,14 @@ pub(crate) fn finish() {
 /// `php_swoole_get_original_handler`: the handler before the first hook, or
 /// the internal function's current one.
 pub(crate) fn original_handler(name: &[u8]) -> zif_handler {
-    let original = table()
-        .originals
-        .get(name)
-        .and_then(|(handler, _)| *handler);
+    let original = {
+        let table = table();
+        table
+            .originals
+            .get(name)
+            .and_then(|(handler, _)| *handler)
+            .or_else(|| table.guarded_original(name))
+    };
     if original.is_some() {
         return original;
     }
