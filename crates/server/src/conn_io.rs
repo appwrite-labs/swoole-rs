@@ -91,12 +91,12 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
             && datagram
             && hybrid().dtls_read(config, *sock, fd)
         {
-            crate::connection::abort(serv, reactor, port, sock);
+            crate::connection::abort(serv, reactor, sock);
             return true;
         }
         match verify_ssl(serv, reactor, port, *sock) {
             Handshake::Error => {
-                crate::connection::abort(serv, reactor, port, sock);
+                crate::connection::abort(serv, reactor, sock);
                 return true;
             }
             Handshake::Ready if sock.read(SocketFields::is_dtls) => return true,
@@ -1032,8 +1032,10 @@ pub(crate) mod tests {
         assert!(read(live.server(), live.reactor(), event));
         assert_eq!(calls(), [Call::DtlsRead(fd)]);
         assert_eq!(reads(), [], "not read");
-        assert_eq!(live.counters().abort_count.load(SeqCst), 1);
-        assert_eq!(live.port_counters().abort_count.load(SeqCst), 1);
+        assert_eq!(live.counters().abort_count.load(SeqCst), 0);
+        assert_eq!(live.port_counters().abort_count.load(SeqCst), 0);
+        assert_eq!(live.counters().close_count.load(SeqCst), 1);
+        assert_eq!(live.port_counters().close_count.load(SeqCst), 1);
     }
 
     // tests/modules/halfclose: a read event cached across a queued close.

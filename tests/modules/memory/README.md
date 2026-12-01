@@ -51,6 +51,10 @@ nothing in the extension used the Rust ports. `fixed_pool.realloc` tests
 | --- | --- |
 | `memory/fixed_pool.cpp` `fixed_pool.alloc` | `members::tests::fixed_pool_alloc` |
 | `memory/global_memory.cpp` `global_memory.alloc` | `members::tests::global_memory_alloc` |
+| `memory/global_memory.cpp` `GlobalMemoryTest.allocations_are_zeroed_aligned_and_independent` | `members::limit_tests::allocations_are_zeroed_aligned_and_independent` |
+| `memory/global_memory.cpp` `GlobalMemoryTest.exact_page_fill_rolls_over_without_invalidating_old_allocations` | `members::limit_tests::exact_page_fill_rolls_over_without_invalidating_old_allocations` |
+| `memory/global_memory.cpp` `GlobalMemoryTest.oversized_requests_throw_without_changing_pool_state` | `members::limit_tests::oversized_requests_fail_without_changing_pool_state` |
+| `memory/global_memory.cpp` `GlobalMemoryTest.half_chunk_limit_is_inclusive` | `members::limit_tests::half_chunk_limit_is_inclusive` |
 | `memory/table.cpp` `table.create` | `table::tests::table_create` |
 | `memory/table.cpp` `table.iterator` | `table::tests::table_iterator` |
 | `memory/table.cpp` `table.iterator_2` | `table::tests::table_iterator_2` |
@@ -76,6 +80,12 @@ status.
 
 `corebase-unit` runs them; `memory-rust-asan` runs them under Rust ASan
 (`tools/cargo_asan.py --package swoole-rs-corebase`).
+
+The four `GlobalMemoryTest` ports run both shared and private storage with the
+original sizes and contents. Oversized requests return `AllocationError::InvalidSize`
+instead of throwing across a native boundary. Pool pointer/slice callers receive
+null/None and use their existing failure paths. The additional caller regression
+checks rejected arrays, multiplication overflow, deleted pools and surviving pins.
 
 The memory implementation lives in `crates/corebase/src/memory/`. Corebase owns
 pool teardown directly at the original lifecycle position; no memory host

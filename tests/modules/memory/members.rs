@@ -303,10 +303,11 @@ fn a_permanent_word_keeps_only_its_own_page() {
     assert!(crate::swr_v1_core_init());
     pool::init();
     let word = &pool::words::<AtomicU32>(1).unwrap()[0];
-    let size = crate::constants::SW_GLOBAL_MEMORY_PAGESIZE - 8;
+    let size = crate::constants::SW_GLOBAL_MEMORY_PAGESIZE / 2;
+    assert!(!pool::alloc(size).is_null());
     let block = pool::alloc(size);
     assert!(!block.is_null());
-    // A full-page block starts just after the mapping and bump-allocation headers.
+    // The second half-page block starts a fresh mapping after both headers.
     let base = block.wrapping_byte_sub(16);
     let protect = || unsafe { libc::mprotect(base, 1, libc::PROT_READ | libc::PROT_WRITE) };
     assert_eq!(protect(), 0);
@@ -428,7 +429,7 @@ fn global_memory_bump_allocates_zeroed_blocks_within_a_page() {
     let pool = GlobalMemory::new(4096, false).unwrap();
     assert!(!pool.alloc(100).unwrap().is_null());
     assert_eq!(pool.capacity(), 4096 - 112);
-    assert!(pool.alloc(4096).unwrap().is_null());
+    assert_eq!(pool.alloc(4096), Err(AllocationError::InvalidSize));
     for _ in 0..64 {
         assert!(!pool.alloc(1000).unwrap().is_null());
     }

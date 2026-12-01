@@ -3,7 +3,7 @@
 //! threads. The pipe writes are the hybrid's [`Pipe`] sends; forking, setup and
 //! teardown are in `native`.
 use core::ffi::{c_int, c_long};
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::process::methods::{swoole_get_worker_id, worker_type};
 use swoole_rs_corebase::process::worker_record::WorkerType;
@@ -82,7 +82,7 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
         }
     };
     let (kind, event) = (send.info().kind, send.info().event());
-    if event.is_some_and(ServerEvent::is_stream) {
+    let conn = if event.is_some_and(ServerEvent::is_stream) {
         let conn = serv.state().connection(fd.into(), Lookup::ByFd);
         let Some(conn) = conn.filter(|conn| conn.is_active()) else {
             let m = format_args!("dispatch[type={kind}] failed, connection#{fd} is not active");
@@ -90,11 +90,16 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
             return false;
         };
         send.set_session(conn.session_id(), low16(conn.server_fd()));
-    }
+        Some(conn)
+    } else {
+        None
+    };
     let target = worker_id(target.into());
     if event == Some(ServerEvent::RecvData)
         && let Some(worker) = serv.worker_record(target)
     {
+        // The worker counts receive attempts, including failed pipe writes, as
+        // in the final tag. Reactor/server/port delivery counts require success.
         worker.count_dispatch();
     }
     let close_owner = if event == Some(ServerEvent::Close) {
@@ -105,7 +110,34 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
         None
     };
     let session = send.info().fd;
+    let receive = conn.filter(|_| event == Some(ServerEvent::RecvData));
+    let len = send.info().len;
+    if let Some(conn) = receive
+        && len > 0
+    {
+        conn.recv_queued_bytes().fetch_add(len, SeqCst);
+    }
     let sent = hybrid().process_send(serv, Pipe::Worker(target), send);
+    if let Some(conn) = receive {
+        if sent {
+            if let Some(thread) = serv
+                .state()
+                .tables_ref()
+                .reactor_thread(usize::from(conn.reactor_id()))
+            {
+                thread.dispatch_count.set(thread.dispatch_count.get() + 1);
+            }
+            serv.counters().dispatch_count.fetch_add(1, SeqCst);
+            if let Some(gs) = serv
+                .port_of_server_fd(conn.server_fd())
+                .and_then(crate::port_config::PortConfig::counters)
+            {
+                gs.dispatch_count.fetch_add(1, SeqCst);
+            }
+        } else if len > 0 {
+            conn.recv_queued_bytes().fetch_sub(len, SeqCst);
+        }
+    }
     if sent
         && let Some(pid) = close_owner
         && let Some(conn) = serv.state().connection(session, Lookup::Verified)
@@ -226,6 +258,7 @@ pub(crate) fn end(serv: view::Server<'_>, session: c_long, flags: c_int) -> bool
         log::error_log(TRACE, SESSION_CLOSED, c"ProcessFactory::end", m);
         return false;
     }
+    conn.prevent_connect(session);
     // `Server::if_do_close_callback`: once, by whoever sets `closed`.
     let callback = state.callbacks.slot(CallbackKind::Close).is_set();
     if callback
