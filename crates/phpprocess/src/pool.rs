@@ -3,7 +3,7 @@
 use crate::{
     host::{self, Callable},
     process::set_worker_of,
-    report::{INVALID_PARAMS, OPERATION_NOT_SUPPORT, cli, fatal, notice, set_last_error},
+    report::{INVALID_PARAMS, OPERATION_NOT_SUPPORT, cli, errno, fatal, notice, set_last_error},
 };
 use process::process_pool::IpcMode;
 use process::process_pool::{Hooks, MessageFn, PoolRef, RecvData, WorkerFn};
@@ -755,20 +755,21 @@ fn listen(call: &Call) {
         call.set_bool(false);
         return;
     }
-    // `set_fd_option(0, 1)` on the listener just made, as upstream sets it before
-    // returning (the message is upstream's).
-    let set = swoole_rs_server::view::pool_ipc_listener(view).is_some_and(|listener| {
+    let configured = swoole_rs_server::view::pool_ipc_listener(view).is_some_and(|listener| {
         listener
             .socket()
             .edit(|record| record.set_fd_option_or_warn(0, 1))
     });
-    if !set {
-        let errno = i64::from(crate::report::errno());
-        call.throw(exception(), c"failed to set socket nonblock", errno);
-        call.set_bool(false);
-        return;
+    if !configured {
+        let error = errno();
+        methods::close_listener(view);
+        call.throw(
+            exception(),
+            c"failed to set socket nonblock",
+            i64::from(error),
+        );
     }
-    call.set_bool(true);
+    call.set_bool(configured);
 }
 
 fn write(call: &Call) {

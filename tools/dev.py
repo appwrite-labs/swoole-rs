@@ -227,6 +227,14 @@ def plan(args, reports):
         pytest('process-queue-diagnostic', 'tests/modules/process/test_queue_diagnostic.py', *php, *engines)
         script('process-signals', 'tests/modules/process/signals.py',
                *php, *engines, *report('process-signals'))
+        if sys.platform == 'linux':
+            script('process-failures', 'tests/modules/process/failures.py',
+                   *php_for('posix'), *engines, '--case', 'callback', '--case', 'pipe', '--case', 'listen',
+                   *report('process-failures'))
+            # Immediate rollback is a Cargo invariant beyond reference parity.
+            script('process-listener-rollback', 'tests/modules/process/failures.py',
+                   *php_for('posix'), '--engine', f'cargo={cargo}', '--case', 'flags',
+                   *report('process-listener-rollback'))
     if 'error' in modules and integrate:
         script('error-php', 'tests/modules/error/php.py', '--source', ROOT / 'target/upstream/src',
                *php, *engines, *report('error-php'))
@@ -306,6 +314,8 @@ def plan(args, reports):
         script('tls-constants', 'tests/modules/corebase/constants.py', '--source', ROOT / 'target/upstream/src',
                '--include-tls', *report('tls-constants'))
     if 'hooks' in modules:
+        pytest('hooks-unsafe-functions', 'tests/modules/hooks/test_unsafe_functions.py', *php,
+               '--engine', f'cargo={cargo}')
         script('hooks-socket-cancel', 'tests/modules/hooks/socket_cancel.py', *php_for('sockets', 'curl'),
                '--engine', f'cargo={cargo}', *report('hooks-socket-cancel'))
         script('hooks-select-handler-arrays', 'tests/modules/hooks/select_handler_arrays.py', *php,

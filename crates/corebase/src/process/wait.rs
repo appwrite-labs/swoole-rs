@@ -310,8 +310,30 @@ pub(crate) mod tests {
         assert!(child.wait().unwrap().success());
     }
 
+    // A standalone pool keeps SIGCHLD's default disposition, which sigsuspend never
+    // wakes for. The child exits only once the predicate closes its stdin.
+    fn manager_wakes_for_child_exit_without_handler() {
+        use std::process::{Command, Stdio};
+
+        let default = || unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+        assert_eq!(default(), libc::SIG_DFL);
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take();
+        // A lost wakeup terminates only this isolated test binary.
+        unsafe { libc::alarm(5) };
+        let result = crate::process::reaper::wait_manager_child(|| {
+            drop(stdin.take());
+            true
+        });
+        unsafe { libc::alarm(0) };
+        assert_eq!(result.pid.unwrap(), Some(child.id().cast_signed()));
+        assert!(child.wait().is_err(), "already reaped");
+        assert_eq!(default(), libc::SIG_DFL, "original action restored");
+    }
+
     fn waits_of_this_process_alone() {
         manager_wakes_for_pending_signal();
+        manager_wakes_for_child_exit_without_handler();
         let child = spawn(3);
         let mut status = 0;
         let waited = wait_pid(

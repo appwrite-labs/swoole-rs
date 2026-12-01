@@ -530,8 +530,8 @@ pub extern "C" fn enable_unsafe_function() {
     functions::unsafe_functions(false);
 }
 
-/// RINIT: on the main thread, a new hook table with `exit` and `putenv`
-/// replaced where built (1); elsewhere the main thread's hooks copied into
+/// RINIT: on the main thread, a new hook table with stable unsafe-function guards
+/// in thread builds, and `exit` and `putenv` replaced where built (1); elsewhere the hooks copied into
 /// this thread's function table before PHP 8.3 (0).
 #[unsafe(no_mangle)]
 pub extern "C" fn swr_v1_phpruntime_rinit() -> u8 {
@@ -564,12 +564,17 @@ pub fn original(name: &[u8]) -> zif_handler {
 
 swoole_rs_zend::handlers! {
     zif_swoole_user_func_handler => user_func_handler;
+    zif_swoole_unsafe_function => unsafe_function;
 }
 
 /// `swoole_user_func_handler`: run the function's PHP replacement (inside a
 /// coroutine) or its original handler.
 fn user_func_handler(call: &Call) {
     bailout::defer(functions::user_func(call));
+}
+
+fn unsafe_function(call: &Call) {
+    bailout::defer(functions::unsafe_function(call));
 }
 
 #[cfg(test)]

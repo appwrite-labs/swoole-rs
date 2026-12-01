@@ -401,6 +401,11 @@ pub(crate) fn after_response(mut ctx: Ctx) {
     let state = ctx.state();
     if state.after_response {
         state.after_response = false;
+        // Response objects can outlive their server during PHP teardown. A
+        // restored enclosing Process worker does not keep that server alive.
+        if state.private_data != swoole_rs_corebase::swr_v1_core_server() {
+            return;
+        }
         // Set only by `before_request`, on a server-bound context.
         crate::server::release_request(server(state));
     }
