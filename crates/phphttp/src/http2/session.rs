@@ -246,7 +246,7 @@ impl Pool {
     }
 
     /// [`Self::take`], logging a refusal as `what`.
-    fn charge(&self, more: usize, what: &str) -> bool {
+    pub(super) fn charge(&self, more: usize, what: &str) -> bool {
         self.spare.take(more, |more| self.budget.charge(more, what))
     }
 
@@ -259,7 +259,7 @@ impl Pool {
     }
 
     /// The session's own charge goes with it.
-    fn refund(&self, less: usize) {
+    pub(super) fn refund(&self, less: usize) {
         self.budget.refund(less);
     }
 }
@@ -529,7 +529,7 @@ impl SessionState {
         Self {
             fd,
             writer: (default_ctx.ctx().get(super::Field::CoSocket) != 0)
-                .then(super::writer::Writer::new),
+                .then(|| super::writer::Writer::new(budget.clone())),
             streams: Cell::default(),
             inflater: Decoder::new(MAX_DECODED_STRING),
             field: Cell::default(),
