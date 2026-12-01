@@ -1,5 +1,5 @@
 //! Directory-index markup and filtering.
-use crate::{c_text, encoded_url_bytes, static_meta::append_parts};
+use crate::{c_text, encoded_url, static_meta::append_parts};
 
 fn html_escape(text: &[u8]) -> Vec<u8> {
     text.iter()
@@ -42,7 +42,7 @@ pub(crate) fn index_page<'a>(
         if entry == b"." || path == b"/" && entry == b".." {
             continue;
         }
-        let segment: Vec<u8> = encoded_url_bytes(entry).collect();
+        let segment = encoded_url(entry);
         append(&[
             b"\t\t<li><a href=\"",
             shown,
