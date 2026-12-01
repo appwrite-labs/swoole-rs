@@ -459,11 +459,14 @@ pub(crate) fn shutdown(ctx: &ReactorContext<'_>) -> Option<()> {
         }
     }
     each_connection(state, |conn| {
+        if !owns(i64::from(conn.fd()), reactors, id) {
+            return;
+        }
         let Some(sock) = conn.socket() else {
             return;
         };
         let reading = !conn.peer_closed() && !sock.read(SocketFields::has_left_reactor);
-        if reading && owns(i64::from(conn.fd()), reactors, id) {
+        if reading {
             reactor.interest(sock, swoole_rs_corebase::reactor::Interest::RemoveRead);
         }
     });
