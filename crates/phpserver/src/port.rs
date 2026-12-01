@@ -394,13 +394,36 @@ fn get_socket(call: &Call) {
     socket(port, call);
 }
 
-/// `\Swoole\Server\Helper::checkOptions($settings)` when the library is
-/// enabled, then the merge into `$this->setting`.
+/// Our own options, which the library's option tables (upstream's) don't list:
+/// `checkOptions` would warn that each is unsupported.
+const OURS: &[&[u8]] = &[b"connection_max_memory"];
+
+/// The settings `checkOptions` checks: `settings` without [`OURS`], when it has any.
+fn library_options(settings: &Value) -> Option<swoole_rs_zend::OwnedArray> {
+    let table = settings.array()?;
+    OURS.iter().any(|name| table.find(name).is_some()).then(|| {
+        let mut known = swoole_rs_zend::OwnedArray::default();
+        let mut entries = table.entries();
+        while let Some((key, value)) = entries.next_keyed() {
+            match key {
+                swoole_rs_zend::Key::Name(name) if OURS.contains(&name) => {}
+                swoole_rs_zend::Key::Name(name) => known.insert(name, value.copy()),
+                swoole_rs_zend::Key::Index(index) => known.insert_index(index, value.copy()),
+            }
+        }
+        known
+    })
+}
+
+/// `\Swoole\Server\Helper::checkOptions($settings)` (without [`OURS`]) when the
+/// library is enabled, then the merge into `$this->setting`.
 fn finish(call: &Call, settings: &Value) -> Result<(), bailout::Bailout> {
     if swoole_rs_phpswoole::enable_library() {
         let method = Owned::string(ZString::new(br"\Swoole\Server\Helper::checkOptions"));
         let result = Owned::default();
-        let status = swoole_rs_zend::Zvals::with([settings], |args| {
+        let known = library_options(settings);
+        let checked: &Value = known.as_deref().map_or(settings, |known| known);
+        let status = swoole_rs_zend::Zvals::with([checked], |args| {
             swoole_rs_zend::host::user_call(&method, args, &result)
         })?;
         if status != 0 {
