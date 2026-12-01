@@ -1798,7 +1798,7 @@ fn request_header(stream: &Stream, name: &[u8], value: &[u8]) -> bool {
     match kind {
         HeaderKind::Cookie => {
             // Its `$cookie` entries and joined copy, before either is made.
-            let more = super::session::cookie_footprint(value);
+            let more = super::session::cookie_footprint(value, crate::parse::input_nesting_level());
             if !stream.charge(more, "HTTP/2 cookie") {
                 return false;
             }

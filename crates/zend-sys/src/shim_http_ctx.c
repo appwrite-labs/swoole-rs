@@ -29,6 +29,11 @@ zend_long swr_zend_http_max_input_vars(void) {
     return PG(max_input_vars);
 }
 
+/* globals: read the active PHP thread's PG setting. */
+zend_long swr_zend_http_max_input_nesting_level(void) {
+    return PG(max_input_nesting_level);
+}
+
 /* globals: register the temporary path in the request's SG upload table. */
 void swr_zend_http_upload(zval *tmpfiles, struct iovec file) {
     swr_zend_http_uploads_rinit();

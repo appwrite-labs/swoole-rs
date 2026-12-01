@@ -33,13 +33,46 @@ pub(crate) const STREAM_FOOTPRINT: usize =
 /// What a decoded header field costs beyond its name and value: the strings'
 /// headers and its array bucket, as PHP holds them.
 pub(crate) const FIELD_OVERHEAD: usize = 80;
+/// What one array a bracketed input name nests costs, conservatively: a
+/// `zend_array` (56 bytes) and its first allocation, a hashed table of 8 buckets
+/// (8 × 32 bytes of buckets and 16 × 4 of hash slots), larger than a packed one.
+pub(crate) const NESTED_ARRAY_FOOTPRINT: usize = 384;
+
 /// What a Cookie field holds beyond the charge every field makes (its name, value
-/// and one entry): an entry per `;`-separated pair in `$cookie` (whose keys and
-/// values together are at most the value's bytes), and the value again, with its
-/// `; `, in the joined `$header['cookie']`.
-pub(crate) fn cookie_footprint(value: &[u8]) -> usize {
-    let pairs = value.split(|&byte| byte == b';').count();
-    pairs * FIELD_OVERHEAD + value.len() + 2
+/// and one entry): per `;`-separated pair in `$cookie`, an entry and the arrays its
+/// bracketed name nests, at most `max_nesting` (whose keys and values together are
+/// at most the value's bytes), and the value again, with its `; `, in the joined
+/// `$header['cookie']`.
+pub(crate) fn cookie_footprint(value: &[u8], max_nesting: usize) -> usize {
+    let pairs: usize = value
+        .split(|&byte| byte == b';')
+        .map(|pair| FIELD_OVERHEAD + nested_arrays(pair, max_nesting) * NESTED_ARRAY_FOOTPRINT)
+        .sum();
+    pairs + value.len() + 2
+}
+
+/// The arrays `php_register_variable_ex` makes for a cookie pair's name: one per
+/// `[...]` closed in a row after a non-empty base name, at most `max` (past it,
+/// PHP drops the variable).
+fn nested_arrays(pair: &[u8], max: usize) -> usize {
+    let name = pair.split(|&byte| byte == b'=').next().unwrap_or_default();
+    let name = name.trim_ascii_start();
+    let Some(open) = name.iter().position(|&byte| byte == b'[') else {
+        return 0;
+    };
+    let (base, mut rest) = name.split_at(open);
+    if base.is_empty() {
+        return 0;
+    }
+    let mut levels = 0;
+    while levels < max
+        && rest.first() == Some(&b'[')
+        && let Some(close) = rest.iter().position(|&byte| byte == b']')
+    {
+        levels += 1;
+        rest = rest.get(close + 1..).unwrap_or_default();
+    }
+    levels
 }
 
 /// What a stream charges ahead of its growth, so a request's header fields take
@@ -658,11 +691,43 @@ mod tests {
     fn a_cookie_is_charged_at_its_expanded_size() {
         let cookie = b"a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8";
         assert_eq!(
-            cookie_footprint(cookie),
+            cookie_footprint(cookie, 64),
             8 * FIELD_OVERHEAD + cookie.len() + 2,
             "eight entries and the joined copy"
         );
-        assert_eq!(cookie_footprint(b"a=1"), FIELD_OVERHEAD + 3 + 2, "one pair");
+        assert_eq!(
+            cookie_footprint(b"a=1", 64),
+            FIELD_OVERHEAD + 3 + 2,
+            "one pair"
+        );
+    }
+
+    /// A bracketed cookie name is charged an array per level it nests, up to the
+    /// nesting level, past which PHP builds nothing deeper.
+    #[test]
+    fn a_cookie_is_charged_for_the_arrays_its_name_nests() {
+        let cookie = b"a[b][c][d]=1";
+        let flat = FIELD_OVERHEAD + cookie.len() + 2;
+        assert_eq!(
+            cookie_footprint(cookie, 64),
+            flat + 3 * NESTED_ARRAY_FOOTPRINT
+        );
+        assert_eq!(
+            cookie_footprint(cookie, 2),
+            flat + 2 * NESTED_ARRAY_FOOTPRINT,
+            "capped"
+        );
+        assert_eq!(cookie_footprint(cookie, 0), flat, "nests nothing");
+        for (name, levels) in [
+            (&b" x[1]=v"[..], 1),
+            (b"[a]=v", 0),
+            (b"a[b=v", 0),
+            (b"a[b]c[d]=v", 1),
+            (b"a[]=v", 1),
+            (b"a=[b][c]", 0),
+        ] {
+            assert_eq!(nested_arrays(name, 64), levels, "{}", name.escape_ascii());
+        }
     }
 
     #[test]

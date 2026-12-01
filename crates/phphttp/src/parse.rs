@@ -490,6 +490,15 @@ unsafe extern "C" {
     /// `PG(max_input_vars)`: one INI value of this thread's PHP is read.
     #[link_name = "swr_zend_http_max_input_vars"]
     safe fn max_input_vars() -> i64;
+    /// `PG(max_input_nesting_level)`: one INI value of this thread's PHP is read.
+    #[link_name = "swr_zend_http_max_input_nesting_level"]
+    safe fn max_input_nesting_level() -> i64;
+}
+
+/// How deep `php_register_variable_ex` nests a bracketed name before it drops the
+/// variable: this thread's `max_input_nesting_level` (none when it is negative).
+pub(crate) fn input_nesting_level() -> usize {
+    usize::try_from(max_input_nesting_level()).unwrap_or(0)
 }
 
 unsafe extern "C" {
