@@ -402,6 +402,9 @@ mod tests {
         let (mut sock, mut pipe) = (SocketRecord::with_fd(-1, 0), SocketRecord::new());
         sock.kernel_nobufs = true;
         pipe.kernel_nobufs = true;
+        // The worker record keeps this pointer, so the test reads and writes the pipe
+        // through it too: a direct write would invalidate the record's (#6005).
+        let pipe: *mut SocketRecord = &raw mut pipe;
         let mut connections: [ConnectionRecord; 4] = Default::default();
         let owned = swoole_rs_corebase::reactor::OwnedSocket::new(Box::new(sock));
         crate::Connection::from(&connections[3]).hold_socket(owned);
@@ -424,7 +427,7 @@ mod tests {
             swoole_rs_corebase::process::worker_record::Worker::from(&workers[3]).set_pipes(
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
-                (&raw mut pipe).cast(),
+                pipe.cast(),
             );
         }
         let mut server = crate::TestServer::new();
@@ -452,7 +455,11 @@ mod tests {
         );
         assert!(has_kernel_nobufs_error(serv, 7), "the socket's flag");
         assert!(!has_kernel_nobufs_error(serv, 7), "taken");
-        assert!(pipe.kernel_nobufs, "base mode leaves the pipe");
+        // SAFETY: the pipe record above, live for the test.
+        assert!(
+            unsafe { (*pipe).fields.kernel_nobufs },
+            "base mode leaves the pipe"
+        );
 
         session(serv).edit(|s| s.kernel_nobufs = true);
         server.config_mut().mode_ = Mode::Process;
@@ -465,7 +472,8 @@ mod tests {
         );
         let conn = serv.state().connection(3, Lookup::ByFd).unwrap();
         conn.free_socket(|| {});
-        pipe.kernel_nobufs = true;
+        // SAFETY: as above.
+        unsafe { (*pipe).fields.kernel_nobufs = true };
         assert!(
             has_kernel_nobufs_error(serv, 7),
             "process mode never needs the client socket"
