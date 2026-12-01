@@ -74,10 +74,12 @@ case 'flags':
         $failed = $error->getMessage() === 'failed to set socket nonblock' && $error->getCode() === 5;
     } finally {
         putenv('SWR_TEST_FAIL_FCNTL');
-        unset($pool);
     }
     check($failed, 'descriptor setup must report EIO as an exception');
-    check(!file_exists($path), 'failed descriptor setup must still clean up the listener');
+    check(!file_exists($path), 'failed descriptor setup must immediately clean up the listener');
+    check($pool->listen('unix:' . $path), 'descriptor setup failure must allow a successful retry');
+    unset($pool);
+    check(!file_exists($path), 'destroy must clean up the retried listener');
     break;
 
 default:

@@ -43,7 +43,8 @@ The existing lifecycle test preserves a child callback's deferred error.
 The Linux `process-failures` gate (`failures.py`/`failures.php`) runs real PHP callback replacement,
 pipe-construction failure/retry under a temporary descriptor limit, Unix listen
 failure/retry and double-listen checks. It also injects an `F_GETFL` failure
-on a listening socket and checks the exception and eventual Unix path cleanup.
+on a listening socket and checks the exception, immediate Unix path cleanup and
+successful retry on the same pool. The gate loads POSIX when PHP builds it as a module.
 
 `pool_owners.rs` checks reentrant bus ownership and IPC visibility across processes.
 The IPC regression places the pool record in shared memory and uses a pipe to make

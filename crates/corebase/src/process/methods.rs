@@ -256,6 +256,12 @@ fn listen(
     .unwrap_or(false)
 }
 
+/// Roll back a listener whose descriptor configuration failed.
+pub fn close_listener(pool: PoolRef<'_>) {
+    pool.record()
+        .with_ipc(|ipc| crate::process::pool::close_listener(ipc, drop));
+}
+
 /// `ProcessPool::response(data, length)`: append to the stream connection's reply.
 /// False, setting `SW_ERROR_INVALID_PARAMS`, when there is no connection to answer.
 #[must_use]

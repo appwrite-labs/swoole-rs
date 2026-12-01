@@ -759,10 +759,12 @@ fn listen(call: &Call) {
             .edit(|record| record.set_fd_option_or_warn(0, 1))
     });
     if !configured {
+        let error = errno();
+        methods::close_listener(view);
         call.throw(
             exception(),
             c"failed to set socket nonblock",
-            i64::from(errno()),
+            i64::from(error),
         );
     }
     call.set_bool(configured);

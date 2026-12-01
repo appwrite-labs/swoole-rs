@@ -747,15 +747,22 @@ pub fn pool_ipc_new(listener: bool) -> *mut PoolIpc {
 /// Free the state, which the caller takes back from the handle [`pool_ipc_new`]
 /// leaked; `close` frees the listener. Only a Unix listener's address names a
 /// socket file to unlink; a TCP host is never a file owned by the pool.
-pub fn pool_ipc_free(ipc: PoolIpc, close: impl FnOnce(Connection)) {
-    if let Some(stream) = ipc.stream
-        && let Some(listener) = stream.listener
+pub fn pool_ipc_free(mut ipc: PoolIpc, close: impl FnOnce(Connection)) {
+    close_listener(&mut ipc, close);
+}
+
+/// Remove a listener and its address, keeping the pool available for another listen.
+pub(crate) fn close_listener(ipc: &mut PoolIpc, close: impl FnOnce(Connection)) {
+    if let Some(stream) = ipc.stream.as_mut()
+        && let Some(listener) = stream.listener.take()
     {
         if stream.port.is_none()
-            && let Some(file) = &stream.file
+            && let Some(file) = stream.file.as_ref()
         {
             _ = crate::sys::unlink(file);
         }
+        stream.file = None;
+        stream.port = None;
         close(listener);
     }
 }

@@ -618,19 +618,21 @@ class Lanes(unittest.TestCase):
                                                    'action': 'SCMP_ACT_ALLOW'})
         self.assertFalse([rule for rule in profile['syscalls'][:-1] if any('io_uring' in n for n in rule['names'])])
 
-    def test_linux_consumer_hooks_load_curl_once_unless_compiled_in(self):
-        for explicit, compiled_in, expected in [([], '', 1), (['curl'], '', 1), ([], 'Core\ncurl\n', 0)]:
-            args = SimpleNamespace(lane='integrate', module=['phpcollections', 'base64', 'phphelpers'], all_modules=False,
+    def test_linux_gates_load_dependencies_once_unless_compiled_in(self):
+        for explicit, compiled_in, expected in [([], '', 1), (['curl', 'posix'], '', 1),
+                                                 ([], 'Core\ncurl\nposix\n', 0)]:
+            args = SimpleNamespace(lane='integrate', module=['phpcollections', 'base64', 'phphelpers', 'process'], all_modules=False,
                                    php='php', php_extension=explicit, jobs=2, test=None, case=None,
                                    benchmark=False, compare=False, fix_halfclose=False)
             with patch.object(dev.sys, 'platform', 'linux'), patch.object(dev.shutil, 'which', return_value='/php'), \
                     patch.object(dev.subprocess, 'run', return_value=SimpleNamespace(stdout=compiled_in)):
                 commands = dict(dev.plan(args, ROOT / 'target/reports/collections'))
-            for phase in ['phpcollections-runtime',
-                          'base64-consumers-upstream', 'base64-consumers-cargo', 'phphelpers-module']:
+            for phase, dependency in [('phpcollections-runtime', 'curl'),
+                                      ('base64-consumers-upstream', 'curl'), ('base64-consumers-cargo', 'curl'),
+                                      ('phphelpers-module', 'curl'), ('process-failures', 'posix')]:
                 loaded = [commands[phase][i+1] for i, argument in enumerate(commands[phase])
                           if argument == '--php-extension']
-                self.assertEqual(loaded.count('curl'), expected)
+                self.assertEqual(loaded.count(dependency), expected)
 
     def test_process_failures_load_posix_once_unless_compiled_in(self):
         for explicit, compiled_in, expected in [([], '', 1), (['posix'], '', 1), ([], 'Core\nposix\n', 0)]:
