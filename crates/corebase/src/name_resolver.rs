@@ -1,13 +1,9 @@
-//! Upstream's `SwooleG.name_resolvers`: the resolvers `swoole_name_resolver_lookup` asks
-//! in turn before the system lookup, and `NameResolver::Context`, a lookup's state.
-//! The list is process-wide, as `SwooleG` is; `SwooleG = {}` clears it.
+//! Upstream's `SwooleTG.name_resolvers`: each thread's resolvers, asked in turn
+//! before the system lookup, and `NameResolver::Context`, a lookup's state.
+use crate::CellExt;
 use core::any::Any;
 use core::ffi::{c_int, c_void};
-use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use std::{cell::Cell, rc::Rc};
 
 /// `NameResolver::Context`. Native code only holds a pointer to one.
 #[derive(Default)]
@@ -132,27 +128,21 @@ pub type Resolve = fn(
 ) -> bool;
 
 /// `NameResolver::owner`: a reference that keeps `private_data` alive for a lookup that
-/// listed the resolver, even if it is removed meanwhile; none skips it (another thread's).
+/// listed the resolver, even if it is removed meanwhile; none skips it.
 pub type Hold = fn(private_data: *mut c_void) -> Option<Box<dyn Any>>;
 
 /// `NameResolver::Type`'s `TYPE_PHP`.
 pub const TYPE_PHP: c_int = 1;
 
-/// `NameResolver`; `private_data` is an exposed address, so the list is `Send`.
+/// `NameResolver`; callbacks and their state belong to the registering thread.
 #[derive(Clone, Copy)]
 struct Resolver {
     resolve: Resolve,
     hold: Option<Hold>,
-    private_data: usize,
+    private_data: *mut c_void,
     kind: c_int,
     /// Its place in the list: ids rise along it, and are never reused.
     id: i64,
-}
-
-impl Resolver {
-    fn private_data(self) -> *mut c_void {
-        core::ptr::with_exposed_provenance_mut(self.private_data)
-    }
 }
 
 /// The resolvers, and the ids the next prepended and appended ones take.
@@ -162,14 +152,26 @@ struct List {
     back: i64,
 }
 
-static RESOLVERS: Mutex<List> = Mutex::new(List {
-    entries: Vec::new(),
-    front: 0,
-    back: 1,
-});
+impl Default for List {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            front: 0,
+            back: 1,
+        }
+    }
+}
 
-fn resolvers() -> MutexGuard<'static, List> {
-    RESOLVERS.lock().unwrap_or_else(PoisonError::into_inner)
+thread_local! {
+    static RESOLVERS: Cell<List> = const { Cell::new(List {
+        entries: Vec::new(), front: 0, back: 1,
+    }) };
+}
+
+// Only list edits and snapshots run here; owner retention and callbacks run
+// after the list is restored, so no reference into thread state crosses a yield.
+fn resolvers<R>(f: impl FnOnce(&mut List) -> R) -> R {
+    RESOLVERS.with(|list| list.with_taken(f))
 }
 
 /// `swoole_name_resolver_add({resolve, private_data, kind, owner}, append)`.
@@ -180,39 +182,45 @@ pub fn swr_v1_core_name_resolver_add(
     kind: c_int,
     append: bool,
 ) {
-    let mut list = resolvers();
-    let id = if append { list.back } else { list.front };
-    let resolver = Resolver {
-        resolve,
-        hold,
-        private_data: private_data.expose_provenance(),
-        kind,
-        id,
-    };
-    if append {
-        list.back += 1;
-        list.entries.push(resolver);
-    } else {
-        list.front -= 1;
-        list.entries.insert(0, resolver);
-    }
+    resolvers(|list| {
+        let id = if append { list.back } else { list.front };
+        let resolver = Resolver {
+            resolve,
+            hold,
+            private_data,
+            kind,
+            id,
+        };
+        if append {
+            list.back += 1;
+            list.entries.push(resolver);
+        } else {
+            list.front -= 1;
+            list.entries.insert(0, resolver);
+        }
+    });
 }
 
 /// Removes the first resolver `same(private_data, kind)` accepts and returns its
-/// `private_data`, or null if none did. `same` runs under the list's lock.
+/// `private_data`, or null if none did. `same` runs while borrowing this thread's list.
 pub fn swr_v1_core_name_resolver_remove(
     mut same: impl FnMut(*mut c_void, c_int) -> bool,
 ) -> *mut c_void {
-    let mut list = resolvers();
-    let found = (list.entries.iter()).position(|r| same(r.private_data(), r.kind));
-    let removed = found.map(|index| list.entries.remove(index));
-    drop(list);
-    removed.map_or(core::ptr::null_mut(), Resolver::private_data)
+    resolvers(|list| {
+        let found = list
+            .entries
+            .iter()
+            .position(|r| same(r.private_data, r.kind));
+        found.map_or(core::ptr::null_mut(), |index| {
+            list.entries.remove(index).private_data
+        })
+    })
 }
 
-/// `SwooleG = {}`'s effect on the list.
+/// Thread teardown clears its registry. Keep IDs unique across clears so a
+/// suspended context never mistakes a new registration for its old resolver.
 pub(crate) fn swr_v1_core_name_resolver_clear() {
-    resolvers().entries.clear();
+    resolvers(|list| list.entries.clear());
 }
 
 /// Asks each resolver in turn; true once one answers (into `out`) or marks the context
@@ -223,7 +231,7 @@ pub(crate) fn swr_v1_core_name_resolver_clear() {
 /// A resolver's code may add or remove resolvers, so the lookup asks those listed when
 /// it began, as upstream's copy of the list does: one added meanwhile is not asked, and
 /// one removed meanwhile still is, its [`Hold`] keeping it alive until the lookup ends
-/// (or its context's state, if it is the context's resolver). The lock is released
+/// (or its context's state, if it is the context's resolver). The list borrow ends
 /// before any call; resolvers return rather than unwind (a PHP bailout is deferred).
 pub fn swr_v1_core_name_resolver_resolve(
     name: &[u8],
@@ -231,14 +239,14 @@ pub fn swr_v1_core_name_resolver_resolve(
     out: &mut Vec<u8>,
 ) -> bool {
     context.begin_lookup(name);
-    let list = resolvers();
-    let mut listed: Vec<(Resolver, Option<Box<dyn Any>>)> = (list.entries.iter())
+    let snapshot = resolvers(|list| list.entries.clone());
+    let mut listed: Vec<(Resolver, Option<Box<dyn Any>>)> = snapshot
+        .into_iter()
         .filter_map(|r| match r.hold {
-            Some(hold) => Some((*r, Some(hold(r.private_data())?))),
-            None => Some((*r, None)),
+            Some(hold) => Some((r, Some(hold(r.private_data)?))),
+            None => Some((r, None)),
         })
         .collect();
-    drop(list);
     let kept = context.kept(|kept| listed.iter().any(|(r, _)| r.id == kept));
     // Forgetting may run a destructor, which may use the list.
     if context.resume(kept) {
@@ -249,7 +257,7 @@ pub fn swr_v1_core_name_resolver_resolve(
             continue;
         }
         let answered =
-            (resolver.resolve)(resolver.private_data(), held.as_deref(), name, context, out);
+            (resolver.resolve)(resolver.private_data, held.as_deref(), name, context, out);
         context.asked(resolver.id, held);
         if answered || context.is_final {
             return true;
@@ -261,6 +269,7 @@ pub fn swr_v1_core_name_resolver_resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     fn answer(
         private_data: *mut c_void,
@@ -329,6 +338,161 @@ mod tests {
         let mut out = Vec::new();
         let found = swr_v1_core_name_resolver_resolve(name.as_bytes(), &mut context, &mut out);
         (found, out)
+    }
+
+    #[test]
+    fn registrations_and_thread_cleanup_are_isolated() {
+        use std::sync::Barrier;
+        swr_v1_core_name_resolver_clear();
+        swr_v1_core_name_resolver_add(
+            answer,
+            None,
+            c"127.0.0.10".as_ptr().cast_mut().cast(),
+            2,
+            true,
+        );
+        let ready = Barrier::new(2);
+        let done = Barrier::new(2);
+        let (before, during, after, parent_during) = std::thread::scope(|scope| {
+            let child = scope.spawn(|| {
+                let before = lookup("name1");
+                swr_v1_core_name_resolver_add(
+                    answer,
+                    None,
+                    c"127.0.0.11".as_ptr().cast_mut().cast(),
+                    2,
+                    true,
+                );
+                ready.wait();
+                let during = lookup("name1");
+                crate::lifecycle::swoole_thread_clean(false);
+                let after = lookup("name1");
+                done.wait();
+                (before, during, after)
+            });
+            ready.wait();
+            let parent_during = lookup("name1");
+            done.wait();
+            let (before, during, after) = child.join().unwrap();
+            (before, during, after, parent_during)
+        });
+        let parent_after = lookup("name1");
+        swr_v1_core_name_resolver_clear();
+        assert_eq!(
+            before,
+            (false, Vec::new()),
+            "a new thread inherits no resolver"
+        );
+        assert_eq!(during, (true, b"127.0.0.11".to_vec()));
+        assert_eq!(
+            after,
+            (false, Vec::new()),
+            "thread teardown clears its list"
+        );
+        assert_eq!(parent_during, (true, b"127.0.0.10".to_vec()));
+        assert_eq!(parent_after, (true, b"127.0.0.10".to_vec()));
+    }
+
+    #[test]
+    fn snapshot_and_context_keep_removed_owners_until_reset_or_drop() {
+        struct Owner(Rc<Cell<usize>>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+                // Owner destructors may reenter the registry.
+                swr_v1_core_name_resolver_clear();
+            }
+        }
+        thread_local! {
+            static KEPT: RefCell<Option<Rc<Owner>>> = const { RefCell::new(None) };
+        }
+        fn hold(_: *mut c_void) -> Option<Box<dyn Any>> {
+            KEPT.with_borrow(|owner| {
+                owner
+                    .clone()
+                    .map(|owner| -> Box<dyn Any> { Box::new(owner) })
+            })
+        }
+        fn resolve(
+            _: *mut c_void,
+            held: Option<&dyn Any>,
+            _: &[u8],
+            context: &mut NameResolverContext,
+            out: &mut Vec<u8>,
+        ) -> bool {
+            swr_v1_core_name_resolver_remove(|_, kind| kind == 9);
+            drop(KEPT.take());
+            let owner = held.unwrap().downcast_ref::<Rc<Owner>>().unwrap();
+            assert!(Rc::strong_count(owner) >= 1);
+            context.exhausted = true;
+            out.extend_from_slice(b"127.0.0.9");
+            true
+        }
+        let dropped = Rc::new(Cell::new(0));
+        for reset in [true, false] {
+            let owner = Rc::new(Owner(Rc::clone(&dropped)));
+            let weak = Rc::downgrade(&owner);
+            KEPT.set(Some(owner));
+            swr_v1_core_name_resolver_add(resolve, Some(hold), core::ptr::null_mut(), 9, true);
+            let mut context = NameResolverContext::default();
+            let mut out = Vec::new();
+            assert!(swr_v1_core_name_resolver_resolve(
+                b"name",
+                &mut context,
+                &mut out
+            ));
+            assert_eq!(out, b"127.0.0.9");
+            assert!(
+                weak.upgrade().is_some(),
+                "removed owner survives the callback"
+            );
+            if reset {
+                out.clear();
+                assert!(!swr_v1_core_name_resolver_resolve(
+                    b"name",
+                    &mut context,
+                    &mut out
+                ));
+                assert!(
+                    weak.upgrade().is_none(),
+                    "the next lookup releases the removed owner"
+                );
+                assert!(context.resolver.is_none() && !context.exhausted);
+            }
+            drop(context);
+            assert!(
+                weak.upgrade().is_none(),
+                "dropping a lookup releases its owner"
+            );
+        }
+        assert_eq!(dropped.get(), 2, "each owner released exactly once");
+    }
+
+    #[test]
+    fn family_change_resets_exhausted_resolver_state() {
+        swr_v1_core_name_resolver_add(once, None, core::ptr::null_mut(), 6, true);
+        let mut context = NameResolverContext {
+            options: ResolverOptions::Owned(libc::AF_INET, false),
+            ..NameResolverContext::default()
+        };
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            context.options.set_kind(family);
+            let mut out = Vec::new();
+            assert!(swr_v1_core_name_resolver_resolve(
+                b"name",
+                &mut context,
+                &mut out
+            ));
+            assert_eq!(out, b"127.0.0.9");
+            out.clear();
+            assert!(swr_v1_core_name_resolver_resolve(
+                b"name",
+                &mut context,
+                &mut out
+            ));
+            assert!(out.is_empty() && context.is_final && context.exhausted);
+        }
+        swr_v1_core_name_resolver_clear();
     }
 
     #[test]

@@ -13,6 +13,15 @@ native-TU gates.
 
 ## Registered gates
 
+The `name_resolver` unit tests cover per-thread registration and lookup, cleanup
+through `swoole_thread_clean`, and retained callback ownership across removal,
+context reset and drop. The isolation test fails on the former process-wide list
+because a new thread resolves through its parent's registration. Context tests
+also cover family changes and exhausted resolvers. Existing original
+`swoole_function/name_resolver_contract.phpt`, `name_resolver_lifetime.phpt`, and
+`swoole_thread/name_resolver.phpt` exercise the PHP contract, coroutine suspension,
+and ZTS request teardown without changing their assertions.
+
 - `constants.py --source PINNED --output R` (`corebase-constants`): compares 327
   core/error identifiers and defaults against the clean pin in Apple and non-Apple
   configuration branches. Those the C headers export compare by C++ type, size,

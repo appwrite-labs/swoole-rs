@@ -166,6 +166,7 @@ pub fn swoole_thread_init(main_thread: bool) {
 
 /// `void swoole_thread_clean(bool main_thread)`.
 pub fn swoole_thread_clean(_main_thread: bool) {
+    crate::swr_v1_core_name_resolver_clear();
     if with(|thread| !thread.timer.get().is_null()) {
         crate::timer::swoole_timer_free();
     }
@@ -193,7 +194,6 @@ pub fn swoole_clean() {
     crate::process::methods::logger_delete();
     pool::delete();
     crate::config_state::reset();
-    crate::swr_v1_core_name_resolver_clear();
     crate::swr_v1_core_reset();
 }
 
