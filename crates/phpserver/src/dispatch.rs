@@ -182,7 +182,7 @@ pub(crate) fn use_zend_strings(server: view::Server<'_>) {
 }
 
 /// onWorkerStart's preparation: a task worker without coroutines unhooks the
-/// runtime (not in thread mode), and the worker's bus allocates Zend strings.
+/// runtime, and process workers' buses allocate Zend strings.
 fn prepare_worker(server: view::Server<'_>) {
     let config = server.config();
     let worker_type = crate::server::worker_type();
@@ -202,7 +202,9 @@ fn prepare_worker(server: view::Server<'_>) {
         // Worker startup continues after disabling hooks, as in php_swoole_server_onWorkerStart.
         let _unhooked = swoole_rs_phpruntime::php_coroutine_disable_hook();
     }
-    server.set_bus_allocator(true, swoole_rs_phpswoole::zend_string_allocator());
+    if config.mode_ != Mode::Thread {
+        server.set_bus_allocator(true, swoole_rs_phpswoole::zend_string_allocator());
+    }
 }
 
 /// The running server's object, held as a callback's first argument.
@@ -1052,8 +1054,15 @@ fn on_dispatch(
 pub(crate) struct Length;
 
 impl swoole_rs_phpswoole::length::PackageLength for Length {
-    fn callable(owner: std::rc::Rc<dyn Any>) -> Option<Callable> {
-        crate::port::length_callable(&*owner)
+    fn callable(owner: Option<std::rc::Rc<dyn Any>>) -> Option<Callable> {
+        let callable = owner.and_then(|owner| crate::port::length_callable(&*owner));
+        if callable.is_none() {
+            crate::server::fatal(
+                E_WARNING,
+                c"package_length_func is not registered in the current thread",
+            );
+        }
+        callable
     }
 
     fn length(callable: &callable::Callable, bytes: &[u8]) -> Option<usize> {

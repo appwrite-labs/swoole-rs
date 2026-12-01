@@ -1,5 +1,16 @@
 # Hooks
 
+Thread builds install stable unsafe-function handlers before workers start and
+change only their atomic disable flag. Builds without Swoole threads retain the
+existing function-table switching and hook storage.
+
+`test_unsafe_functions.py` checks the unsafe-function guards across repeated
+coroutine runs: warnings and NULL returns while active, original argument
+validation between runs, throwing warning handlers, and functions removed by
+PHP's `disable_functions`. `unsafe_function_threads.php` runs under TSan with a
+worker compiling calls while the main thread repeatedly activates its coroutine
+runtime. The original `swoole_thread/server` PHPTs also exercise this overlap.
+
 The process-pool fixture calls corebase's `swoole_system_random` directly, with
 the original range and draw timing; its C++ export is gone.
 

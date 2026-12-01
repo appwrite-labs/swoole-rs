@@ -10,8 +10,9 @@ use swoole_rs_clients::framing_recv::default_length_func;
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::constants::SW_IPC_BUFFER_SIZE;
 use swoole_rs_corebase::tls::{self as tls, Text, Value};
+use swoole_rs_phpswoole::{php_swoole_parse_to_size, setting_ok};
 use swoole_rs_zend::host::callable::Callable;
-use swoole_rs_zend::{Array, E_ERROR, Owned, Value as Zval, ZString, bailout};
+use swoole_rs_zend::{Array, E_ERROR, Owned, Value as Zval, ZString};
 
 /// `SW_INPUT_BUFFER_SIZE`.
 const INPUT_BUFFER_SIZE: i64 = swoole_rs_corebase::constants::SW_INPUT_BUFFER_SIZE as i64;
@@ -55,7 +56,7 @@ struct Options<'a>(&'a Array);
 
 impl Options<'_> {
     fn get(&self, key: &str) -> Option<&Zval> {
-        self.0.get(key.as_bytes())
+        setting_ok().then(|| self.0.get(key.as_bytes())).flatten()
     }
 
     fn truthy(&self, key: &str) -> Option<bool> {
@@ -63,36 +64,20 @@ impl Options<'_> {
     }
 
     fn long(&self, key: &str) -> Option<i64> {
-        self.get(key).map(Zval::long)
+        self.get(key)
+            .and_then(Zval::applied_long)
+            .filter(|_| setting_ok())
     }
 
     /// `zend::String(value)`.
     fn string(&self, key: &str) -> Option<ZString> {
-        self.get(key).map(Zval::string)
+        self.get(key).map(Zval::string).filter(|_| setting_ok())
     }
 
     /// `php_swoole_parse_to_size`.
     fn size(&self, key: &str) -> Option<i64> {
-        self.get(key).map(parse_to_size)
+        self.get(key).and_then(php_swoole_parse_to_size)
     }
-}
-
-/// `php_swoole_parse_to_size(value)`.
-fn parse_to_size(value: &Zval) -> i64 {
-    let Some(string) = value.str() else {
-        return value.long();
-    };
-    // Upstream reports the failure and still applies what Zend parsed.
-    string.parse_quantity().unwrap_or_else(|(size, error)| {
-        let text = c_text(string.bytes());
-        let reason = c_text(error.bytes());
-        report(
-            ErrorKind::Fatal,
-            E_ERROR,
-            &format!("failed to parse '{text}' to size, Error: {reason}"),
-        );
-        size
-    })
 }
 
 /// What `%s` prints of `bytes`: up to the first NUL.
@@ -219,10 +204,13 @@ pub(crate) fn apply(cli: Cli<'_>, settings: &Array) -> Option<bool> {
     let max_length = options
         .size("package_max_length")
         .unwrap_or(INPUT_BUFFER_SIZE);
+    if !setting_ok() {
+        return Some(false);
+    }
     let max = u32::try_from(clamp(max_length, 0, u32::MAX.into())).unwrap_or(0);
     edit(cli, |record| record.protocol.package_max_length = max);
     buffers(cli, &options);
-    if bailout::pending() {
+    if !setting_ok() {
         return Some(false);
     }
     let bind_port = options
@@ -239,6 +227,9 @@ pub(crate) fn apply(cli: Cli<'_>, settings: &Array) -> Option<bool> {
         ]
         .concat();
         swoole_rs_phpswoole::invalid_setting(&native::c_text(&message));
+        return Some(false);
+    }
+    if !setting_ok() {
         return Some(false);
     }
     if options.truthy("open_tcp_nodelay").unwrap_or(true)
@@ -260,28 +251,38 @@ pub(crate) fn apply(cli: Cli<'_>, settings: &Array) -> Option<bool> {
     if let Some(owner) = cli.get().tls_context().cloned() {
         apply_ssl(&owner, settings);
     }
-    Some(true)
+    Some(setting_ok())
 }
 
 /// The SOCKS5 or HTTP proxy options: false when the port is missing.
 fn proxies(cli: Cli<'_>, options: &Options) -> bool {
     if let Some(host) = options.string("socks5_host") {
         let Some(port) = options.long("socks5_port") else {
-            warn(ErrorKind::Fatal, "socks5_port should not be null");
+            if setting_ok() {
+                warn(ErrorKind::Fatal, "socks5_port should not be null");
+            }
             return false;
         };
         let user = options.string("socks5_username");
         let password = options.string("socks5_password");
+        if !setting_ok() {
+            return false;
+        }
         proxy(cli, false, &host, port, user.as_ref(), password.as_ref());
     } else if let Some(host) = options.string("http_proxy_host") {
         let Some(port) = options.long("http_proxy_port") else {
-            warn(ErrorKind::Fatal, "http_proxy_port should not be null");
+            if setting_ok() {
+                warn(ErrorKind::Fatal, "http_proxy_port should not be null");
+            }
             return false;
         };
         let user = options
             .string("http_proxy_username")
             .or_else(|| options.string("http_proxy_user"));
         let password = options.string("http_proxy_password");
+        if !setting_ok() {
+            return false;
+        }
         proxy(cli, true, &host, port, user.as_ref(), password.as_ref());
     }
     true
@@ -359,6 +360,9 @@ pub(crate) fn apply_ssl(context: &tls::TlsContext, settings: &Array) {
         owner.set_value(Value::VerifyDepth(u8::try_from(depth).unwrap_or(u8::MAX)));
     }
     text(&mut owner, "ssl_ciphers", Text::Ciphers);
+    if !setting_ok() {
+        return;
+    }
     match tls::has_files(context) {
         (true, false) => report(ErrorKind::Fatal, E_ERROR, "ssl require key file"),
         (false, true) => report(ErrorKind::Fatal, E_ERROR, "ssl require cert file"),

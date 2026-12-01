@@ -413,6 +413,8 @@ pub(crate) fn start_master_thread(serv: view::Server<'_>, reactor: Reactor) -> b
     }
     if mode == Mode::Process {
         hybrid().step(serv, Step::ManagerBarrier);
+    } else if mode == Mode::Thread {
+        hybrid().step(serv, Step::StartManagerThread);
     }
     state.callbacks.call_server(ServerSlot::Start, serv);
     if swoole_rs_corebase::process::pool::bailout_pending() {
@@ -970,8 +972,11 @@ mod tests {
         );
         assert_eq!(
             master(Mode::Thread),
-            (true, steps(&[TimerReinit, MasterTimer, EventWait])),
-            "no barriers"
+            (
+                true,
+                steps(&[TimerReinit, MasterTimer, StartManagerThread, EventWait])
+            ),
+            "the manager starts after the master timer"
         );
         assert_eq!(
             live.counters().master_pid.load(Relaxed),
@@ -985,6 +990,11 @@ mod tests {
             master(Mode::Base),
             (false, steps(&[TimerReinit, MasterTimer, EventFree])),
             "the event loop freed"
+        );
+        assert_eq!(
+            master(Mode::Thread),
+            (false, steps(&[TimerReinit, MasterTimer, EventFree])),
+            "a failed master setup must not start the manager"
         );
         fail(None);
         assert_eq!(swoole_rs_corebase::thread_id(), 0, "single thread is 0");

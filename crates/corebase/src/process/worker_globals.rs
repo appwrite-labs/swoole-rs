@@ -95,6 +95,24 @@ pub unsafe fn set_current_worker(worker: *mut WorkerRecord) {
     with_globals(|globals| globals.worker.store(worker, Relaxed));
 }
 
+/// Run a nested worker loop, restoring the calling worker before its pool can
+/// be destroyed. The lent record stays live for the whole call, including unwind.
+pub fn with_worker<R>(
+    worker: crate::process::worker_record::Worker<'_>,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Restore(*mut WorkerRecord);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            with_globals(|globals| globals.worker.store(self.0, Relaxed));
+        }
+    }
+    let _guard_worker = Restore(with_globals(|globals| {
+        globals.worker.swap(worker.raw(), Relaxed)
+    }));
+    run()
+}
+
 /// Apply the randomized worker grace. A failed draw subtracts one, as in the native request limit.
 pub fn worker_global_max_requests(
     max_request: u32,
