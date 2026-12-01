@@ -374,7 +374,9 @@ fn complete_with<'a>(
     const TOKEN: usize = size_of::<usize>();
     let held = pending.len();
     let (prefix, room) = events.split_at_mut_checked(held)?;
-    prefix.copy_from_slice(pending);
+    if held != 0 {
+        prefix.copy_from_slice(pending);
+    }
     let count = loop {
         match read(room) {
             Some(0) => {
@@ -389,7 +391,9 @@ fn complete_with<'a>(
     };
     let (tokens, rest) = events.get(..count)?.as_chunks::<TOKEN>();
     pending.clear();
-    pending.extend_from_slice(rest);
+    if !rest.is_empty() {
+        pending.extend_from_slice(rest);
+    }
     // Borrow only the caller's read buffer, so the reactor-state borrow ends
     // before callbacks run, without allocating or copying a completion batch.
     Some(tokens)
