@@ -227,7 +227,7 @@ def plan(args, reports):
                *php, *engines, *report('process-signals'))
         if sys.platform == 'linux':
             script('process-failures', 'tests/modules/process/failures.py',
-                   *php, *engines, *report('process-failures'))
+                   *php_for('posix'), *engines, *report('process-failures'))
     if 'error' in modules and integrate:
         script('error-php', 'tests/modules/error/php.py', '--source', ROOT / 'target/upstream/src',
                *php, *engines, *report('error-php'))
