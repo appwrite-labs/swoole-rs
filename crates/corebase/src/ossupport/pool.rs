@@ -358,6 +358,7 @@ impl Pool {
 /// Read completed tokens, keeping a trailing fragment for the next readiness event.
 /// EOF and permanent errors fail; interruption retries and a drained nonblocking
 /// pipe succeeds without completing anything.
+#[inline(always)]
 pub fn complete<'a>(
     fd: c_int,
     pending: &mut Vec<u8>,
@@ -366,6 +367,7 @@ pub fn complete<'a>(
     complete_with(pending, events, |bytes| crate::sys::read(fd, bytes))
 }
 
+#[inline(always)]
 fn complete_with<'a>(
     pending: &mut Vec<u8>,
     events: &'a mut [u8],

@@ -91,6 +91,7 @@ impl HeapEvent {
 
     /// Hands the copy to the reactor thread that owns its pipe, or frees it if the
     /// write fails.
+    #[inline(always)]
     fn send(self) -> bool {
         static SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
         // A token may need several writes. Serialize their fragments and the
