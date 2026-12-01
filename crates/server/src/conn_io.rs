@@ -431,7 +431,10 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
             del_id(timer);
             sock.edit(SocketFields::take_send_timer);
         } else if let Some(port) = port {
-            delay_held(Some(timer), port.max_idle_time.get().c_cast::<c_long>());
+            delay_held(
+                Some(timer),
+                (port.max_idle_time.get() * 1000.0).c_cast::<c_long>(),
+            );
         }
     }
     if !conn.peer_closed() && !removed && empty {

@@ -209,6 +209,9 @@ fn on_close(reactor: Running<'_>, event: &mut Event) -> bool {
 /// `ReactorProcess_onTimeout`: close the connections idle past the heartbeat, or
 /// tell their worker.
 pub(crate) fn heartbeat(serv: view::Server<'_>, reactor: Reactor) {
+    if reactor.handle().wait_exit() {
+        return;
+    }
     let now = swoole_rs_corebase::microtime();
     crate::reactor_thread::each_connection_on_reactor(
         serv.state(),
@@ -217,7 +220,7 @@ pub(crate) fn heartbeat(serv: view::Server<'_>, reactor: Reactor) {
             if serv.healthy(now, conn) {
                 return;
             }
-            if !crate::connection::begin_idle_close(serv, reactor, conn) {
+            if !crate::connection::begin_idle_close(serv, reactor, conn, Some(conn.session_id())) {
                 return;
             }
             peer_close(

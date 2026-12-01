@@ -175,6 +175,19 @@ Original PHPT coverage is run unchanged through `corpus/upstream/run.py`:
 heartbeat_true,heartbeat_with_base,connection_iterator_offset_exists,
 sendto_invalid_server_socket}.phpt`.
 
+### Send cleanup and heartbeat delivery
+
+- `heartbeat_close.rs` ports v6.3.0 `ConnectionState.delayed_heartbeat_close_rechecks_activity_and_protection`:
+  a one-second idle limit, activity refreshed after the candidate, protection toggled before delivery,
+  and exactly one notification after unprotect. It also checks owner mismatch, reactor shutdown and retired sessions.
+- `queued_send.rs` exercises failed queued sendfile cleanup with an owned file truncated after enqueue and
+  data behind it: transport closure discards the data and removes the file. A blocked 1.25-second send timer
+  starts and rearms at 1250 ms, then disappears once output drains.
+- `send_waiters.rs` runs the production waiter drain with cancellation making no callback or queue change:
+  every waiter is attempted once, and a bailout stops draining without retaining a queue borrow.
+- The unchanged `swoole_server/bug_6196`, `send_after_peer_close`, heartbeat and sendfile PHPTs run through
+  the official upstream runner on the built extension.
+
 ### Accepted socket ownership
 
 The final v6.3.0 `core-tests/src/server/connection_state.cpp` handoff cases run as

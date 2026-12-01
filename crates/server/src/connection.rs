@@ -470,18 +470,28 @@ pub(crate) fn idle_timeout(serv: view::Server<'_>, reactor: Reactor, conn: Conne
     let active = conn
         .socket()
         .map_or_default(|s| s.read(|s| s.active_within(now, idle * 1000.0)));
-    if !active && begin_idle_close(serv, reactor, conn) {
+    if !active && begin_idle_close(serv, reactor, conn, None) {
         reactor.trigger_close(&mut conn.event(0, 0));
     }
 }
 
 /// Detach an expired (or over-budget) stream and signal EOF before dispatching its close
-/// notification.
+/// notification. A queued heartbeat rechecks its original generation, owner and
+/// current activity under the same slot lock as `protect()`, before publishing close.
 pub(crate) fn begin_idle_close(
     serv: view::Server<'_>,
     reactor: Reactor,
     conn: Connection<'_>,
+    heartbeat_session: Option<c_long>,
 ) -> bool {
+    let guard = conn.hold_slot();
+    if let Some(session) = heartbeat_session
+        && (!conn.current_session(session)
+            || u16::from(conn.reactor_id()) != reactor.handle().id()
+            || serv.healthy(swoole_rs_corebase::microtime(), conn))
+    {
+        return false;
+    }
     let Some(socket) = conn.socket() else {
         return false;
     };
@@ -499,6 +509,10 @@ pub(crate) fn begin_idle_close(
         || (conn.ssl() && !conn.ssl_ready())
         || socket.read(SocketFields::tls_handshaking)
     {
+        // Publish the close before releasing the lock shared with protect().
+        conn.set_close_force(true);
+        // Physical cleanup can call back into the server and reacquire this slot.
+        drop(guard);
         crate::conn_io::close_connection(serv, reactor, Some(socket));
         return false;
     }
