@@ -9,8 +9,8 @@ pub trait PackageLength {
     /// The callable `owner` names: `owner` itself, as a client and a coroutine
     /// socket keep theirs.
     #[must_use]
-    fn callable(owner: Rc<dyn Any>) -> Option<Rc<Callable>> {
-        owner.downcast().ok()
+    fn callable(owner: Option<Rc<dyn Any>>) -> Option<Rc<Callable>> {
+        owner?.downcast().ok()
     }
 
     /// The packet length `callable` returns for `bytes` so far (0: not yet
@@ -28,7 +28,7 @@ pub fn length<L: PackageLength>(
     owner: Option<Rc<dyn Any>>,
     packet: &mut PacketLength,
 ) -> Option<usize> {
-    let callable = L::callable(owner?)?;
+    let callable = L::callable(owner)?;
     let length = L::length(&callable, packet.bytes());
     // A callback may replace its own last stored reference.
     drop(callable);
