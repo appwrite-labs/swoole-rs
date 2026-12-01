@@ -129,8 +129,6 @@ pub(crate) trait Connection {
     fn parse_multipart(&mut self) -> bool;
     /// The client a log names: `conn->session_id`, `port->host`, `port->port`.
     fn client(&mut self) -> (i64, String, i64);
-    /// When this read arrived (`conn->last_recv_time`), in seconds.
-    fn now(&mut self) -> f64;
     /// The port's `http_header_timeout` (#5931), or 0 for none.
     fn header_timeout(&mut self) -> f64;
 }
@@ -391,7 +389,7 @@ fn head(n: &mut impl Connection) -> Option<Step> {
         }
         return Some(incomplete(n, Step::Receive));
     }
-    if !n.request().header_parsed && late(n) {
+    if !n.request().header_parsed && late(n, false) {
         // The whole head must arrive in time, the read that completes it too.
         log(n, Log::HeadTimeout);
         return Some(Step::Close);
@@ -435,24 +433,18 @@ fn head(n: &mut impl Connection) -> Option<Step> {
 /// A request head still incomplete after a read: `then`, or a close once it is
 /// [`late`]. Its first incomplete read starts the clock.
 fn incomplete(n: &mut impl Connection, then: Step) -> Step {
-    if n.request().head_since().is_none() {
-        let now = n.now();
-        n.request().start_head(now);
-    } else if late(n) {
+    if late(n, true) {
         log(n, Log::HeadTimeout);
         return Step::Close;
     }
     then
 }
 
-/// Whether this read comes longer than `http_header_timeout` after the head's first
-/// incomplete read (#5931); a head that arrived whole has none.
-fn late(n: &mut impl Connection) -> bool {
-    let Some(since) = n.request().head_since() else {
-        return false;
-    };
+/// Whether the head, still `incomplete` or not, has taken longer than
+/// `http_header_timeout` since its first incomplete read (#5931).
+fn late(n: &mut impl Connection, incomplete: bool) -> bool {
     let timeout = n.header_timeout();
-    timeout > 0.0 && n.now() - since > timeout
+    n.request().head_late(timeout, incomplete)
 }
 
 fn preface(n: &mut impl Connection) -> Step {
@@ -658,8 +650,7 @@ pub(crate) mod tests {
         urls: Vec<Vec<u8>>,
         effects: Vec<Effect>,
         sent: Vec<Reply>,
-        /// The read's time and `http_header_timeout`.
-        now: f64,
+        /// `http_header_timeout`.
         header_timeout: f64,
     }
 
@@ -687,7 +678,6 @@ pub(crate) mod tests {
             urls: Vec::new(),
             effects: Vec::new(),
             sent: Vec::new(),
-            now: 100.0,
             header_timeout: 5.0,
         }
     }
@@ -838,9 +828,6 @@ pub(crate) mod tests {
         fn client(&mut self) -> (i64, String, i64) {
             (7, "127.0.0.1".to_owned(), 9501)
         }
-        fn now(&mut self) -> f64 {
-            self.now
-        }
         fn header_timeout(&mut self) -> f64 {
             self.header_timeout
         }
@@ -921,45 +908,46 @@ pub(crate) mod tests {
 
     #[test]
     fn a_trickled_head_closes_past_the_header_timeout() {
-        // A request line, then a header that never ends: each read is one more byte.
+        use std::thread::sleep;
+        use std::time::Duration;
+        let past = || sleep(Duration::from_millis(300));
+        // A request line, then a header that never ends: each read is one more byte,
+        // the first at once and the second past the 0.2 s timeout.
         for (head, more, timeout, closes) in [
-            (&b"GET / HTTP/1.1\r\nHost: x\r\nX"[..], b"xy", 5.0, true),
-            (b"GET / HT", b"TP", 5.0, true),
+            (&b"GET / HTTP/1.1\r\nHost: x\r\nX"[..], b"xy", 0.2, true),
+            (b"GET / HT", b"TP", 0.2, true),
             (b"GET / HTTP/1.1\r\nX", b"xy", 0.0, false),
         ] {
             let mut f = fake(&[head]);
             f.header_timeout = timeout;
             run(Readable::Http, &mut f);
-            for (now, byte) in [104.0, 105.5].into_iter().zip(more) {
-                f.now = now;
-                f.incoming.insert(0, vec![*byte]);
-                run(Readable::Http, &mut f);
-                if now < 105.0 {
-                    assert!(!f.effects.contains(&Effect::Close), "within the timeout");
-                }
-            }
+            f.incoming.insert(0, vec![more[0]]);
+            run(Readable::Http, &mut f);
+            assert!(!f.effects.contains(&Effect::Close), "within the timeout");
+            past();
+            f.incoming.insert(0, vec![more[1]]);
+            run(Readable::Http, &mut f);
             assert_eq!(f.effects.contains(&Effect::Close), closes, "{head:?}");
             assert!(f.dispatched.is_empty(), "nothing dispatched");
         }
         let logs = logged();
         assert!(
             logs.iter()
-                .any(|(_, _, m)| m.contains("http_header_timeout(5)")),
+                .any(|(_, _, m)| m.contains("http_header_timeout(0.2)")),
             "{logs:?}"
         );
         // A head completed on a later read is dispatched in time, and closed past it.
-        for (now, dispatched) in [(104.0, 1), (105.5, 0)] {
+        for late in [false, true] {
             let mut f = fake(&[b"GET / HTTP/1.1\r\n"]);
+            f.header_timeout = 0.2;
             run(Readable::Http, &mut f);
-            f.now = now;
+            if late {
+                past();
+            }
             f.incoming.insert(0, b"\r\n".to_vec());
             run(Readable::Http, &mut f);
-            assert_eq!(f.dispatched.len(), dispatched, "at {now}");
-            assert_eq!(
-                f.effects.contains(&Effect::Close),
-                dispatched == 0,
-                "at {now}"
-            );
+            assert_eq!(f.dispatched.len(), usize::from(!late), "late: {late}");
+            assert_eq!(f.effects.contains(&Effect::Close), late, "late: {late}");
         }
     }
 

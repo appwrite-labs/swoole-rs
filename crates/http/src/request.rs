@@ -194,15 +194,17 @@ impl HttpRequest {
                 .map_or(0, |form| form.footprint(Some(body)))
     }
 
-    /// When the head's first incomplete read arrived (#5931), if one has.
-    #[must_use]
-    pub fn head_since(&self) -> Option<f64> {
-        (self.head_since != 0.0).then_some(self.head_since)
-    }
-
-    /// Starts the head's clock at `now`, the time of its first incomplete read.
-    pub fn start_head(&mut self, now: f64) {
-        self.head_since = now;
+    /// Whether more than `timeout` seconds (0 for none) have passed since the head's
+    /// first incomplete read (#5931). A read that leaves the head `incomplete` starts
+    /// the clock if none runs; a head that arrived whole has none.
+    pub fn head_late(&mut self, timeout: f64, incomplete: bool) -> bool {
+        if self.head_since == 0.0 {
+            if incomplete {
+                self.head_since = swoole_rs_corebase::microtime();
+            }
+            return false;
+        }
+        timeout > 0.0 && swoole_rs_corebase::microtime() - self.head_since > timeout
     }
 
     /// `memset(&method, 0, offsetof(HttpRequest, form_data_))`: the form stays.
