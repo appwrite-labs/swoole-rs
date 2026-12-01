@@ -950,6 +950,53 @@ mod tests {
             "pending bytes count"
         );
 
+        // What a worker holds for the connection (its HTTP/2 streams) counts too, and
+        // a worker's charge counts the bytes pending in workers.
+        let a = Accepted::new();
+        a.sock().edit(|s| s.direct_send = false);
+        let budget = swoole_rs_corebase::buffer::Budget::new(14);
+        a.live.port().connection_max_memory.set(14);
+        a.conn().recv_queued_bytes().store(4, Relaxed);
+        let session = a.conn().session_id();
+        assert!(
+            !a.conn().charge_worker(session, budget, 11),
+            "4 pending + 11 is over 14"
+        );
+        assert!(
+            a.conn().charge_worker(session, budget, 6),
+            "4 pending + 6 fits"
+        );
+        assert_eq!(a.conn().pending_bytes(), 10);
+        assert_eq!(a.send(ServerEvent::SendData, 1, b"four"), SW_OK, "10 + 4");
+        assert_eq!(
+            a.send(ServerEvent::SendData, 1, b"!"),
+            SW_ERR,
+            "the worker's charge counts"
+        );
+        a.conn().refund_worker(session, 6);
+        assert_eq!(a.conn().pending_bytes(), 4, "refunded");
+        a.conn().refund_worker(session, 6);
+        assert_eq!(a.conn().pending_bytes(), 4, "never below what was charged");
+
+        // The connection closed and an accept gave its slot to the next session: a
+        // worker still holding the first session's charge changes nothing of it.
+        let conn = a.conn();
+        assert!(conn.charge_worker(session, budget, 6));
+        conn.recv_queued_bytes().store(0, Relaxed);
+        conn.open_session(session + 1);
+        assert_eq!(conn.pending_bytes(), 0, "the successor holds nothing");
+        assert!(conn.charge_worker(session + 1, budget, 3));
+        conn.refund_worker(session, 6);
+        assert!(
+            !conn.charge_worker(session, budget, 1),
+            "a stale charge fails"
+        );
+        assert_eq!(
+            conn.pending_bytes(),
+            3,
+            "the stale refund and charge left the successor's count"
+        );
+
         let a = Accepted::new();
         a.sock().edit(|s| s.direct_send = false);
         let request = swoole_rs_http::request_new();
@@ -1082,6 +1129,24 @@ mod tests {
         a.sock().edit(SocketFields::return_recv);
         assert_eq!(held(), 4, "and nothing once the read is done with it");
         drop(recv);
+    }
+
+    /// A view kept past its server's run (not the process's running server) reads
+    /// no connection, so a worker's refund at that point touches nothing.
+    #[test]
+    fn a_view_past_its_servers_run_reads_no_connection() {
+        let a = Accepted::new();
+        let serv = a.serv();
+        assert!(serv.verified(1).is_some(), "the session's slot is there");
+        assert!(
+            !serv.running(),
+            "but this is not the process's running server"
+        );
+        let fd = a.conn().fd();
+        assert!(
+            serv.session_at_while_running(fd, 1).is_none(),
+            "so nothing of it is read"
+        );
     }
 
     #[test]

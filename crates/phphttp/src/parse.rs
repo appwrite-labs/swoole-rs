@@ -476,7 +476,7 @@ fn treat_data(arg: c_int, text: Copied, array: Option<Separated<'_>>) {
         within = swr_zend_http_treat_data(arg, text, array);
     }));
     if !within {
-        let limit = max_input_vars();
+        let limit = limits().0;
         log::warning(
             c"swoole_php_treat_data",
             format_args!(
@@ -487,9 +487,23 @@ fn treat_data(arg: c_int, text: Copied, array: Option<Separated<'_>>) {
 }
 
 unsafe extern "C" {
-    /// `PG(max_input_vars)`: one INI value of this thread's PHP is read.
-    #[link_name = "swr_zend_http_max_input_vars"]
-    safe fn max_input_vars() -> i64;
+    /// `PG(max_input_vars)` and `PG(max_input_nesting_level)`: two INI values of
+    /// this thread's PHP are read.
+    #[link_name = "swr_zend_http_input_limits"]
+    safe fn input_limits(vars: &mut i64, nesting: &mut i64);
+}
+
+/// This thread's `PG(max_input_vars)` and `PG(max_input_nesting_level)`.
+fn limits() -> (i64, i64) {
+    let (mut vars, mut nesting) = (0, 0);
+    input_limits(&mut vars, &mut nesting);
+    (vars, nesting)
+}
+
+/// How deep `php_register_variable_ex` nests a bracketed name before it drops the
+/// variable: this thread's `max_input_nesting_level` (none when it is negative).
+pub(crate) fn input_nesting_level() -> usize {
+    usize::try_from(limits().1).unwrap_or(0)
 }
 
 unsafe extern "C" {
@@ -1026,7 +1040,7 @@ fn part_header_value(
 ) -> bool {
     let func = c"multipart_body_on_header_value";
     // Hash collision attack
-    let max_input_vars = max_input_vars();
+    let max_input_vars = limits().0;
     if i64::from(state.parse.input_var_num) > max_input_vars {
         host::notice(&format!(
             "Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini"

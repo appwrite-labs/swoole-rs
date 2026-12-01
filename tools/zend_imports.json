@@ -58,7 +58,7 @@
   "crates/phphttp/src/context.rs:swr_zend_http_try_release_objects": "shim_http_ctx.c: swr_zend_try encloses request/response destruction.",
   "crates/phphttp/src/parse.rs:php_register_variable_safe": "parse.rs multipart_data: contain_with encloses request-variable insertion and nesting warnings.",
   "crates/phphttp/src/parse.rs:swr_bytes_estrndup": "shim_bytes.c: copies bytes with estrndup; allocator contract in docs/zend.md#memory_limit.",
-  "crates/phphttp/src/parse.rs:swr_zend_http_max_input_vars": "shim_http_ctx.c: reads PG(max_input_vars).",
+  "crates/phphttp/src/parse.rs:swr_zend_http_input_limits": "shim_http_ctx.c: reads PG(max_input_vars) and PG(max_input_nesting_level).",
   "crates/phphttp/src/parse.rs:swr_zend_http_treat_data": "parse.rs treat_data: contain_with encloses input filtering and variable registration.",
   "crates/phphttp/src/parse.rs:swr_zend_http_upload": "shim_http_ctx.c: inserts retained path strings into the fresh upload list, not user objects.",
   "crates/phphttp/src/parse.rs:swr_zend_treat_string": "Caller encloses the SAPI treat_data call in contain_with: phphttp parse.rs treat_string or phpstdext text.rs parse_str.",

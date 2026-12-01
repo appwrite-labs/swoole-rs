@@ -46,6 +46,35 @@ impl BoundedBytes {
         Ok(())
     }
 
+    /// [`Self::append`], where a growth of the allocation first asks `admits` for the
+    /// bytes it adds: a connection's memory budget (#5704).
+    /// # Errors
+    /// `Some(limit)` past the limit, `None` when `admits` refused the growth; either
+    /// way the buffer is unchanged.
+    pub fn append_admitted(
+        &mut self,
+        chunk: &[u8],
+        admits: impl FnOnce(usize) -> bool,
+    ) -> Result<(), Option<usize>> {
+        let len = self.bytes.len();
+        if chunk.len() > self.limit - len {
+            return Err(Some(self.limit));
+        }
+        let grown = self.capacity_for(len + chunk.len());
+        if grown > self.bytes.capacity() && !admits(grown - self.bytes.capacity()) {
+            return Err(None);
+        }
+        self.reserve_to(len + chunk.len());
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// The allocation's size.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     /// Lend an initialized prefix, retaining the storage for subsequent writes.
     /// # Errors
     /// Returns the configured limit when the prefix would exceed it.
@@ -66,14 +95,20 @@ impl BoundedBytes {
         self.bytes
     }
 
+    /// The allocation holding `needed` bytes grows to: doubling, at least `needed`,
+    /// at most the limit; unchanged when it already holds them.
+    fn capacity_for(&self, needed: usize) -> usize {
+        let capacity = self.bytes.capacity();
+        if needed > capacity {
+            capacity.saturating_mul(2).max(needed).min(self.limit)
+        } else {
+            capacity
+        }
+    }
+
     fn reserve_to(&mut self, needed: usize) {
-        if needed > self.bytes.capacity() {
-            let capacity = self
-                .bytes
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(self.limit);
+        let capacity = self.capacity_for(needed);
+        if capacity > self.bytes.capacity() {
             self.bytes.reserve_exact(capacity - self.bytes.len());
         }
     }
@@ -394,6 +429,35 @@ mod tests {
             let queue = unsafe { Box::from_raw(self.0) };
             assert!(!queue.holds_token());
         }
+    }
+
+    #[test]
+    fn a_bounded_append_asks_before_it_grows() {
+        let mut bytes = BoundedBytes::new(100, 8);
+        let mut asked = Vec::new();
+        let mut admit = |grow: usize| {
+            asked.push(grow);
+            grow <= 8
+        };
+        assert_eq!(bytes.append_admitted(b"abcd", &mut admit), Ok(()), "fits");
+        assert_eq!(
+            bytes.append_admitted(b"efghij", &mut admit),
+            Ok(()),
+            "doubles by 8"
+        );
+        assert_eq!(bytes.capacity(), 16);
+        assert_eq!(
+            bytes.append_admitted(&[b'x'; 20], &mut admit),
+            Err(None),
+            "doubling to 32 refused"
+        );
+        assert_eq!(asked, [8, 16], "asked only to grow, for what it adds");
+        assert_eq!((bytes.as_ref(), bytes.capacity()), (&b"abcdefghij"[..], 16));
+        assert_eq!(
+            bytes.append_admitted(&[b'x'; 91], |_| true),
+            Err(Some(100)),
+            "past the limit"
+        );
     }
 
     #[test]

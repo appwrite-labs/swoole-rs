@@ -1088,16 +1088,29 @@ pub(crate) fn on_receive(
     request: &mut RecvData<'_>,
 ) -> bool {
     let session_id = request.info().fd;
-    let session = SessionState::find(session_id).unwrap_or_else(|| {
+    let session = if let Some(session) = SessionState::find(session_id) {
+        session
+    } else {
         let default_ctx = Ctx::server_context(view, session_id);
         let max_body_size = swoole_rs_server::server_methods::package_max_length(view, conn.fd());
-        super::session::session_new(
+        let made = super::session::session_new(
             session_id,
             default_ctx,
             max_body_size,
             Box::new(|ctx: Ctx<'_>, _: Ctx<'_>| crate::http2_request(ctx)),
-        )
-    });
+        );
+        match made {
+            Ok(session) => session,
+            // Past the connection's memory budget: it is told why, and goes.
+            Err(default_ctx) => {
+                let ctx = default_ctx.ctx();
+                let calm = swoole_rs_http2::error_code::ENHANCE_YOUR_CALM;
+                _ = send(ctx, &goaway_frame(0, calm, b"memory budget"));
+                close(ctx);
+                return false;
+            }
+        }
+    };
     let zdata = swoole_rs_phpserver::php_swoole_get_recv_data(view, request);
     let data = zdata.bytes().unwrap_or_default();
     // The session stays alive until its frame is handled.
@@ -1269,7 +1282,20 @@ fn headers(
         return false;
     };
     let mut remaining = Ok(swoole_rs_http2::max_headers());
-    if new_stream && session.stream_count() > session.local(MAX_CONCURRENT_STREAMS) as usize {
+    if new_stream && stream.is_none() {
+        // Past the connection's memory budget, nothing of the stream was made. Its
+        // header block still decodes through END_HEADERS, for the HPACK table.
+        session.refuse_stream(stream_id);
+        if !reset(
+            session.default_ctx(),
+            stream_id,
+            swoole_rs_http2::error_code::REFUSED_STREAM,
+        ) {
+            close(session.default_ctx());
+            return false;
+        }
+    } else if new_stream && session.stream_count() > session.local(MAX_CONCURRENT_STREAMS) as usize
+    {
         // Decode refused streams through END_HEADERS to preserve the connection's HPACK table.
         remaining = Err(swoole_rs_http2::error_code::REFUSED_STREAM);
     } else if let Some(stream) = &stream
@@ -1311,6 +1337,7 @@ fn header_block(
         return true;
     }
     session.header_stream_id.set(0);
+    session.end_header_block();
     let Some(stream) = stream else {
         // Even after reset, indexing in this block affects subsequent streams.
         return true;
@@ -1580,12 +1607,26 @@ fn data(session: &Session, stream_id: u32, flags: u32, payload: &[u8]) -> bool {
     let Some(body) = unpadded(flags, payload) else {
         return abort_session(session, PROTOCOL_ERROR, b"invalid DATA padding");
     };
-    if !body.is_empty() && ctx.data_append(body, session.max_body_size).is_err() {
-        if !send_413(session, &stream) {
-            close(ctx);
-            return false;
+    if !body.is_empty() {
+        let charge = |more| stream.charge(more, "HTTP/2 request body");
+        match ctx.data_append(body, session.max_body_size, charge) {
+            Ok(()) => {}
+            Err(Some(_)) => {
+                if !send_413(session, &stream) {
+                    close(ctx);
+                    return false;
+                }
+                return reset_stream(session, &stream, swoole_rs_http2::error_code::NO_ERROR);
+            }
+            // Past the connection's memory budget.
+            Err(None) => {
+                return reset_stream(
+                    session,
+                    &stream,
+                    swoole_rs_http2::error_code::ENHANCE_YOUR_CALM,
+                );
+            }
         }
-        return reset_stream(session, &stream, swoole_rs_http2::error_code::NO_ERROR);
     }
     if !replenish(ctx, stream_id, &stream.local_window_size, initial) {
         return false;
@@ -1655,6 +1696,7 @@ fn parse_header(
         // new request, which cannot reuse a closed stream identifier.
         if stream.is_none()
             && stream_id <= session.last_stream_id.get()
+            && !session.refused(stream_id)
             && step.header.is_some_and(|(name, _)| name.starts_with(b":"))
         {
             break false;
@@ -1663,9 +1705,8 @@ fn parse_header(
             && let Some((name, value)) = step.header
             && let Ok(count) = session.remaining_headers.get()
         {
-            const ENHANCE_YOUR_CALM: u32 = 11;
             let remaining = if count == 0 {
-                Err(ENHANCE_YOUR_CALM)
+                Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
             } else if name.is_empty()
                 || (name.eq_ignore_ascii_case(b"te") && !value.eq_ignore_ascii_case(b"trailers"))
                 || (trailers && !valid_trailer(name, value))
@@ -1680,19 +1721,27 @@ fn parse_header(
                     break false;
                 }
                 Err(swoole_rs_http2::error_code::NO_ERROR)
-            } else {
-                if trailers {
-                    crate::parse::edit(
-                        &mut stream.ctx().state().request,
-                        crate::parse::Property::Trailer,
-                        |array| {
-                            array.merge(name, swoole_rs_zend::Owned::string(ZString::new(value)));
-                        },
-                    );
-                } else {
-                    request_header(stream, name, value);
-                }
+            } else if !stream.charge(
+                name.len() + value.len() + super::session::FIELD_OVERHEAD,
+                "HTTP/2 header",
+            ) {
+                // Past the connection's memory budget: the stream is reset with this
+                // at END_HEADERS.
+                Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
+            } else if trailers {
+                crate::parse::edit(
+                    &mut stream.ctx().state().request,
+                    crate::parse::Property::Trailer,
+                    |array| {
+                        array.merge(name, swoole_rs_zend::Owned::string(ZString::new(value)));
+                    },
+                );
                 Ok(count - 1)
+            } else if request_header(stream, name, value) {
+                Ok(count - 1)
+            } else {
+                // A Cookie past the connection's memory budget: reset at END_HEADERS.
+                Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM)
             };
             session.remaining_headers.set(remaining);
         }
@@ -1726,7 +1775,10 @@ fn valid_trailer(name: &[u8], value: &[u8]) -> bool {
 }
 
 /// Apply one field from the initial request header block.
-fn request_header(stream: &Stream, name: &[u8], value: &[u8]) {
+///
+/// False when the connection's memory budget refused what a Cookie expands to;
+/// nothing of it is stored then.
+fn request_header(stream: &Stream, name: &[u8], value: &[u8]) -> bool {
     let ctx = stream.ctx();
     let kind = header_plan(HeaderRole::Request, name, false).kind;
     if name.first() == Some(&b':') {
@@ -1741,10 +1793,15 @@ fn request_header(stream: &Stream, name: &[u8], value: &[u8]) {
             HeaderKind::Authority => add_string(ctx, Value::Header, b"host", value),
             _ => {}
         }
-        return;
+        return true;
     }
     match kind {
         HeaderKind::Cookie => {
+            // Its `$cookie` entries and joined copy, before either is made.
+            let more = super::session::cookie_footprint(value, crate::parse::input_nesting_level());
+            if !stream.charge(more, "HTTP/2 cookie") {
+                return false;
+            }
             ctx.cookie(value);
             stream.cookie_header.with_taken(|cookie| match cookie {
                 Some(joined) => {
@@ -1762,6 +1819,7 @@ fn request_header(stream: &Stream, name: &[u8], value: &[u8]) {
             add_string(ctx, Value::Header, name, value);
         }
     }
+    true
 }
 
 /// `:path`: `request_uri`, `path_info` (decoded), `query_string` and `$get`.

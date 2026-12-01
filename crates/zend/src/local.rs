@@ -19,7 +19,7 @@ unsafe extern "C" {
     safe fn swr_zend_facade_function_table<'a>() -> &'a crate::Array;
     safe fn swr_zend_stream_vm_active() -> bool;
     safe fn swr_zend_stream_default_timeout() -> sys::zend_long;
-    safe fn swr_zend_http_max_input_vars() -> sys::zend_long;
+    safe fn swr_zend_http_input_limits(vars: &mut sys::zend_long, nesting: &mut sys::zend_long);
     safe fn swr_zend_coroutine_snapshot_reporting();
     safe fn swr_zend_vm_interrupt() -> *mut sys::zend_atomic_bool;
     /// `CG(function_table)`'s function `name`, or null.
@@ -100,7 +100,9 @@ impl<'a> Php<'a> {
     /// `PG(max_input_vars)`: the `max_input_vars` ini value.
     #[must_use]
     pub fn max_input_vars(self) -> sys::zend_long {
-        swr_zend_http_max_input_vars()
+        let (mut vars, mut nesting) = (0, 0);
+        swr_zend_http_input_limits(&mut vars, &mut nesting);
+        vars
     }
 
     /// Snapshot the configured reporting level for new coroutines on this PHP thread.

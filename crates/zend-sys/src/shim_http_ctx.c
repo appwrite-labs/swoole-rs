@@ -24,9 +24,9 @@ void swr_zend_array_init_size(zval *target, uint32_t size) {
     array_init_size(target, size);
 }
 
-/* globals: read the active PHP thread's PG setting. */
-zend_long swr_zend_http_max_input_vars(void) {
-    return PG(max_input_vars);
+/* globals: read the active PHP thread's PG input limits. */
+void swr_zend_http_input_limits(zend_long *vars, zend_long *nesting) {
+    *vars = PG(max_input_vars), *nesting = PG(max_input_nesting_level);
 }
 
 /* globals: register the temporary path in the request's SG upload table. */

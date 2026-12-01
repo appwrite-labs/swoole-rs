@@ -200,13 +200,31 @@ impl Ctx<'_> {
         Some(array.find(key)?.copy())
     }
 
-    /// Append one DATA payload within the session's request body limit.
-    fn data_append(mut self, payload: &[u8], limit: u32) -> Result<(), usize> {
-        self.state()
-            .request
-            .h2_data
-            .get_or_insert_with(|| Box::new(BoundedBytes::new(limit as usize, DATA_BUFFER_SIZE)))
-            .append(payload)
+    /// Append one DATA payload within the session's request body limit, each growth
+    /// of the body's buffer (its first allocation too) asking `charge` for the bytes
+    /// it adds first: the connection's memory budget (#5704).
+    ///
+    /// # Errors
+    /// `Some(limit)` past the body limit, `None` when `charge` refused; nothing is
+    /// appended either way.
+    fn data_append(
+        mut self,
+        payload: &[u8],
+        limit: u32,
+        mut charge: impl FnMut(usize) -> bool,
+    ) -> Result<(), Option<usize>> {
+        let request = &mut self.state().request;
+        if request.h2_data.is_none() {
+            first_buffer(payload.len(), limit as usize, &mut charge)?;
+            request.h2_data = Some(Box::new(BoundedBytes::new(
+                limit as usize,
+                DATA_BUFFER_SIZE,
+            )));
+        }
+        match request.h2_data.as_deref_mut() {
+            Some(data) => data.append_admitted(payload, charge),
+            None => Err(None),
+        }
     }
 
     /// `parse_multipart_data` over the whole body.
@@ -397,5 +415,49 @@ impl Ctx<'_> {
                 parse::treat_string(text, array);
             }
         });
+    }
+}
+
+/// Whether a body's first buffer may be made for a first chunk of `len` bytes: the
+/// body's limit first, so an oversized body is too large (413) whatever the budget,
+/// then the budget for the buffer.
+#[inline]
+fn first_buffer(
+    len: usize,
+    limit: usize,
+    charge: &mut impl FnMut(usize) -> bool,
+) -> Result<(), Option<usize>> {
+    if len > limit {
+        Err(Some(limit))
+    } else if charge(DATA_BUFFER_SIZE.min(limit)) {
+        Ok(())
+    } else {
+        Err(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A body past its limit is refused on its size, before the budget is asked for
+    /// its first buffer: the request gets its 413, not a budget refusal.
+    #[test]
+    fn a_body_past_its_limit_is_refused_before_the_budget_is_asked() {
+        let mut asked = 0;
+        let mut refuse = |_| {
+            asked += 1;
+            false
+        };
+        assert_eq!(
+            super::first_buffer(10, 5, &mut refuse),
+            Err(Some(5)),
+            "too large"
+        );
+        assert_eq!(
+            super::first_buffer(4, 5, &mut refuse),
+            Err(None),
+            "over budget"
+        );
+        assert_eq!(asked, 1, "only the body within its limit asked the budget");
+        assert_eq!(super::first_buffer(4, 5, &mut |more| more == 5), Ok(()));
     }
 }
