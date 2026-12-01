@@ -44,3 +44,14 @@ $pool->on('message', static function (Swoole\Process\Pool $pool, string $data) u
 });
 s('start', fn() => $pool->start());
 echo "after\n";
+// on() with a callable that doesn't resolve warns, returns false and keeps the
+// event's callback: the worker still runs the one set before.
+$pool = new Swoole\Process\Pool(1);
+$pool->on('workerStart', static function () use ($master) {
+    echo "  kept\n";
+    stop_master($master);
+    sleep(5);
+});
+s('on', fn() => $pool->on('workerStart', 'no_such_function'));
+s('start', fn() => $pool->start());
+echo "after\n";
