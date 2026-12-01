@@ -1,5 +1,7 @@
 //! OS support: the async thread pool, file IO, sendfile, entropy, process and
 //! thread identity, and the `SysV` message queue.
+mod available_cpu;
+pub(crate) use available_cpu::available_cpu;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod cpu_set;
 #[cfg(any(target_os = "linux", target_os = "android"))]

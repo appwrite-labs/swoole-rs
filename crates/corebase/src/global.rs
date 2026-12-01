@@ -304,7 +304,7 @@ pub fn swr_v1_core_init() -> bool {
     swr_v1_core_set_running(true);
     swr_v1_core_set_enable_coroutine(true);
     let page = crate::sys::sysconf(libc::_SC_PAGESIZE);
-    let cpus = crate::sys::sysconf(libc::_SC_NPROCESSORS_ONLN);
+    let cpus = crate::ossupport::available_cpu();
     {
         swr_v1_core_set_pagesize(page.c_cast::<u32>());
         RECORD

@@ -358,7 +358,8 @@ mod tests {
         assert_eq!(status(affinity.set_process(pid)), 0);
         assert_eq!(status(affinity.get_process(pid)), 0);
 
-        // SW_CPU_NUM, as swoole_init sets it.
+        // Check every hardware CPU bit, independent of the cgroup quota used by
+        // SW_CPU_NUM. Affinity still describes physical CPU IDs.
         let cpu_n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
         for i in 0..usize::try_from(cpu_n).unwrap() {
             assert_eq!(affinity.contains(i), i == 1, "cpu {i}");
