@@ -550,6 +550,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no socket options on a socketpair")]
     fn completion_eof_stops_the_reactor_with_tasks_outstanding() {
         crate::register_upper_layer();
         assert_eq!(crate::reactor::swoole_event_init(0), Ok(()));
