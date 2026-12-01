@@ -132,7 +132,9 @@ pub(crate) fn each_connection(state: &ServerState, mut each: impl FnMut(Connecti
     let mut fd = bounds.min_fd();
     while fd <= bounds.max_fd() {
         let conn = state.connection(c_long::from(fd), Lookup::ByFd);
-        if let Some(conn) = conn.filter(|_| crate::reactor_ops::valid(conn)) {
+        // Only accepted session slots are active. Inspecting their socket here
+        // would race another reactor closing it, before `each` selects its owner.
+        if let Some(conn) = conn.filter(|conn| conn.is_active()) {
             each(conn);
         }
         fd = fd.saturating_add(1);
@@ -237,6 +239,36 @@ pub(crate) fn send_event(sock: Option<Heap<'_>>, fd: c_long, kind: ServerEvent) 
 mod tests {
     use super::*;
     use swoole_rs_corebase::reactor::Events;
+
+    #[test]
+    fn connection_scan_needs_no_socket_borrow() {
+        let (live, _clients) = crate::conn_io::tests::accepted();
+        let conn = crate::conn_io::tests::session(&live, 1);
+        let mut sessions = Vec::new();
+        conn.socket().unwrap().edit(|_| {
+            each_connection(live.state(), |conn| sessions.push(conn.session_id()));
+        });
+        sessions.sort_unstable();
+        assert_eq!(sessions, [1, 2], "only active sessions, not the listener");
+    }
+
+    #[test]
+    fn shutdown_checks_ownership_before_borrowing_a_socket() {
+        let (mut live, _clients) = crate::conn_io::tests::accepted();
+        live.config_mut().reactor_num.set(2);
+        live.config_mut().worker_num.set(0);
+        let conn = crate::conn_io::tests::session(&live, 1);
+        let reactor = live.reactor();
+        reactor.handle().set_id(u16::from(conn.fd() % 2 == 0));
+        let bus = crate::reactor_ops::PoolBus::std(swoole_rs_bus::MessageBus::create(1024));
+        let threads =
+            crate::reactor_ops::ThreadRecord::new_array(1, crate::objects::Bus::over(&bus));
+        let mut ctx = crate::reactor_ops::ReactorContext::new(live.server(), Some(reactor));
+        ctx.thread = Some(&threads[0]);
+        conn.socket().unwrap().edit(|_| {
+            assert_eq!(crate::thread_ops::shutdown(&ctx), Some(()));
+        });
+    }
 
     /// A UDP socket listed as a datagram port of `live`, as `store_listen_socket`
     /// leaves one, and a client that sends to it.

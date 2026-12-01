@@ -14,7 +14,10 @@ use crate::process::pool::Bailed;
 use crate::process::pool::{
     defer_bailout, swr_v1_process_pool_ipc_respond, swr_v1_process_worker_send,
 };
-use crate::process::pool::{swr_v1_process_pool_ipc_address, swr_v1_process_pool_ipc_set_listener};
+use crate::process::pool::{
+    swr_v1_process_pool_ipc_address, swr_v1_process_pool_ipc_listener,
+    swr_v1_process_pool_ipc_set_listener,
+};
 use crate::process::process_pool::{
     PoolNative, PoolRecord, PoolRef, WORKER_MESSAGE_STOP, swr_v1_process_pool_create,
     swr_v1_process_pool_dispatch_event, swr_v1_process_pool_push, swr_v1_process_pool_push_event,
@@ -209,7 +212,8 @@ pub fn listen_socket(
     port: c_int,
     backlog: c_int,
 ) -> bool {
-    listen(pool.record(), host, port, || {
+    let unix = kind == crate::constants::SocketType::SW_SOCK_UNIX_STREAM as c_int;
+    listen(pool.record(), host, port, unix, || {
         let socket = crate::tls::upstream::server_socket(kind, host, port, backlog)?;
         Some(std::rc::Rc::new(socket))
     })
@@ -222,19 +226,32 @@ fn listen(
     pool: &PoolRecord,
     host: &CStr,
     port: c_int,
+    unix: bool,
     make: impl FnOnce() -> Option<crate::process::pool::Connection>,
 ) -> bool {
     if pool.ipc_mode.get() != crate::process::process_pool::IpcMode::Socket {
         crate::log::error_log(
             crate::log::LogLevel::SW_LOG_WARNING,
             swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT as c_int,
-            c"ProcessPool::listen",
+            c"ProcessPool_listen",
             format_args!("not support, ipc_mode must be SW_IPC_SOCKET"),
         );
         return false;
     }
     if pool
-        .with_ipc(|ipc| swr_v1_process_pool_ipc_address(ipc, host, port))
+        .with_ipc(|ipc| swr_v1_process_pool_ipc_listener(ipc).is_some())
+        .unwrap_or(false)
+    {
+        crate::log::error_log(
+            crate::log::LogLevel::SW_LOG_WARNING,
+            swoole_rs_error::ErrorCode::SW_ERROR_WRONG_OPERATION as c_int,
+            c"ProcessPool_listen",
+            format_args!("the process pool is already listening"),
+        );
+        return false;
+    }
+    if pool
+        .with_ipc(|ipc| swr_v1_process_pool_ipc_address(ipc, host, port, unix))
         .is_none()
     {
         return false;
@@ -502,9 +519,7 @@ pub(crate) fn logger_delete() {
 pub(crate) mod tests {
     use super::*;
     use crate::log::capture;
-    use crate::process::pool::{
-        pool_ipc_address, pool_ipc_free, pool_ipc_new, swr_v1_process_pool_ipc_listener,
-    };
+    use crate::process::pool::{pool_ipc_address, pool_ipc_free, pool_ipc_new};
 
     thread_local! {
         /// This thread's logs, kept so each origin reads its own.
@@ -547,10 +562,10 @@ pub(crate) mod tests {
         pool.ipc.set(pool_ipc_new(true));
         pool.ipc_mode
             .set(crate::process::process_pool::IpcMode::UnixSock);
-        let refused = listen(&pool, c"127.0.0.1", 9501, || make(1, 9501));
+        let refused = listen(&pool, c"127.0.0.1", 9501, false, || make(1, 9501));
         assert!(!refused, "an SW_IPC_UNIXSOCK pool has no stream listener");
         assert_eq!(
-            logged("ProcessPool::listen"),
+            logged("ProcessPool_listen"),
             [(
                 3,
                 4,
@@ -561,14 +576,14 @@ pub(crate) mod tests {
         );
         pool.ipc_mode
             .set(crate::process::process_pool::IpcMode::Socket);
-        let failed = listen(&pool, c"127.0.0.1", 9502, || make(1, 9502));
+        let failed = listen(&pool, c"127.0.0.1", 9502, false, || make(1, 9502));
         assert!(!failed, "no socket, no listener");
         // SAFETY: the pool's IPC state.
         assert!(
             swr_v1_process_pool_ipc_listener(unsafe { &*pool.ipc.get() }).is_none(),
             "none kept"
         );
-        let listened = listen(&pool, c"127.0.0.1", 9501, || make(1, 9501));
+        let listened = listen(&pool, c"127.0.0.1", 9501, false, || make(1, 9501));
         assert!(listened, "listening");
         // SAFETY: the pool's IPC state.
         let listener = swr_v1_process_pool_ipc_listener(unsafe { &*pool.ipc.get() });
@@ -580,8 +595,50 @@ pub(crate) mod tests {
         // SAFETY: the pool's IPC state.
         let address = pool_ipc_address(unsafe { &*pool.ipc.get() });
         assert_eq!(address, Some((c"127.0.0.1", 9501)), "and its address");
+        let again = listen(&pool, c"127.0.0.2", 9501, false, || make(1, 9501));
+        assert!(!again, "a second listen is refused");
+        assert_eq!(
+            logged("ProcessPool_listen").last(),
+            Some(&(
+                3,
+                4,
+                509,
+                "the process pool is already listening".to_owned()
+            )),
+            "with upstream's warning (SW_ERROR_WRONG_OPERATION)"
+        );
+        // SAFETY: the pool's IPC state.
+        let address = pool_ipc_address(unsafe { &*pool.ipc.get() });
+        assert_eq!(
+            address,
+            Some((c"127.0.0.1", 9501)),
+            "the first address stays"
+        );
         // SAFETY: the pool's IPC state, not used again.
         pool_ipc_free(*unsafe { Box::from_raw(pool.ipc.get()) }, keep);
+    }
+
+    /// Freeing a pool unlinks a unix listener's socket file, never a file that
+    /// happens to be named like a TCP listener's host.
+    #[test]
+    fn only_a_unix_listener_s_file_is_unlinked() {
+        let dir = std::env::temp_dir().join(format!("swr-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for unix in [false, true] {
+            let path = dir.join(if unix { "unix.sock" } else { "host" });
+            std::fs::write(&path, b"").unwrap();
+            let host = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: a zeroed record is a pool before `create`.
+            let pool: PoolRecord = unsafe { std::mem::zeroed() };
+            pool.ipc.set(pool_ipc_new(true));
+            pool.ipc_mode
+                .set(crate::process::process_pool::IpcMode::Socket);
+            assert!(listen(&pool, &host, 9501, unix, || make(1, 9501)));
+            // SAFETY: the pool's IPC state, not used again.
+            pool_ipc_free(*unsafe { Box::from_raw(pool.ipc.get()) }, keep);
+            assert_eq!(path.exists(), !unix, "unix: {unix}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

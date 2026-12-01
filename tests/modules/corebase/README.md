@@ -22,6 +22,17 @@ also cover family changes and exhausted resolvers. Existing original
 `swoole_thread/name_resolver.phpt` exercise the PHP contract, coroutine suspension,
 and ZTS request teardown without changing their assertions.
 
+`available_cpu.rs` exercises final v6.3 `src/os/available_cpu.cc` policy through
+pure fixtures: v1/v2 controller discovery, finite/fractional/unlimited quotas,
+missing and malformed files, mount roots and octal escapes (including non-UTF-8
+paths), and quota/affinity interaction. It is included by corebase's unit suite.
+`global::tests::record_lifecycle` covers initialization of the shared CPU count;
+server worker/reactor defaults, AIO defaults and `swoole_cpu_num()` all read it.
+The original `swoole_function/swoole_cpu_num.phpt`, process affinity and thread
+affinity PHPTs remain in their existing corpus families. The thread class's
+`HARDWARE_CONCURRENCY` constant intentionally remains the physical hardware count,
+matching upstream independently of the available CPU calculation.
+
 - `constants.py --source PINNED --output R` (`corebase-constants`): compares 327
   core/error identifiers and defaults against the clean pin in Apple and non-Apple
   configuration branches. Those the C headers export compare by C++ type, size,
