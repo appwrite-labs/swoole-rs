@@ -83,8 +83,10 @@ status.
 
 The four `GlobalMemoryTest` ports run both shared and private storage with the
 original sizes and contents. Oversized requests return `AllocationError::InvalidSize`
-instead of throwing across a native boundary. Pool pointer/slice callers receive
-null/None and use their existing failure paths. The additional caller regression
+instead of throwing across a native boundary. `members::pool::alloc` returns that
+error, so `ProcessPool::create` can report a half-page refusal as upstream's too-large
+`worker_num`; the pool's word/slice callers still receive None and use their existing
+failure paths. The additional caller regression
 checks rejected arrays, multiplication overflow, deleted pools and surviving pins.
 
 The memory implementation lives in `crates/corebase/src/memory/`. Corebase owns

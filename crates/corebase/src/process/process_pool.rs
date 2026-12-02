@@ -2923,7 +2923,11 @@ mod tests {
         script.answers.insert(Op::AllocWorkers, -1);
         let mut pool = fixture.pool(script);
         assert!(!pool.create(5000, 0, IpcMode::UnixSock.code(), None));
-        assert_eq!(ops(&pool), [Op::AllocWorkers, Op::Log(Log::Oversized)]);
+        // `create` forwards the requested count to the warning.
+        assert_eq!(
+            pool.h.log,
+            [(Op::AllocWorkers, 5000), (Op::Log(Log::Oversized), 5000)]
+        );
         crate::process::methods::tests::install();
         log(Log::Oversized, 5000);
         let warned = crate::process::methods::tests::logged("ProcessPool::create");
