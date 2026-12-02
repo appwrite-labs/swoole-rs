@@ -1015,6 +1015,7 @@ const SUITES: &[(&str, Cases)] = &[
     ("server", http1::server::CASES),
     ("server", http1::schedule::CASES),
     ("server", http1::lifecycle::CASES),
+    ("server", http1::lifecycle::manager_reload::CASES),
     ("server", http1::task::CASES),
     ("server", http1::server_ssl::CASES),
     ("server", http1::server_config::CASES),

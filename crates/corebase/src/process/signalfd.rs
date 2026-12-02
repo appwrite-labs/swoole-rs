@@ -111,7 +111,8 @@ pub fn signalfd_set(signo: c_int, handler: Handler) -> Handler {
     let handler = handler.0;
     let mut previous = 0;
     let slot = slot(signo);
-    if handler == 0 && slot.is_some_and(|slot| slot.activated.load(Relaxed)) {
+    let remove = handler == 0 && slot.is_some_and(|slot| slot.activated.load(Relaxed));
+    if remove {
         route(signo, false);
         slot.into_iter().for_each(Slot::reset);
     } else {
@@ -124,9 +125,18 @@ pub fn signalfd_set(signo: c_int, handler: Handler) -> Handler {
     }
     let fd = FD.load(Relaxed);
     if fd != -1 {
-        let mask = sigset();
-        _ = sigprocmask(libc::SIG_SETMASK, &mask);
-        _ = signalfd(fd, &mask);
+        // Registering one handler must preserve signals blocked by the caller,
+        // including pending requests whose handlers are still being installed.
+        let mut changed = sys::zeroed();
+        sys::sigemptyset(&mut changed);
+        sys::sigaddset(&mut changed, signo);
+        if !remove {
+            _ = sigprocmask(libc::SIG_BLOCK, &changed);
+        }
+        _ = signalfd(fd, &sigset());
+        if remove {
+            _ = sigprocmask(libc::SIG_UNBLOCK, &changed);
+        }
     }
     Handler(previous)
 }
@@ -239,6 +249,21 @@ mod tests {
         let fd = signalfd_create().unwrap();
         assert!(signalfd_owned());
         assert_eq!(signalfd_create(), Err(CreateError::Exists));
+        // The master can already be holding a reload signal when it registers
+        // other handlers on the active descriptor.
+        let mut reload = sys::zeroed();
+        sys::sigemptyset(&mut reload);
+        sys::sigaddset(&mut reload, libc::SIGUSR1);
+        let mut original = sys::zeroed();
+        sys::sigprocmask(libc::SIG_BLOCK, Some(&reload), Some(&mut original));
+        for (action, blocked) in [(Handler(handler), 1), (Handler::NONE, 0)] {
+            signalfd_set(libc::SIGWINCH, action);
+            let mut current = sys::zeroed();
+            sys::sigprocmask(libc::SIG_BLOCK, None, Some(&mut current));
+            assert_eq!(sys::sigismember(&current, libc::SIGUSR1), 1);
+            assert_eq!(sys::sigismember(&current, libc::SIGWINCH), blocked);
+        }
+        sys::sigprocmask(libc::SIG_SETMASK, Some(&original), None);
         // SAFETY: SIGURG is blocked, so it waits on the signalfd (and is ignored by default).
         unsafe { libc::raise(libc::SIGURG) };
         assert_eq!(

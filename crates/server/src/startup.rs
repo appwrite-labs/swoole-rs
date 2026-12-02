@@ -54,16 +54,14 @@ pub(crate) fn start(serv: view::Server<'_>) -> bool {
     gs.start_time.store(swoole_rs_corebase::time_now(), Relaxed);
     crate::shared::workers_start(serv);
     state.set_running(true);
-    #[cfg(target_os = "linux")]
-    let _shutdown_mask =
-        if config.mode_ == Mode::Process && swoole_rs_corebase::swr_v1_core_enable_signalfd() {
-            let Some(mask) = crate::control::ShutdownMask::block() else {
-                return false;
-            };
-            Some(mask)
-        } else {
-            None
+    let _startup_signals = if config.mode_ == Mode::Process {
+        let Some(mask) = crate::control::StartupSignals::block() else {
+            return false;
         };
+        Some(mask)
+    } else {
+        None
+    };
     if !hybrid().step(serv, Step::FactoryStart) {
         return false;
     }
@@ -380,6 +378,12 @@ pub(crate) fn start_master_thread(serv: view::Server<'_>, reactor: Reactor) -> b
     hybrid().step(serv, Step::TimerReinit);
     crate::control::init_signals(serv);
     let mode = config.mode_;
+    // A signalfd consumes blocked signals. Native handlers need them unblocked.
+    if mode == Mode::Process
+        && !(cfg!(target_os = "linux") && swoole_rs_corebase::swr_v1_core_enable_signalfd())
+    {
+        crate::control::StartupSignals::unblock();
+    }
     swoole_rs_corebase::process::methods::set_worker_type(WorkerType::Master);
     if mode == Mode::Thread {
         let tid = swoole_rs_corebase::ossupport::swr_v1_os_thread_native_id().c_cast::<c_int>();
