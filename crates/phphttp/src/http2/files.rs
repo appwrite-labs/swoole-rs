@@ -3,7 +3,8 @@
 //! `Response::sendfile`'s (`http2_server_send_file`), over crates/server's
 //! `StaticHandler`.
 use super::server::{
-    Value, begin_file, finish_file, of, reset_stream, respond, respond_with_length, send_body, set,
+    Value, begin_file, finish_file, of, reset_stream, respond, respond_with_length,
+    send_body_until, set,
 };
 use super::session::{Session, Stream};
 use crate::http2::{Ctx, Field};
@@ -12,6 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::offload::async_job;
+use swoole_rs_corebase::timer::Deadline;
 use swoole_rs_http::PreconditionStatus;
 use swoole_rs_http::status::{BAD_REQUEST, NOT_FOUND, PARTIAL_CONTENT, RANGE_NOT_SATISFIABLE};
 use swoole_rs_server::static_handler::{StaticHandler, page_404};
@@ -84,6 +86,7 @@ fn send_file_range(
     buf: &mut [u8],
     pooled: bool,
     end_stream: bool,
+    deadline: &mut Option<Deadline>,
 ) -> bool {
     if buf.is_empty() {
         return length == 0;
@@ -96,12 +99,13 @@ fn send_file_range(
             return false;
         };
         if !read_range(fd, at, chunk, pooled)
-            || !send_body(
+            || !send_body_until(
                 ctx,
                 session,
                 stream,
                 chunk,
                 end_stream && n == length - sent,
+                deadline,
             )
         {
             return false;
@@ -271,8 +275,18 @@ fn send_ranges(ctx: Ctx, handler: &mut StaticHandler<'_>) -> bool {
     let end_stream = !trailer;
     let multipart = tasks.len() > 1;
     let mut error = false;
+    let mut body_deadline = None;
     for task in &tasks {
-        if multipart && !send_body(ctx, &session, &stream, c_text(&task.part_header), false) {
+        if multipart
+            && !send_body_until(
+                ctx,
+                &session,
+                &stream,
+                c_text(&task.part_header),
+                false,
+                &mut body_deadline,
+            )
+        {
             error = true;
             break;
         }
@@ -289,6 +303,7 @@ fn send_ranges(ctx: Ctx, handler: &mut StaticHandler<'_>) -> bool {
                     &mut buf,
                     pooled,
                     !multipart && end_stream,
+                    &mut body_deadline,
                 )
             }) {
                 error = true;
@@ -297,7 +312,14 @@ fn send_ranges(ctx: Ctx, handler: &mut StaticHandler<'_>) -> bool {
         }
     }
     if multipart && !error {
-        error = !send_body(ctx, &session, &stream, &handler.end_part(), end_stream);
+        error = !send_body_until(
+            ctx,
+            &session,
+            &stream,
+            &handler.end_part(),
+            end_stream,
+            &mut body_deadline,
+        );
     }
     finish_file(ctx, trailer, error, deadline);
     true
@@ -338,6 +360,7 @@ pub(crate) fn send_file(ctx: Ctx, path: &[u8], offset: i64, length: usize) -> bo
         &mut buf,
         pooled,
         !trailer,
+        &mut None,
     );
     finish_file(ctx, trailer, !sent, deadline)
 }
