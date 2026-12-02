@@ -7,6 +7,7 @@ use libc::{c_int, off_t};
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Bytes moved by a `File::read_all`/`write_all` loop, and whether it stopped on
 /// an error native must warn about (errno is still the failing call's).
@@ -67,6 +68,20 @@ pub fn file_close(fd: c_int) -> bool {
 
 const MAX_SYMLINKS: usize = 40;
 
+// Looking up a child requires search permission on its directory.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIRECTORY_ACCESS: c_int = libc::O_PATH;
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+const DIRECTORY_ACCESS: c_int = libc::O_SEARCH;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd"
+)))]
+const DIRECTORY_ACCESS: c_int = libc::O_RDONLY;
+
 fn path_error(code: c_int) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
@@ -85,7 +100,7 @@ fn open_component(
         | libc::O_CLOEXEC
         | libc::O_NOFOLLOW
         | if is_directory {
-            libc::O_DIRECTORY
+            DIRECTORY_ACCESS | libc::O_DIRECTORY
         } else {
             libc::O_NONBLOCK
         };
@@ -135,7 +150,10 @@ fn open_root(root: &[u8]) -> io::Result<std::fs::File> {
     if !root.starts_with(b"/") {
         return Err(path_error(libc::EINVAL));
     }
-    let mut directory = std::fs::File::open("/")?;
+    let mut directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY_ACCESS | libc::O_DIRECTORY)
+        .open("/")?;
     for part in root
         .split(|&byte| byte == b'/')
         .filter(|part| !part.is_empty())

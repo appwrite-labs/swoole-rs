@@ -258,6 +258,8 @@ mod tests {
 
     #[test]
     fn open_file_confines_symlinks_to_the_document_root() {
+        use std::os::unix::fs::PermissionsExt;
+
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
             .join(format!("http-static-beneath-{}", std::process::id()));
@@ -282,7 +284,11 @@ mod tests {
                 .unwrap();
             selected.open_file(root.as_os_str().as_bytes())
         };
-        assert!(open(&inside).is_some());
+        let permissions = root.metadata().unwrap().permissions();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let searchable = open(&inside).is_some();
+        std::fs::set_permissions(&root, permissions).unwrap();
+        assert!(searchable);
         assert!(open(&root.join("inside-link.txt")).is_some());
         assert!(open(&root.join("inside-absolute.txt")).is_some());
         assert!(open(&outside).is_none());
