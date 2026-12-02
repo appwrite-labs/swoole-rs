@@ -13,9 +13,8 @@
 //! followed by the column data, rounded up to 8
 //! bytes so every lock word and link is aligned.
 //!
-//! Row locks are upstream's spin locks, with its recovery from a dead owner
-//! (`kill(pid, 0)` fails with `ESRCH`) and from an owner that holds a lock for
-//! more than two seconds.
+//! Row locks are upstream's spin locks, with recovery only from a dead owner
+//! (`kill(pid, 0)` fails with `ESRCH`).
 use crate::constants::SW_TABLE_CONFLICT_PROPORTION;
 use crate::locks::SharedMutex;
 use crate::memory::fixed::{self, Fixed, HEADER, Layout, Slice};
@@ -24,10 +23,7 @@ use crate::{CCast, CellExt};
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::mem::{MaybeUninit, offset_of};
-use std::sync::atomic::{
-    AtomicI32, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering,
-};
-use std::time::Instant;
+use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::{ptr, slice};
 
 /// `TableColumn::TYPE_INT`, `TYPE_FLOAT`, `TYPE_STRING`: [`ColumnType`]'s codes.
@@ -61,7 +57,6 @@ pub const CONFLICT: i32 = 2;
 /// `SW_TABLE_KEY_SIZE`: keys keep at most 63 bytes and a NUL.
 pub const KEY_SIZE: usize = crate::constants::SW_TABLE_KEY_SIZE as usize;
 const MAX_ROWS: u32 = 0x8000_0000;
-const FORCE_UNLOCK_MS: u128 = 2000;
 const SPINLOCK_LOOP_N: u32 = crate::constants::SW_SPINLOCK_LOOP_N;
 const SW_ERROR_MALLOC_FAIL: c_int = swoole_rs_error::ErrorCode::SW_ERROR_MALLOC_FAIL as c_int;
 
@@ -78,8 +73,7 @@ pub type Error = fn(code: c_int);
 /// (`del`, the iterator), as upstream does. All-zero bytes are an unlocked,
 /// inactive row with no key or link, which is how `create` makes one.
 pub struct Row {
-    lock: AtomicU32,
-    lock_pid: AtomicI32,
+    lock_owner: AtomicI64,
     active: AtomicU8,
     key_len: AtomicU8,
     next: AtomicPtr<Row>,
@@ -103,12 +97,8 @@ impl Live {
         unsafe { &*self.0 }
     }
 
-    fn lock_word(self) -> &'static AtomicU32 {
-        &self.row().lock
-    }
-
-    fn owner(self) -> &'static AtomicI32 {
-        &self.row().lock_pid
+    fn lock_owner(self) -> &'static AtomicI64 {
+        &self.row().lock_owner
     }
 
     fn active(self) -> bool {
@@ -156,9 +146,8 @@ impl Live {
         self.0.wrapping_byte_add(ROW).cast()
     }
 
-    /// `TableRow::clear()`: zero the header from `lock_pid` on.
+    /// `TableRow::clear()`: clear the row without releasing its bucket lock.
     fn clear(self) {
-        self.owner().store(0, Ordering::Relaxed);
         self.set_next(None);
         self.set_key(&[], 0);
     }
@@ -196,46 +185,51 @@ impl Live {
     }
 
     fn lock(self, warning: Warning) {
-        let word = self.lock_word();
+        let lock_owner = self.lock_owner();
+        let pid = i64::from(crate::sys::getpid());
         let acquire = || {
-            word.load(Ordering::Relaxed) == 0
-                && word
-                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            lock_owner.load(Ordering::Relaxed) == 0
+                && lock_owner
+                    .compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
         };
-        let mut since = None;
+        let mut yields = 0;
         loop {
             if acquire() || multicore() && spin(acquire) {
                 break;
             }
-            let owner = self.owner().load(Ordering::Relaxed);
+            let owner = lock_owner.load(Ordering::Relaxed);
+            let Ok(owner_pid) = i32::try_from(owner) else {
+                std::thread::yield_now();
+                continue;
+            };
             // Signal 0 only checks that `owner` exists.
-            if crate::sys::kill(owner, 0)
-                .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+            if owner != 0
+                && crate::sys::kill(owner_pid, 0)
+                    .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+                && lock_owner
+                    .compare_exchange(owner, pid, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
             {
-                word.store(1, Ordering::Relaxed);
                 let message =
-                    format!("TableRow::lock(): lock process[{owner}] not exists, force unlock");
+                    format!("TableRow::lock(): lock process[{owner_pid}] not exists, force unlock");
                 warn(warning, message.as_bytes());
                 break;
             }
-            match since {
-                None => since = Some(Instant::now()),
-                Some(start) if start.elapsed().as_millis() > FORCE_UNLOCK_MS => {
-                    word.store(1, Ordering::Relaxed);
-                    warn(warning, b"TableRow::lock(): timeout, force unlock");
-                    break;
-                }
-                Some(_) => (),
+            // A suspended owner can stay alive indefinitely. After brief contention,
+            // park between probes so a waiter does not consume a core until it resumes.
+            if yields < 8 {
+                yields += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            std::thread::yield_now();
         }
-        let pid = crate::sys::getpid();
-        self.owner().store(pid, Ordering::Relaxed);
     }
 
     fn unlock(self) {
-        self.lock_word().store(0, Ordering::Release);
+        // Recovery requires a dead owner, so a living holder still owns its lock.
+        self.lock_owner().store(0, Ordering::Release);
     }
 }
 

@@ -134,26 +134,23 @@ fn construct(call: &Call) {
     } else {
         None
     };
-    let (file, state) = (
+    let (file, state, main_request) = (
         if internal { name } else { file.to_vec() },
         Arc::clone(&thread.state),
+        crate::request::main_request(),
     );
     // Publish the running state before pthread_create can return to the parent.
     state.living.store(true, Ordering::Release);
+    // Account for the child before pthread_create. The closure owns this reservation,
+    // so a failed start drops it and a successful start transfers it to run_entry.
+    let active = run::ActiveThread::reserve();
     let started = thread.thread.start(move |fresh| {
-        let exit = |status| {
-            state.exit_status.store(status, Ordering::Release);
-            state.living.store(false, Ordering::Release);
-        };
-        run::run_entry(
-            fresh,
-            &file,
-            internal,
-            argv,
-            Some(&state.result),
-            || {},
-            exit,
-        );
+        let status = run::run_entry(fresh, &file, internal, argv, Some(&state.result), || {
+            main_request
+        });
+        drop(active);
+        state.exit_status.store(status.0, Ordering::Release);
+        state.living.store(false, Ordering::Release);
     });
     if let Err(errno) = started {
         thread.state.living.store(false, Ordering::Release);

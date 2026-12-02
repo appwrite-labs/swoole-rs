@@ -9,7 +9,7 @@ use swoole_rs_corebase::reactor::Events;
 use swoole_rs_ssh2_sys::{LIBSSH2_SESSION, LIBSSH2_SESSION_BLOCK_OUTBOUND};
 
 /// `php_ssh2_session_data`: four userspace callbacks, then the `SocketImpl *`, the
-/// session's live coroutine socket.
+/// session's live coroutine socket, forwarding state and keyboard password.
 // `repr(C)`: checked against php_ssh2_session_data in native/hooks/swoole_rs_ssh2.h.
 #[repr(C)]
 struct SessionData {
@@ -17,6 +17,7 @@ struct SessionData {
     socket: Co,
     forwarding: usize,
     close_pending: bool,
+    kbd_password: *mut c_void,
 }
 
 const _: () = {
@@ -26,7 +27,8 @@ const _: () = {
             && core::mem::offset_of!(SessionData, socket) == 4 * pointer
             && core::mem::offset_of!(SessionData, forwarding) == 5 * pointer
             && core::mem::offset_of!(SessionData, close_pending) == 6 * pointer
-            && size_of::<SessionData>() == 7 * pointer
+            && core::mem::offset_of!(SessionData, kbd_password) == 7 * pointer
+            && size_of::<SessionData>() == 8 * pointer
             && align_of::<SessionData>() == align_of::<*mut c_void>(),
         "php_ssh2_session_data layout"
     );

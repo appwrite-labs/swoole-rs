@@ -875,8 +875,8 @@ pub fn clients_domain_decode(bytes: &[u8]) {
     assert_eq!(theirs, ours, "well-formed domain {bytes:?}");
 }
 
-/// Any bytes up to the first blank line as a request head: `parse_header_info` on both
-/// engines gives the same lengths, flags, errno and multipart boundary.
+/// Any bytes up to the first blank line as a request head: `parse_header_info` agrees
+/// within the shared framing domain; excluded malformed heads must be rejected.
 pub fn http_header_info(bytes: &[u8]) {
     let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
@@ -900,7 +900,13 @@ pub fn http_header_info(bytes: &[u8]) {
     let got = info(&CANDIDATE, bytes, end);
     // Outside the compared domain the candidate rejects the request at that line, with
     // what the head before it gave and its scan unfinished.
-    let left_out = multipart_nul(bytes, line + 2, end);
+    let left_out = [
+        multipart_nul(bytes, line + 2, end),
+        ambiguous_message_length(bytes, line + 2, end),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     tally("http_header_info", left_out.is_none());
     if let Some(at) = left_out {
         let head = [&bytes[..at], b"\r\n"].concat();
@@ -911,6 +917,33 @@ pub fn http_header_info(bytes: &[u8]) {
         return;
     }
     assert_eq!(got, info(&UPSTREAM, bytes, end), "header info for {bytes:?}");
+}
+
+/// The first repeated or conflicting message-length header in the head.
+fn ambiguous_message_length(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let starts = |at: usize, prefix: &[u8]| {
+        bytes.get(at..end).is_some_and(|rest| {
+            rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
+        })
+    };
+    let (mut content_length, mut transfer_encoding) = (false, false);
+    for at in start.max(2)..end {
+        if &bytes[at - 2..at] != b"\r\n" {
+            continue;
+        }
+        if starts(at, b"Content-Length:") {
+            if content_length || transfer_encoding {
+                return Some(at);
+            }
+            content_length = true;
+        } else if starts(at, b"Transfer-Encoding:") {
+            if content_length {
+                return Some(at);
+            }
+            transfer_encoding = true;
+        }
+    }
+    None
 }
 
 /// The first multipart/form-data Content-Type line in the head, as parse_header_info
