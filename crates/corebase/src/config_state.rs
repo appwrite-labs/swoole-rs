@@ -279,6 +279,31 @@ mod tests {
     }
 
     // One test owns the process-wide storage, so parallel tests never race on it.
+    /// A task directory mkdir refuses for length warns with v6.3.0's limit, which counts
+    /// the separator mkdir appends to a path without a trailing slash (#6058).
+    #[test]
+    fn a_too_long_task_dir_warns_with_upstreams_limit() {
+        crate::log::capture::install();
+        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
+        for (dir, limit) in [
+            (format!("/{}", "a".repeat(path_max - 2)), path_max - 2),
+            (format!("/{}/", "a".repeat(path_max - 2)), path_max - 1),
+        ] {
+            assert!(!set_task_tmpdir(&CString::new(dir).unwrap()));
+            let warned: Vec<_> = crate::log::capture::logged()
+                .into_iter()
+                .filter(|entry| entry.3 == "swoole_mkdir_recursive")
+                .map(|entry| entry.4)
+                .collect();
+            assert_eq!(
+                warned,
+                [format!(
+                    "mkdir() failed. Path exceeds the limit of {limit} characters"
+                )]
+            );
+        }
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no getrlimit")]
     fn storage_init_task_directory_and_reset() {
@@ -330,10 +355,6 @@ mod tests {
             Err(TaskDir::TooLong)
         );
         assert!(path().len() >= 256);
-        // The warning's limit counts the separator mkdir appends (#6058).
-        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
-        assert_eq!(mkdir_path_limit(b"/tmp/a"), path_max - 2);
-        assert_eq!(mkdir_path_limit(b"/tmp/a/"), path_max - 1);
 
         // A reader's handle outlives any number of replacements on other threads.
         let other = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
