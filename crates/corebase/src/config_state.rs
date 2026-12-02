@@ -268,6 +268,7 @@ mod tests {
     /// the separator mkdir appends to a path without a trailing slash (#6058). This module
     /// sorts before `global`, whose record test runs in its own process (#6066).
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no access")]
     fn a_too_long_task_dir_warns_with_upstreams_limit() {
         crate::process::methods::tests::install();
         let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
