@@ -1,6 +1,6 @@
 //! Coroutine lock state and complete acquisition/release loops.
 use crate::constants::{SW_FILE_LOCK_DEFAULT_SECOND, SW_FILE_LOCK_MAX_SECOND};
-use crate::timer::Deadline;
+use crate::sys::Deadline;
 use std::{
     cell::Cell,
     sync::Arc,

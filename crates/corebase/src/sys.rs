@@ -6,6 +6,8 @@
     clippy::must_use_candidate,
     reason = "callers ignore a close or write result where the C they replace did"
 )]
+mod deadline;
+pub use deadline::Deadline;
 use libc::{c_int, off_t, pid_t};
 use std::ffi::CStr;
 use std::marker::PhantomData;

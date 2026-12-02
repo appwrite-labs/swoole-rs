@@ -7,9 +7,9 @@ compile_error!("Rust locks require validated macOS or Linux platform contracts")
 #[cfg(target_os = "linux")]
 use crate::CCast;
 use crate::sys;
+use crate::sys::Deadline;
 #[cfg(miri)]
 use crate::sys::miri::set_mutex_process_shared;
-use crate::timer::Deadline;
 #[cfg_attr(
     not(test),
     expect(

@@ -22,8 +22,8 @@ disallowed-methods = [
   # readers of an upstream timeout return never() for -1, so only PHP-boundary code calls them.
   # The defining module's path, not the `timer::Deadline` re-export, which corebase's own
   # code doesn't resolve.
-  { path = "swoole_rs_corebase::timer::wrapper::Deadline::never", allow-invalid = true, reason = "a wait on a peer ends at a deadline; name what else ends this one" },
-  { path = "swoole_rs_corebase::timer::wrapper::Deadline::from_timeout", allow-invalid = true, reason = "never() for -1: only a PHP caller's own timeout goes here" },
-  { path = "swoole_rs_corebase::timer::wrapper::Deadline::from_msec", allow-invalid = true, reason = "never() for -1: only a PHP caller's own timeout goes here" },
-  { path = "swoole_rs_corebase::timer::wrapper::Deadline::from_futex_timeout", allow-invalid = true, reason = "never() for -1: only a PHP caller's own timeout goes here" },
+  { path = "swoole_rs_corebase::sys::deadline::Deadline::never", allow-invalid = true, reason = "a wait on a peer ends at a deadline; name what else ends this one" },
+  { path = "swoole_rs_corebase::sys::deadline::Deadline::from_timeout", allow-invalid = true, reason = "never() for -1: only a PHP caller's own timeout goes here" },
+  { path = "swoole_rs_corebase::sys::deadline::Deadline::from_msec", allow-invalid = true, reason = "never() for -1: only a PHP caller's own timeout goes here" },
+  { path = "swoole_rs_corebase::sys::deadline::Deadline::from_futex_timeout", allow-invalid = true, reason = "never() for -1: only a PHP caller's own timeout goes here" },
 ]
