@@ -588,7 +588,7 @@ fn set(call: &Call) {
     let this = this(call);
     // Each conversion below can run PHP code, which can call this object's
     // methods: the record is borrowed per write, after its value converted.
-    let Some(pool) = checked(this) else {
+    let Some((pool, this)) = checked(this).zip(this) else {
         return;
     };
     if !swoole_rs_phpswoole::set_global(options) {
@@ -597,9 +597,16 @@ fn set(call: &Call) {
     if !swoole_rs_phpcoroutines::set_coroutine_option(options) {
         return;
     }
-    swoole_rs_phpswoole::php_swoole_set_aio_option(options);
-    if swoole_rs_zend::bailout::pending() {
+    if !swoole_rs_phpswoole::php_swoole_set_aio_option(options) {
         return;
+    }
+    if let Some(value) = options.get(b"enable_coroutine") {
+        let enable = value.truthy();
+        this.enable_coroutine.set(enable);
+        pool.set_is_async(enable);
+    }
+    if let Some(value) = options.get(b"enable_message_bus") {
+        this.enable_message_bus.set(value.truthy());
     }
     if let Some(value) = options.get(b"max_package_size") {
         let Some(size) = swoole_rs_phpswoole::php_swoole_parse_to_size(value)
@@ -613,23 +620,12 @@ fn set(call: &Call) {
         ));
     }
     if let Some(value) = options.get(b"max_wait_time") {
-        let Some(seconds) = value.applied_long() else {
+        let Some(seconds) = swoole_rs_phpswoole::setting_long(value) else {
             return;
         };
         pool.set_max_wait_time(
             u32::try_from(seconds.clamp(0, u32::MAX.into())).unwrap_or(u32::MAX),
         );
-    }
-    let Some(this) = this else {
-        return;
-    };
-    if let Some(value) = options.get(b"enable_coroutine") {
-        let enable = value.truthy();
-        this.enable_coroutine.set(enable);
-        pool.set_is_async(enable);
-    }
-    if let Some(value) = options.get(b"enable_message_bus") {
-        this.enable_message_bus.set(value.truthy());
     }
 }
 
