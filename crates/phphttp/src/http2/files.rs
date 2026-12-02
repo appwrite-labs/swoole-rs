@@ -3,7 +3,8 @@
 //! `Response::sendfile`'s (`http2_server_send_file`), over crates/server's
 //! `StaticHandler`.
 use super::server::{
-    Value, begin_file, finish_file, of, reset_stream, respond, respond_with_length, send_body, set,
+    Value, begin_file, finish_file, of, reset_stream, respond, respond_with_length, send_body,
+    send_body_until, set,
 };
 use super::session::{Session, Stream};
 use crate::http2::{Ctx, Field};
@@ -89,6 +90,7 @@ fn send_file_range(
         return length == 0;
     }
     let mut sent = 0;
+    let mut deadline = None;
     while sent < length {
         let n = buf.len().min(length - sent);
         let chunk = buf.split_at_mut(n).0;
@@ -96,12 +98,13 @@ fn send_file_range(
             return false;
         };
         if !read_range(fd, at, chunk, pooled)
-            || !send_body(
+            || !send_body_until(
                 ctx,
                 session,
                 stream,
                 chunk,
                 end_stream && n == length - sent,
+                &mut deadline,
             )
         {
             return false;

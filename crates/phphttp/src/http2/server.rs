@@ -704,6 +704,18 @@ pub(crate) fn send_body(
     data: &[u8],
     end_stream: bool,
 ) -> bool {
+    send_body_until(ctx, session, stream, data, end_stream, &mut None)
+}
+
+/// Lazily start one flow-control timeout for all chunks of the same response body.
+pub(super) fn send_body_until(
+    ctx: Ctx,
+    session: &Session,
+    stream: &Stream,
+    data: &[u8],
+    end_stream: bool,
+    deadline: &mut Option<Deadline>,
+) -> bool {
     if !current(session, stream) {
         return false;
     }
@@ -718,8 +730,6 @@ pub(crate) fn send_body(
     let co_socket = get(ctx, Field::CoSocket) != 0;
     let page = swoole_rs_corebase::swr_v1_core_pagesize() as usize;
     let mut rest = data;
-    // Set on the first flow-control wait, so a send that never waits reads no clock.
-    let mut deadline = None;
     while !rest.is_empty() {
         let window = send_credit(session, stream);
         if window == 0 {
