@@ -480,7 +480,7 @@ fn local_library_callables() {
 
 /// RSHUTDOWN on the current thread: release only this request's callables while
 /// its Zend state is still live.
-pub(crate) fn finish_callables() {
+pub fn finish_callables() {
     CALLABLES.with(|owners| {
         for owner in owners {
             drop(owner.take());

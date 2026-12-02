@@ -234,6 +234,7 @@ static FAMILIES: swoole_rs_phpswoole::Families = {
             },
             mshutdown: swoole_rs_phpruntime::mshutdown,
             rshutdown: swoole_rs_phpruntime::rshutdown,
+            finish_callables: swoole_rs_phpruntime::finish_callables,
         },
         events: swoole_rs_phpswoole::EventSteps {
             reactor_init: swoole_rs_phpevents::reactor_init,
