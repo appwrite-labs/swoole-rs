@@ -19,6 +19,11 @@ fn mode(serv: Server<'_>) -> Mode {
 pub(crate) struct StartupSignals(libc::sigset_t);
 
 impl StartupSignals {
+    /// Only native process-mode startup can receive these signals before its handlers are ready.
+    pub(crate) fn needed(mode: Mode) -> bool {
+        mode == Mode::Process && !cfg!(miri)
+    }
+
     fn signals() -> libc::sigset_t {
         let mut mask = swoole_rs_corebase::sys::zeroed();
         swoole_rs_corebase::sys::sigemptyset(&mut mask);

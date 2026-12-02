@@ -110,7 +110,8 @@ pub(crate) fn restore_after_fork(previous: libc::sigset_t, child: bool) {
 /// Runs `start` with every signal blocked, then puts back this thread's mask, so
 /// the thread `start` creates inherits a fully blocked mask.
 pub fn with_signals_blocked<T>(start: impl FnOnce() -> T) -> T {
-    let restore = signal_block_all();
+    // Miri runs the real thread but cannot deliver POSIX signals to it.
+    let restore = !cfg!(miri) && signal_block_all();
     let started = start();
     if restore {
         signal_unblock_all();
