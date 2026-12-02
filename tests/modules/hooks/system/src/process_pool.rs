@@ -515,7 +515,9 @@ fn handler(f: Handler) -> usize {
 fn counter_init() {
     let mut counters = COUNTERS.load(SeqCst);
     if counters.is_null() {
-        counters = mem_pool::alloc((size_of::<c_int>() * TEST_COUNTER_NUM) as u32).cast();
+        counters = mem_pool::alloc((size_of::<c_int>() * TEST_COUNTER_NUM) as u32)
+            .unwrap_or(core::ptr::null_mut())
+            .cast();
         COUNTERS.store(counters, SeqCst);
     }
     for index in 0..TEST_COUNTER_NUM {
@@ -903,7 +905,9 @@ fn dispatch_random_128(pool: PoolRef<'_>) {
 
 fn shutdown_() {
     let pool = new_pool();
-    let shm_value = mem_pool::alloc(size_of::<c_int>() as u32).cast::<c_int>();
+    let shm_value = mem_pool::alloc(size_of::<c_int>() as u32)
+        .unwrap_or(core::ptr::null_mut())
+        .cast::<c_int>();
     assert_eq!(create(pool, 1, 0x9501, SW_IPC_MSGQUEUE), SW_OK);
 
     // init

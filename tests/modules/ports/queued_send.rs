@@ -10,7 +10,7 @@ fn failed_queued_sendfile_closes_and_drops_the_file_and_following_data() {
     a.live.reactor().hold_server(a.serv());
     a.live.reactor().set_error_handler(|running, event| {
         let reactor = Reactor::running(running);
-        crate::conn_io::peer_close(reactor.server().unwrap(), reactor, event)
+        crate::conn_io::peer_close(reactor.server().unwrap(), reactor, event, false)
     });
     let fd = a.conn().fd();
     let mut task = 0i64.to_ne_bytes().to_vec();

@@ -65,6 +65,20 @@ impl WorkerHeld {
     }
 }
 
+/// The first request to close a session, independent of later transport policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CloseReason {
+    Application = 1,
+    SocketEvent,
+    PeerEof,
+    IoError,
+    ProtocolError,
+    IdleTimeout,
+    ServerError,
+    WorkerShutdown,
+}
+
 /// A connection-table slot's record.
 #[derive(Default)]
 pub struct ConnectionRecord {
@@ -91,6 +105,7 @@ pub struct ConnectionRecord {
     pub http_upgrade: Cell<bool>,
     pub http2_stream: AtomicBool,
     pub websocket_compression: Cell<bool>,
+    close_reason: AtomicU8,
     pub close_actively: AtomicBool,
     pub close_queued: Cell<bool>,
     pub closing: AtomicBool,
@@ -244,6 +259,7 @@ impl ConnectionRecord {
         self.socket_type.set(SocketTypeCode::default());
         self.fd.set(0);
         self.worker_id.store(0, Relaxed);
+        self.close_reason.store(0, Relaxed);
         self.close_worker.set(None);
         self.close_callback_pid.store(0, Relaxed);
         self.connect_callback.store(0, Relaxed);
@@ -604,6 +620,31 @@ impl<'a> Connection<'a> {
             && self
                 .socket()
                 .is_some_and(|own| own.as_ptr() == socket.as_ptr())
+    }
+
+    /// Publish a cause for this generation. Worker and owner may arrive in either order.
+    pub fn begin_close(self, reason: CloseReason) {
+        _ = self
+            .record
+            .close_reason
+            .compare_exchange(0, reason as u8, AcqRel, Acquire);
+    }
+
+    /// Apply a worker's CLOSE policy on its transport owner. Reset also discards queued output.
+    pub(crate) fn apply_close_flags(self, flags: u16) {
+        let flags = i32::from(flags);
+        if flags & crate::factory::CLOSE_RESET != 0 {
+            self.set_close_reset(true);
+        }
+        if flags & (crate::factory::CLOSE_ABORT | crate::factory::CLOSE_RESET) != 0 {
+            self.set_close_force(true);
+        }
+    }
+
+    /// Whether this cause won the first close request.
+    #[must_use]
+    pub fn first_close_is(self, reason: CloseReason) -> bool {
+        self.record.close_reason.load(Acquire) == reason as u8
     }
 
     /// A close was requested, including the interval before physical release.
@@ -1264,6 +1305,7 @@ pub(crate) mod tests {
         conn.set_server_fd(3);
         conn.set_fd(4);
         conn.set_session_id(5);
+        conn.begin_close(CloseReason::Application);
         conn.set_close_force(true);
         conn.set_last_recv_time(1.5);
         conn.set_uid(6);
@@ -1279,6 +1321,8 @@ pub(crate) mod tests {
         assert_eq!(conn.server_fd(), 3);
         assert_eq!((conn.fd(), conn.session_id(), conn.uid()), (0, 0, 0));
         assert!(!conn.close_force());
+        conn.begin_close(CloseReason::PeerEof);
+        assert!(conn.first_close_is(CloseReason::PeerEof));
         assert_eq!(conn.last_recv_time().to_bits(), 0);
         assert!(matches!(conn.websocket(), WebSocket::Http));
         assert_eq!(

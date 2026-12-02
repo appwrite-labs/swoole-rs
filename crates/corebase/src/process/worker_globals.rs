@@ -203,16 +203,26 @@ mod tests {
             assert!(with_globals(|globals| globals.detached.load(Relaxed)));
             assert_eq!(Worker::from(&worker).id(), 11);
             assert_eq!(Worker::from(&worker).pid(), 1234);
+            let exit_time = || with_globals(|globals| globals.exit_time.load(Relaxed));
+            assert_eq!(exit_time(), 0, "init starts with no exit budget");
             swr_v1_worker_shutdown(Worker::from(&worker));
             assert_eq!(
                 Worker::from(&worker).status(),
                 Some(crate::process::worker_record::WorkerStatus::Exit)
             );
             assert!(worker_is_shutdown());
+            // The first shutdown starts the max_wait_time budget, whichever path stops the
+            // worker; a later one keeps it, and init clears it (#6057).
+            let started = exit_time();
+            assert!(started > 0);
+            swr_v1_worker_shutdown(Worker::from(&worker));
+            assert_eq!(exit_time(), started);
             worker_global_stopped();
             assert!(!worker_is_running());
             assert!(!with_globals(|globals| globals.detached.load(Relaxed)));
             assert!(current_worker().is_null());
+            swr_v1_worker_init(Worker::from(&worker));
+            assert_eq!(exit_time(), 0, "a re-initialised worker starts clean");
         }
     }
 

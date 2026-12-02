@@ -79,6 +79,10 @@ pub(crate) trait Connection {
     /// `reactor->trigger_close_event(event)`.
     fn close(&mut self);
     fn send(&mut self, reply: Reply);
+    /// Reject this HTTP request before closing its transport.
+    fn reject(&mut self, reply: Reply) {
+        self.send(reply);
+    }
     /// Frees the socket's receive buffer when larger than twice `SW_BUFFER_SIZE_BIG`
     /// (`if_empty`: and empty). Whether it did.
     fn release(&mut self, if_empty: bool) -> bool;
@@ -254,7 +258,7 @@ fn http(n: &mut impl Connection) -> bool {
             Step::Receive => receive(n),
             Step::Parse => parse(n),
             Step::Reply(reply) => {
-                n.send(reply);
+                n.reject(reply);
                 Step::Close
             }
             Step::Close => {
@@ -882,6 +886,26 @@ pub(crate) mod tests {
         let mut f = fake(&[&[GET, GET].concat()]);
         run(Readable::Http, &mut f);
         assert_eq!(f.dispatched, [GET.to_vec(), GET.to_vec()], "two dispatches");
+    }
+
+    #[test]
+    fn ambiguous_lengths_close_before_static_selection() {
+        for request in [
+            &b"GET / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 0\r\n\r\nabc"[..],
+            b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let mut f = fake(&[request]);
+            f.buf.extend(128);
+            run(Readable::Http, &mut f);
+            assert_eq!(f.sent, [Reply::BadRequest], "400 for {request:?}");
+            assert!(f.effects.contains(&Effect::Close), "closed for {request:?}");
+            assert!(
+                !f.effects.contains(&Effect::Static) && f.dispatched.is_empty(),
+                "neither served nor dispatched for {request:?}"
+            );
+        }
     }
 
     #[test]

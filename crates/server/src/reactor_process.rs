@@ -169,6 +169,11 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
     }
     let waited = hybrid().step(serv, Step::ReactorWait);
     if swoole_rs_corebase::process::pool::bailout_pending() {
+        // The single worker leaves its worker scope here. Release its accepted
+        // sockets while their request buffers and the reactor are still live.
+        if serv.ran_its_single_worker_here() {
+            crate::event_worker::native::clean_worker_connections(serv);
+        }
         return false;
     }
     // Close every connection.
@@ -203,7 +208,7 @@ fn on_close(reactor: Running<'_>, event: &mut Event) -> bool {
     let reactor = Reactor::running(reactor);
     reactor
         .server()
-        .is_some_and(|serv| peer_close(serv, reactor, event))
+        .is_some_and(|serv| peer_close(serv, reactor, event, false))
 }
 
 /// `ReactorProcess_onTimeout`: close the connections idle past the heartbeat, or
@@ -227,6 +232,7 @@ pub(crate) fn heartbeat(serv: view::Server<'_>, reactor: Reactor) {
                 serv,
                 reactor,
                 &conn.event(i16::from(conn.reactor_id()), FD_SESSION),
+                false,
             );
         },
     );
@@ -381,7 +387,7 @@ mod tests {
         let (serv, reactor) = (live.server(), live.reactor());
         let conn = session(&live, 1);
         let fd = conn.fd();
-        assert!(peer_close(serv, reactor, &conn.event(0, 0)));
+        assert!(peer_close(serv, reactor, &conn.event(0, 0), false));
         let listener = u16::try_from(live.listener_fd).unwrap();
         let notify = Call::Notify(c_long::from(fd), 0, 4, listener);
         assert_eq!(calls(), [notify], "the worker hears");
@@ -390,10 +396,10 @@ mod tests {
 
         let conn = session(&live, 2);
         conn.set_close_queued(true);
-        assert!(peer_close(serv, reactor, &conn.event(0, 0)));
+        assert!(peer_close(serv, reactor, &conn.event(0, 0), false));
         assert_eq!(calls(), [], "a queued close closes now");
         assert!(closed(conn));
-        assert!(!peer_close(serv, reactor, &conn.event(0, 0)), "gone");
+        assert!(!peer_close(serv, reactor, &conn.event(0, 0), false), "gone");
     }
 
     #[test]
@@ -401,7 +407,12 @@ mod tests {
         let (live, _clients) = accepted();
         let conn = session(&live, 1);
         crate::hybrid::tests::FAIL_NOTIFY.set(true);
-        assert!(peer_close(live.server(), live.reactor(), &conn.event(0, 0)));
+        assert!(peer_close(
+            live.server(),
+            live.reactor(),
+            &conn.event(0, 0),
+            false
+        ));
         assert!(closed(conn));
     }
 
@@ -411,13 +422,13 @@ mod tests {
         let (serv, reactor) = (live.server(), live.reactor());
         let conn = session(&live, 1);
         assert!(reactor.del(*conn.socket().unwrap()));
-        assert!(peer_close(serv, reactor, &conn.event(0, 0)));
+        assert!(peer_close(serv, reactor, &conn.event(0, 0), false));
         let listener = u16::try_from(live.listener_fd).unwrap();
         assert_eq!(
             calls(),
             [Call::Notify(c_long::from(conn.fd()), 0, 4, listener)]
         );
-        assert!(peer_close(serv, reactor, &conn.event(0, 0)));
+        assert!(peer_close(serv, reactor, &conn.event(0, 0), false));
         assert_eq!(calls(), []);
         assert!(conn.is_active(), "the worker closes it");
     }

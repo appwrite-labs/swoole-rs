@@ -13,11 +13,29 @@ use std::{
 use swoole_rs_corebase::CellExt;
 use swoole_rs_zend::{
     Call, Minit, Owned, OwnedArray, Value, bailout,
-    thread::{Entered, Prologue, Stdio, Steps},
+    thread::{Entered, ExitStatus, Prologue, Stdio, Steps},
 };
 
 /// PHP threads running, the main thread included.
 static THREADS: AtomicUsize = AtomicUsize::new(1);
+
+/// One PHP thread reserved in [`THREADS`]. Its creator owns the reservation
+/// before starting the OS thread, then transfers it to that thread.
+#[must_use = "dropping the reservation removes the active thread"]
+pub(crate) struct ActiveThread;
+
+impl ActiveThread {
+    pub(crate) fn reserve() -> Self {
+        THREADS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ActiveThread {
+    fn drop(&mut self) {
+        THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 thread_local! {
     /// The thread's arguments (`Thread::getArguments()`), if any, released by
@@ -53,7 +71,11 @@ pub fn run(
     entered: impl FnOnce(),
     left: impl FnOnce(c_int),
 ) {
-    run_entry(fresh, file, false, argv, None, entered, left);
+    let active = ActiveThread::reserve();
+    entered();
+    let status = run_entry(fresh, file, false, argv, None, request::main_request);
+    drop(active);
+    left(status.0);
 }
 
 pub(crate) fn run_entry(
@@ -62,16 +84,13 @@ pub(crate) fn run_entry(
     internal: bool,
     argv: Option<Arguments>,
     result: Option<&std::sync::OnceLock<Box<[u8]>>>,
-    entered: impl FnOnce(),
-    left: impl FnOnce(c_int),
-) {
-    THREADS.fetch_add(1, Ordering::SeqCst);
-    entered();
+    main_request: impl FnOnce() -> (Option<CString>, c_int, Option<Box<[u8]>>),
+) -> ExitStatus {
     // A C string, as Zend opens it.
     let text = file.split(|byte| *byte == 0).next().unwrap_or_default();
     let file = CString::new(text).unwrap_or_default();
     let thread = Entered::enter(fresh);
-    let (path, argc, argv_serialized) = request::main_request();
+    let (path, argc, argv_serialized) = main_request();
     swoole_rs_corebase::swoole_thread_init(false);
     let mut start = Start {
         result,
@@ -84,10 +103,7 @@ pub(crate) fn run_entry(
     drop(file);
     swoole_rs_corebase::swoole_thread_clean(false);
     thread.leave();
-    THREADS.fetch_sub(1, Ordering::SeqCst);
-    // Published only after RSHUTDOWN and TSRM cleanup (v6.3.0): an owner that sees
-    // the thread gone may rely on its resources being released.
-    left(status.0);
+    status
 }
 
 impl Steps for Start<'_> {
@@ -262,4 +278,18 @@ pub(crate) fn info() -> Owned {
     let threads = i64::try_from(sw_active_thread_count()).unwrap_or(i64::MAX);
     info.insert_long(b"thread_num", threads);
     info.into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActiveThread, sw_active_thread_count};
+
+    #[test]
+    fn active_thread_reservation_counts_until_drop() {
+        let before = sw_active_thread_count();
+        let active = ActiveThread::reserve();
+        assert_eq!(sw_active_thread_count(), before + 1);
+        drop(active);
+        assert_eq!(sw_active_thread_count(), before);
+    }
 }

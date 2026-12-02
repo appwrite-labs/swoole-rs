@@ -107,7 +107,12 @@ fn caller_boundaries_reject_large_arrays_and_preserve_existing_words() {
     let word = pool::PooledWord::<AtomicU32>::allocate().unwrap();
     word.store(42, Ordering::Relaxed);
     let capacity = pool::memory_size();
-    assert!(pool::alloc(crate::constants::SW_GLOBAL_MEMORY_PAGESIZE / 2 + 1).is_null());
+    // Past half a page is upstream's `std::invalid_argument`, which `ProcessPool::create`
+    // reports as a too-large `worker_num` (#6058).
+    assert_eq!(
+        pool::alloc(crate::constants::SW_GLOBAL_MEMORY_PAGESIZE / 2 + 1),
+        Err(AllocationError::InvalidSize)
+    );
     assert!(
         pool::words::<AtomicU32>(crate::constants::SW_GLOBAL_MEMORY_PAGESIZE as usize / 8 + 1)
             .is_none()
@@ -118,7 +123,7 @@ fn caller_boundaries_reject_large_arrays_and_preserve_existing_words() {
     let next = pool::PooledWord::<AtomicU32>::allocate().unwrap();
     assert_eq!(next.load(Ordering::Relaxed), 0);
     pool::delete();
-    assert!(pool::alloc(8).is_null());
+    assert!(pool::alloc(8).is_err());
     assert!(pool::PooledWord::<AtomicU32>::allocate().is_none());
     assert_eq!(word.load(Ordering::Relaxed), 42);
 }

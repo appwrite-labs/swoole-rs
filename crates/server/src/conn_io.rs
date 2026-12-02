@@ -16,7 +16,7 @@ use swoole_rs_corebase::buffer::EntryKind;
 use swoole_rs_corebase::buffer::string::with_thread_buffer;
 use swoole_rs_corebase::constants::SW_SEND_BUFFER_SIZE;
 use swoole_rs_corebase::reactor::{Event, Heap, SendStall, Socket, SocketFields, what_event_want};
-use swoole_rs_corebase::timer::{del_id, delay_held};
+use swoole_rs_corebase::timer::{Held, del_id, delay_held};
 use swoole_rs_corebase::tls::upstream as tls;
 use swoole_rs_corebase::tls::{Accept, DtlsRead};
 use swoole_rs_corebase::{CCast, CellExt, DataHead, microtime};
@@ -155,7 +155,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
     if process && max != 0 && conn.timer().is_none() && conn.recv_queued_bytes().load(SeqCst) > max
     {
         conn.set_waiting_time(1);
-        if resume_timer(conn) {
+        if resume_timer(conn, sock) {
             reactor.interest(sock, swoole_rs_corebase::reactor::Interest::RemoveRead);
         }
     }
@@ -306,43 +306,39 @@ fn client_cert_file(port: &PortConfig) -> bool {
         .is_some_and(|settings| settings.has_client_cert())
 }
 
-/// Arms `conn`'s resume timer for its paused `socket`, after its waiting time.
-///
-/// The connection's own socket, which deletes this timer before it goes.
-fn resume_timer(conn: Connection<'_>) -> bool {
-    let (msec, fd) = (c_long::from(conn.waiting_time()), c_long::from(conn.fd()));
-    let timer = swoole_rs_corebase::timer::add_fn(msec, false, move || {
-        // The server of the reactor that armed the timer: this thread's.
-        if let Some(serv) = Reactor::current().and_then(Reactor::server) {
-            resume_data_receiving(serv, fd);
+/// Arm the receive throttle for this session and transport.
+fn resume_timer(conn: Connection<'_>, sock: Heap<'_>) -> bool {
+    let session = conn.session_id();
+    let transport = sock.as_ptr().addr();
+    let timer = swoole_rs_corebase::timer::add_fn(conn.waiting_time().into(), false, move || {
+        if let Some(serv) = Reactor::current().and_then(Reactor::server)
+            && let Some(firing) = swoole_rs_corebase::timer::firing()
+        {
+            resume_data_receiving(serv, session, transport, firing);
         }
     });
     conn.set_timer(timer);
     timer.is_some()
 }
 
-/// `ReactorThread_resume_data_receiving`, the timer of a paused session socket: back
-/// off (doubling up to 1024ms) while the workers still hold too many bytes, then
-/// read again. The connection's close deletes the timer, so `fd`'s slot is its own.
-fn resume_data_receiving(serv: view::Server<'_>, fd: c_long) {
-    let state = serv.state();
-    let Some((conn, socket)) = state
-        .connection(fd, Lookup::ByFd)
-        .and_then(|conn| Some((conn, conn.socket()?)))
-    else {
+/// Release only the throttle this timer installed, then reconsider receive interest.
+fn resume_data_receiving(serv: view::Server<'_>, session: c_long, transport: usize, firing: Held) {
+    let Some(conn) = serv.verified(session) else {
         return;
     };
-    if conn.recv_queued_bytes().load(SeqCst) > state.config_ref().max_queued_bytes.get() {
-        let waiting = conn.waiting_time();
-        if waiting != MAX_WAITING_TIME {
-            conn.set_waiting_time(waiting.saturating_mul(2));
-        }
-        if resume_timer(conn) {
-            return;
-        }
+    let Some(socket) = conn.socket().filter(|s| s.as_ptr().addr() == transport) else {
+        return;
+    };
+    if conn.timer() != Some(firing) {
+        return;
     }
-    // The firing timer's reactor: this thread's.
     conn.set_timer(None);
+    if !conn.close_requested()
+        && conn.recv_queued_bytes().load(SeqCst) > serv.config().max_queued_bytes.get()
+    {
+        conn.set_waiting_time(conn.waiting_time().saturating_mul(2).min(MAX_WAITING_TIME));
+        resume_timer(conn, socket);
+    }
     crate::send::resume_read(Reactor::thread(), conn, socket);
 }
 
@@ -447,18 +443,42 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
 
 /// `ReactorThread_onClose`: the peer closed. Close now when nobody is told or a
 /// close is already queued, else mark the connection and notify the worker once.
-pub(crate) fn peer_close(serv: view::Server<'_>, reactor: Reactor, event: &Event) -> bool {
-    let state = serv.state();
-    let fd = event.fd();
-    let conn = state.connection(c_long::from(fd), Lookup::ByFd);
-    let (Some(conn), Some(sock)) = (conn.filter(|conn| conn.is_active()), event.socket()) else {
+pub(crate) fn peer_close(
+    serv: view::Server<'_>,
+    reactor: Reactor,
+    event: &Event,
+    reset: bool,
+) -> bool {
+    let (Some(conn), Some(sock)) = (
+        serv.state().connection(event.fd().into(), Lookup::ByFd),
+        event.socket(),
+    ) else {
         return false;
     };
-    if state.config_ref().disable_notify.get() {
-        return close_connection(serv, reactor, Some(sock));
+    if !conn.is_active()
+        || conn
+            .socket()
+            .is_none_or(|own| own.as_ptr() != sock.as_ptr())
+    {
+        return false;
     }
+    let reason = if sock.read(SocketFields::received_eof) {
+        crate::CloseReason::PeerEof
+    } else if conn.close_errno() != 0 {
+        crate::CloseReason::IoError
+    } else {
+        crate::CloseReason::SocketEvent
+    };
     if !sock.read(SocketFields::has_left_reactor) && !reactor.del(*sock) {
         return false;
+    }
+    conn.begin_close(reason);
+    if reset {
+        conn.set_close_force(true);
+        conn.set_close_reset(true);
+    }
+    if serv.config().disable_notify.get() {
+        return close_connection(serv, reactor, Some(sock));
     }
     if conn.close_queued() {
         return close_connection(serv, reactor, Some(sock));
@@ -467,7 +487,7 @@ pub(crate) fn peer_close(serv: view::Server<'_>, reactor: Reactor, event: &Event
         return true;
     }
     // The connection is no longer available.
-    conn.set_peer_closed(fin_ends(BUILT_PREQUEUE, state, conn));
+    conn.set_peer_closed(fin_ends(BUILT_PREQUEUE, serv.state(), conn));
     if conn.peer_closed() && !conn.close_reset() {
         sock.read(|s| s.finish_stream(false));
     }
@@ -512,6 +532,7 @@ pub(crate) fn forward_close(serv: view::Server<'_>, reactor: Reactor, head: &Dat
     if usize::from(conn.reactor_id()) != usize::from(reactor.handle().id()) {
         return false;
     }
+    conn.begin_close(crate::CloseReason::Application);
     let worker = u16::try_from(head.reserved)
         .ok()
         .and_then(|id| serv.worker_record(id).map(|worker| (id, worker.pid())));
@@ -535,12 +556,7 @@ pub(crate) fn forward_close(serv: view::Server<'_>, reactor: Reactor, head: &Dat
     }
     conn.set_close_actively(true);
     conn.prevent_connect(head.fd);
-    if c_int::from(head.ext_flags) & crate::factory::CLOSE_RESET != 0 {
-        conn.set_close_reset(true);
-    }
-    if c_int::from(head.ext_flags) & crate::factory::CLOSE_ABORT != 0 {
-        conn.set_close_force(true);
-    }
+    conn.apply_close_flags(head.ext_flags);
     // The owner has applied the flags. Deliver to this logical worker directly,
     // including on retries, without running active-close dispatch again.
     let mut close = SendData::empty(DataHead {
@@ -742,8 +758,8 @@ pub(crate) fn close_owned_connection(
         conn.set_timer(None);
     }
     let removed = sock.read(SocketFields::has_left_reactor);
-    // A TLS close notify that cannot be sent now goes behind the queued output.
-    if BUILT_PREQUEUE && owes_close_notify(conn, *sock) {
+    // A live reactor can finish the TLS close after draining queued output.
+    if BUILT_PREQUEUE && !reactor.handle().destroyed() && owes_close_notify(conn, *sock) {
         if !conn.close_queued() {
             queue_close(conn, *sock);
         }
@@ -793,6 +809,11 @@ pub(crate) fn close_owned_connection(
     }
     {
         let _guard_slot = conn.hold_slot();
+        conn.begin_close(if conn.recv_shutdown() {
+            crate::CloseReason::WorkerShutdown
+        } else {
+            crate::CloseReason::ServerError
+        });
         if let Some(session) = state.session(conn.session_id()) {
             session.set_fd(0);
         }
@@ -863,7 +884,7 @@ fn lower_max_fd(state: &crate::ServerState, fd: c_int) {
         return;
     };
     let bounds = state.fd_bounds(gs);
-    state.locked.lock();
+    let _guard = state.locked.lock();
     if fd == bounds.max_fd() {
         let mut find = fd - 1;
         while !state
@@ -875,7 +896,6 @@ fn lower_max_fd(state: &crate::ServerState, fd: c_int) {
         }
         bounds.max_fd.store(find, Relaxed);
     }
-    state.locked.unlock();
 }
 
 #[cfg(test)]
@@ -940,6 +960,7 @@ pub(crate) mod tests {
         let session_id = two.session_id();
         assert!(close_connection(serv, reactor, two.socket()));
         assert!(closed(two));
+        assert!(two.first_close_is(crate::CloseReason::ServerError));
         assert_eq!(bounds.max_fd(), one.fd(), "down to the open session");
         let session = live.state().session(session_id).unwrap();
         assert_eq!(session.fd(), 0, "the session is clear");
@@ -956,6 +977,44 @@ pub(crate) mod tests {
         );
         assert!(!close_connection(serv, reactor, None));
         assert_eq!(calls(), [], "nobody is told");
+    }
+
+    // core-tests/src/server/connection_state.cpp
+    #[test]
+    fn abort_escalation_preserves_first_close_reason() {
+        thread_local! { static CALLBACKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) }; }
+        CALLBACKS.set(0);
+        let (live, _clients) = accepted();
+        let (serv, conn) = (live.server(), session(&live, 1));
+        let id = conn.session_id();
+        serv.set_callback(crate::callbacks::Callback::Close(|_, _| {
+            CALLBACKS.set(CALLBACKS.get() + 1);
+        }));
+        // The process worker runs the callback and sends CLOSE to the fixture's
+        // reactor pipe. The transport stays live until its owner consumes CLOSE.
+        assert!(crate::base_factory::end(
+            serv,
+            id,
+            crate::factory::CLOSE_ACTIVELY
+        ));
+        assert!(!conn.close_force());
+        conn.set_close_errno(u16::try_from(libc::EIO).unwrap());
+        assert!(peer_close(serv, live.reactor(), &conn.event(0, 0), true));
+        assert!(conn.close_force());
+        assert!(conn.close_reset());
+        assert!(conn.first_close_is(crate::CloseReason::Application));
+        assert_eq!(CALLBACKS.get(), 1);
+        assert!(crate::send::send_event_to_connection(
+            serv,
+            &DataHead {
+                fd: id,
+                kind: ServerEvent::Close.code(),
+                ..DataHead::default()
+            },
+            &[]
+        ));
+        assert!(closed(conn));
+        assert_eq!(CALLBACKS.get(), 1);
     }
 
     #[test]
@@ -976,7 +1035,8 @@ pub(crate) mod tests {
             Some(0)
         );
         let event = conn.event(0, 0);
-        assert!(peer_close(serv, reactor, &event));
+        assert!(peer_close(serv, reactor, &event, false));
+        assert!(conn.first_close_is(crate::CloseReason::PeerEof));
         let close = Call::Notify(
             c_long::from(fd),
             0,
@@ -997,10 +1057,10 @@ pub(crate) mod tests {
 
         let conn = session(&live, 2);
         conn.set_close_queued(true);
-        assert!(peer_close(serv, reactor, &conn.event(0, 0)));
+        assert!(peer_close(serv, reactor, &conn.event(0, 0), false));
         assert_eq!(calls(), [], "a queued close closes now");
         assert!(closed(conn));
-        assert!(!peer_close(serv, reactor, &conn.event(0, 0)), "gone");
+        assert!(!peer_close(serv, reactor, &conn.event(0, 0), false), "gone");
     }
 
     #[test]
@@ -1008,7 +1068,12 @@ pub(crate) mod tests {
         let (mut live, _clients) = accepted();
         drop(live.tables_mut().take_reactor_threads());
         let conn = session(&live, 1);
-        assert!(peer_close(live.server(), live.reactor(), &conn.event(0, 0)));
+        assert!(peer_close(
+            live.server(),
+            live.reactor(),
+            &conn.event(0, 0),
+            false
+        ));
         assert!(closed(conn));
         assert_eq!(calls(), []);
     }
@@ -1019,7 +1084,7 @@ pub(crate) mod tests {
         live.server().config().disable_notify.set(true);
         let conn = session(&live, 1);
         let event = conn.event(0, 0);
-        assert!(peer_close(live.server(), live.reactor(), &event));
+        assert!(peer_close(live.server(), live.reactor(), &event, false));
         assert!(closed(conn));
         assert_eq!(calls(), []);
     }
@@ -1208,6 +1273,69 @@ pub(crate) mod tests {
         read(serv, reactor, &mut conn.event(0, 0));
         assert_eq!(conn.waiting_time(), 0, "base mode");
         assert_eq!(reads().len(), 3);
+    }
+
+    #[test]
+    fn receive_throttle_only_rearms_its_own_live_transport() {
+        let (live, _clients) = reading();
+        let (serv, conn) = (live.server(), session(&live, 1));
+        let socket = conn.socket().unwrap().as_ptr().addr();
+        let id = conn.session_id();
+        serv.config().max_queued_bytes.set(8);
+        conn.recv_queued_bytes().store(9, SeqCst);
+        read(serv, live.reactor(), &mut conn.event(0, 0));
+        let firing = conn.timer().unwrap();
+        for (session, transport, timer) in [
+            (id, socket, Held::detached(1)),
+            (
+                id,
+                session(&live, 2).socket().unwrap().as_ptr().addr(),
+                firing,
+            ),
+            (0, socket, firing),
+        ] {
+            resume_data_receiving(serv, session, transport, timer);
+            assert_eq!(conn.timer(), Some(firing));
+            assert_eq!(conn.waiting_time(), 1);
+        }
+
+        resume_data_receiving(serv, id, socket, firing);
+        let replacement = conn.timer().unwrap();
+        assert_ne!(replacement, firing);
+        assert_eq!(conn.waiting_time(), 2);
+        del_id(firing);
+        conn.set_closing(true);
+        resume_data_receiving(serv, id, socket, replacement);
+        assert!(conn.timer().is_none(), "a closing connection cannot rearm");
+        assert_eq!(conn.waiting_time(), 2);
+        assert!(
+            !conn
+                .socket()
+                .unwrap()
+                .read(|s| s.registered_for(Events::READ))
+        );
+        del_id(replacement);
+    }
+
+    #[test]
+    fn releasing_the_receive_throttle_preserves_pause_and_shutdown() {
+        for shutdown in [false, true] {
+            let (live, _clients) = reading();
+            let conn = session(&live, 1);
+            let serv = live.server();
+            serv.config().max_queued_bytes.set(8);
+            conn.recv_queued_bytes().store(9, SeqCst);
+            read(serv, live.reactor(), &mut conn.event(0, 0));
+            let firing = conn.timer().unwrap();
+            conn.set_recv_paused(!shutdown);
+            conn.set_recv_shutdown(shutdown);
+            conn.recv_queued_bytes().store(0, SeqCst);
+            let sock = conn.socket().unwrap();
+            resume_data_receiving(serv, conn.session_id(), sock.as_ptr().addr(), firing);
+            assert!(conn.timer().is_none());
+            assert!(!sock.read(|s| s.registered_for(Events::READ)));
+            del_id(firing);
+        }
     }
 
     // core-tests/src/server/connection_state.cpp: same published transport and missing DTLS session.

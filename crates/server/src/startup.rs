@@ -419,7 +419,16 @@ pub(crate) fn start_master_thread(serv: view::Server<'_>, reactor: Reactor) -> b
         hybrid().step(serv, Step::ReactorBarrier);
     }
     if mode == Mode::Process {
+        let ready = single
+            || config.heartbeat_check_interval.get() == 0
+            || hybrid().step(serv, Step::StartHeartbeat);
         hybrid().step(serv, Step::ManagerBarrier);
+        if !ready {
+            hybrid().step(serv, Step::EventFree);
+            destroy(serv);
+            state.unlink_pid();
+            return false;
+        }
     } else if mode == Mode::Thread {
         hybrid().step(serv, Step::StartManagerThread);
     }
@@ -954,6 +963,7 @@ mod tests {
                 .collect();
             (result, ran)
         };
+        config(&live).heartbeat_check_interval.set(1);
         assert_eq!(
             master(Mode::Process),
             (
@@ -962,6 +972,7 @@ mod tests {
                     TimerReinit,
                     MasterTimer,
                     ReactorBarrier,
+                    StartHeartbeat,
                     ManagerBarrier,
                     EventWait
                 ])

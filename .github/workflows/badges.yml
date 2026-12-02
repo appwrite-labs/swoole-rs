@@ -34,7 +34,7 @@ jobs:
           ref: main
       # ast-grep's Python API, which tools/budget.py counts with, at the version install.sh pins.
       # The runner's Python has no pip, so uv puts it in the user's site directory.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: uv
       - name: Install ast-grep
@@ -50,7 +50,9 @@ jobs:
       #   and the ratchet.
       # Latest-wins cancels most runs, so they are skipped before the limit, or 20 of them hide
       # every finished run. One call lists a run's artifacts, and only what it has is downloaded
-      # (#3257). A refused API call fails the step instead of leaving a badge stale silently.
+      # (#3257). A refused API call fails the step instead of leaving a badge stale silently, and
+      # so do downloads tools/download.sh's retries can't finish, before any partial set of
+      # shards reaches a badge (#6047).
       # Not on a push: a push changes none of these results, and they cost about 30 calls of
       # the hourly API limit every job shares. The checkout's badges are still rewritten.
       - name: Find merge-tier runs
@@ -77,7 +79,7 @@ jobs:
               if [ -n "$missing" ]; then
                 echo "::warning::run $run has no$missing gate"
               else
-                gh run download "$run" "${wanted[@]}" -D gate
+                tools/download.sh "$run" gate "${wanted[@]}"
                 if [ -f gate/phpt/phpt.json ]; then echo "gate=$sha" >> "$GITHUB_OUTPUT"; else rm -rf gate; fi
               fi
             fi
@@ -85,7 +87,7 @@ jobs:
               dir=cg
               [ -d cg ] && dir=cg-previous
               # Each shard's callgrind-N artifact holds its own callgrind.json; merge the workloads.
-              gh run download "$run" -p 'callgrind-*' -D "$dir"
+              tools/download.sh "$run" "$dir" -p 'callgrind-*'
               jq -s '.[0] + {instructions_per_request: (map(.instructions_per_request) | add)}' "$dir"/callgrind-*/callgrind.json > "$dir/callgrind.json" 2>/dev/null || :
               if [ ! -s "$dir/callgrind.json" ]; then
                 rm -rf "$dir"

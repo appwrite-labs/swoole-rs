@@ -7,12 +7,11 @@ use core::sync::atomic::Ordering::Relaxed;
 fn callbacks_can_change_bounds_without_changing_the_scan() {
     let (live, _clients) = accepted();
     let mut seen = Vec::new();
-    each_connection(live.state(), |conn| {
+    connections(live.state()).for_each(|conn| {
         seen.push(conn.session_id());
         // A close or accept can take this same lock from inside a callback.
-        live.state().locked.lock();
+        let _guard = live.state().locked.lock();
         live.server().fd_bounds().max_fd.store(conn.fd(), Relaxed);
-        live.state().locked.unlock();
     });
     seen.sort_unstable();
     assert_eq!(seen, [1, 2]);
@@ -83,11 +82,10 @@ fn bounds_snapshot_keeps_concurrent_updates_together() {
         scope.spawn(|| {
             for i in 0..2000 {
                 let (first, last) = if i % 2 == 0 { (30, 40) } else { (10, 20) };
-                lock.lock();
+                let _guard = lock.lock();
                 bounds.min_fd.store(first, Relaxed);
                 std::thread::yield_now();
                 bounds.max_fd.store(last, Relaxed);
-                lock.unlock();
             }
         });
         for _ in 0..2000 {

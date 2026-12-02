@@ -32,6 +32,13 @@ pub struct Info {
     pub removed: bool,
 }
 
+/// The issued handle of the callback running on this thread, if any.
+#[must_use]
+pub fn firing() -> Option<crate::timer_key::Held> {
+    let timer = crate::timer::wrapper::current()?;
+    crate::timer_key::Held::new(timer.generation(), timer.lend(|queue| queue.active_id))
+}
+
 /// A Rust-owned timer node; callers retain issued IDs instead of its layout. Its
 /// metadata (deadline, counts, removal, kind) lives in the queue's view of it.
 pub(crate) struct TimerNode {

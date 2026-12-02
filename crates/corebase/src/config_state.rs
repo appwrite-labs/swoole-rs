@@ -201,6 +201,20 @@ fn set_task_path(
     Ok(())
 }
 
+/// `swoole_mkdir_recursive`'s warning for a `dir` too long to create: `PATH_MAX` holds the
+/// trailing NUL and the separator it appends when `dir` doesn't end in one (v6.3.0
+/// `src/core/base.cc`).
+fn warn_too_long(dir: &[u8]) {
+    let limit = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX)
+        - if dir.last() == Some(&b'/') { 1 } else { 2 };
+    crate::log::error_log(
+        LOG_WARNING,
+        NAME_TOO_LONG,
+        c"swoole_mkdir_recursive",
+        format_args!("mkdir() failed. Path exceeds the limit of {limit} characters"),
+    );
+}
+
 /// `bool swoole_set_task_tmpdir(const std::string &dir)` under its lock, with
 /// upstream's warnings.
 #[expect(
@@ -219,15 +233,7 @@ pub fn set_task_tmpdir(dir: &CStr) -> bool {
             let failed = failed.to_string_lossy();
             crate::log::sys_warning_errno(code, mkdir, format_args!("mkdir('{failed}') failed"));
         }
-        Err(TaskDir::Mkdir(_)) => crate::log::error_log(
-            LOG_WARNING,
-            NAME_TOO_LONG,
-            mkdir,
-            format_args!(
-                "mkdir() failed. Path exceeds the limit of {} characters",
-                libc::PATH_MAX - 1
-            ),
-        ),
+        Err(TaskDir::Mkdir(_)) => warn_too_long(dir.to_bytes()),
         _ => {}
     }
     let origin = c"swoole_set_task_tmpdir";
@@ -257,6 +263,35 @@ const NAME_TOO_LONG: i32 = swoole_rs_error::ErrorCode::SW_ERROR_NAME_TOO_LONG as
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task directory mkdir refuses for length warns with v6.3.0's limit, which counts
+    /// the separator mkdir appends to a path without a trailing slash (#6058). This module
+    /// sorts before `global`, whose record test runs in its own process (#6066).
+    #[test]
+    fn a_too_long_task_dir_warns_with_upstreams_limit() {
+        crate::process::methods::tests::install();
+        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
+        // Without a trailing slash mkdir appends one, so PATH_MAX - 1 bytes are too many;
+        // with one, PATH_MAX bytes are.
+        let name = "a".repeat(path_max - 2);
+        for dir in [format!("/{name}"), format!("/{name}/")] {
+            assert!(!set_task_tmpdir(&CString::new(dir).unwrap()));
+        }
+        let expected = [path_max - 2, path_max - 1].map(|limit| {
+            (
+                swoole_rs_error::ErrorCode::SW_ERROR_NAME_TOO_LONG as i32,
+                format!("mkdir() failed. Path exceeds the limit of {limit} characters"),
+            )
+        });
+        let warned = crate::process::methods::tests::logged("swoole_mkdir_recursive");
+        assert_eq!(
+            warned
+                .into_iter()
+                .map(|entry| (entry.2, entry.3))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 
     fn path() -> Vec<u8> {
         task_tmpfile().to_bytes().to_vec()

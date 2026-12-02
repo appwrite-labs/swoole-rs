@@ -387,7 +387,9 @@ fn options(s: &Settings, object: ServerObject<'_>) -> Result<Option<ZString>, St
     if !swoole_rs_phpcoroutines::set_coroutine_option(vht) {
         return Err(Stop);
     }
-    swoole_rs_phpswoole::php_swoole_set_aio_option(vht);
+    if !swoole_rs_phpswoole::php_swoole_set_aio_option(vht) {
+        return Err(Stop);
+    }
     s.string_option(c"chroot", |v| s.text(ServerText::Chroot, v))?;
     s.string_option(c"user", |v| s.text(ServerText::User, v))?;
     s.string_option(c"group", |v| s.text(ServerText::Group, v))?;

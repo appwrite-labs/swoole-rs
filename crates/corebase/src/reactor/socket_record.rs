@@ -835,6 +835,12 @@ impl SocketFields {
         self.recv_eof = self.is_stream();
     }
 
+    /// Whether a stream receive observed EOF.
+    #[must_use]
+    pub fn received_eof(&self) -> bool {
+        self.recv_eof
+    }
+
     /// Signal EOF before notifying the worker of a peer FIN or idle expiry.
     pub fn finish_stream(&self, idle: bool) {
         if self.recv_eof {

@@ -303,13 +303,14 @@ pub fn add<'a>(
     drop(guard);
 
     let bounds = state.fd_bounds(gs);
-    state.locked.lock();
-    if fd > bounds.max_fd() {
-        bounds.max_fd.store(fd, Relaxed);
-    } else if fd < bounds.min_fd() {
-        bounds.min_fd.store(fd, Relaxed);
+    {
+        let _guard = state.locked.lock();
+        if fd > bounds.max_fd() {
+            bounds.max_fd.store(fd, Relaxed);
+        } else if fd < bounds.min_fd() {
+            bounds.min_fd.store(fd, Relaxed);
+        }
     }
-    state.locked.unlock();
 
     gs.accept_count.fetch_add(1, Relaxed);
     let port_gs = ls.counters();
@@ -495,11 +496,14 @@ pub(crate) fn begin_idle_close(
     let Some(socket) = conn.socket() else {
         return false;
     };
-    // An elapsed heartbeat cannot retire a session while its live worker still owes onClose.
+    // The owner tracks a pending notification even before a worker PID is
+    // published. Recovery or callback dispatch retires it; another timeout cannot.
     if conn.close_force()
         && conn.closed().load(Relaxed) == 0
-        && let Some((worker, pid)) = conn.close_worker()
-        && serv.worker_record(worker).is_some_and(|w| w.pid() == pid)
+        && conn.close_worker().map_or_else(
+            || conn.close_wait_index() != 0,
+            |(worker, pid)| serv.worker_record(worker).is_some_and(|w| w.pid() == pid),
+        )
     {
         return false;
     }
@@ -509,6 +513,7 @@ pub(crate) fn begin_idle_close(
         || (conn.ssl() && !conn.ssl_ready())
         || socket.read(SocketFields::tls_handshaking)
     {
+        conn.begin_close(crate::CloseReason::IdleTimeout);
         // Publish the close before releasing the lock shared with protect().
         conn.set_close_force(true);
         // Physical cleanup can call back into the server and reacquire this slot.
@@ -523,6 +528,7 @@ pub(crate) fn begin_idle_close(
     if !conn.close_reset() {
         socket.read(|s| s.finish_stream(true));
     }
+    conn.begin_close(crate::CloseReason::IdleTimeout);
     conn.set_close_force(true);
     true
 }

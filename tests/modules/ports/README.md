@@ -12,6 +12,7 @@ inputs and expected values (`cargo test -p swoole-rs-ports --all-features server
 | Upstream TEST | Rust test |
 | --- | --- |
 | `server_port.import` | `methods::tests::server_port_import` (Linux: macOS answers `SO_ACCEPTCONN` with `ENOPROTOOPT`) |
+| `server_port.create_socket_failure_can_retry` | `methods::tests::server_port_create_socket_failure_can_retry` |
 | `server_port.create` | `methods::tests::server_port_create` |
 | `server_port.dgram` | `methods::tests::server_port_dgram` |
 
@@ -217,6 +218,10 @@ retry outcomes, and protocol flags:
 | `ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning` | `ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning` |
 | `late_claimed_registration_is_checked_even_when_the_map_is_nonempty` | `late_claimed_registration_is_checked_even_when_the_map_is_nonempty` |
 
+`ConnectionState.abort_escalation_preserves_first_close_reason` runs under
+the same name in `server::conn_io`. The process worker sends a deferred CLOSE,
+the reactor escalates to an I/O reset, and the queued command retires the session.
+
 These focused recovery ports substitute an already-reaped child PID and a live
 parent PID for the upstream worker fixtures, retaining the original session,
 pending-count and retry assertions. Additional regressions cover original plus
@@ -240,6 +245,11 @@ The close-command retry regression also checks that `getClientInfo()` retains th
 
 ### Send cleanup and heartbeat delivery
 
+- `heartbeat_pipe.rs` ports v6.3.0
+  `ConnectionHandoff.heartbeat_pipe_yields_after_a_bounded_batch_and_keeps_the_remaining_request`,
+  `ConnectionState.background_heartbeat_recent_activity_filter_does_not_acquire_the_slot_lock`
+  and `ConnectionState.background_heartbeat_can_stop_between_close_requests` under the same names.
+  It also checks that the scanner yields only expired, unprotected sessions with the slot lock released.
 - `heartbeat_close.rs` ports v6.3.0 `ConnectionState.delayed_heartbeat_close_rechecks_activity_and_protection`:
   a one-second idle limit, activity refreshed after the candidate, protection toggled before delivery,
   and exactly one notification after unprotect. It also checks owner mismatch, reactor shutdown and retired sessions.

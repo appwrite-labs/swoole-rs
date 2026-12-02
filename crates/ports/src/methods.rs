@@ -1049,6 +1049,19 @@ mod tests {
         sys::close(sock).unwrap();
     }
 
+    #[test]
+    fn server_port_create_socket_failure_can_retry() {
+        let port = unbound_port(1, "127.0.0.1", -1);
+        assert_eq!(create_socket(&port, false), -1);
+        assert!(port.listening_socket().is_none());
+
+        port.port.set(0);
+        assert_eq!(create_socket(&port, false), 0);
+        assert!(port.listening_socket().is_some());
+        assert!(port.port.get() > 0);
+        close_socket(&port);
+    }
+
     /// Upstream's `server_port.create`. `Server::add_port` creates the socket, then the
     /// case does again. `cert_file` is written into its slot, as upstream assigns the
     /// string, without the setter's file check.

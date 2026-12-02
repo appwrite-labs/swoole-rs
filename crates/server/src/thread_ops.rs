@@ -4,13 +4,14 @@
 //! is crates/bus', the methods are this crate's and `corebase::process`' and
 //! crates/ports', reached under their upstream symbols.
 use crate::Mode;
-use crate::reactor_thread::{each_connection, send_event};
+use crate::reactor_thread::{connections, send_event};
 use core::ffi::{c_int, c_long};
-use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::constants::SocketTypeCode;
 use swoole_rs_corebase::reactor::ErrorHandler::ConnectionDefault;
 use swoole_rs_corebase::reactor::Events;
 use swoole_rs_corebase::reactor::SocketFields;
+use swoole_rs_corebase::tls::socket_pair;
+use swoole_rs_corebase::{DataHead, ServerEvent};
 
 use crate::objects::worker_pipe;
 use crate::reactor_handle::Reactor;
@@ -148,6 +149,26 @@ fn init_thread(ctx: &mut ReactorContext<'_>, state: &ServerState, id: u16) -> Op
     {
         return Some(-1);
     }
+    if config.mode_ == Mode::Process
+        && !config.single_thread.get()
+        && config.heartbeat_check_interval.get() > 0
+    {
+        let mut pipe = socket_pair::unix_socket(false, libc::SOCK_DGRAM);
+        let size = swoole_rs_corebase::constants::SW_IPC_BUFFER_MAX_SIZE as usize;
+        if !socket_pair::unix_socket_set_buffer_size(&pipe, size)
+            || pipe
+                .worker_end()
+                .is_none_or(|reader| !handle.add(reader, Events::READ))
+        {
+            socket_pair::drop(&mut pipe);
+            return Some(-1);
+        }
+        // Each PROCESS owner is initialized once, before the master starts the producer.
+        if let Err(mut duplicate) = thread.heartbeat_pipe.set(pipe) {
+            socket_pair::drop(&mut duplicate);
+            return Some(-1);
+        }
+    }
     Some(0)
 }
 
@@ -177,7 +198,7 @@ fn reactor_thread_entry(server: view::Server<'_>, id: u16) {
 
 /// What the heartbeat thread Rust starts runs, its signals blocked, through its
 /// share as [`reactor_thread_entry`] does.
-fn heartbeat_main(server: view::Server<'_>) {
+pub(crate) fn heartbeat_main(server: view::Server<'_>) {
     // Else a process-directed signal (the shutdown's SIGTERM) can land here rather
     // than on the master's signalfd, and its default action kills the master.
     swoole_rs_corebase::signal_block_all();
@@ -189,7 +210,7 @@ fn heartbeat_main(server: view::Server<'_>) {
 }
 
 /// `Server::start_reactor_threads`, in the master: listen, start the reactor
-/// threads (or set up the single one) and the heartbeat, then run the master thread.
+/// threads (or set up the single one and its timer), then run the master thread.
 pub(crate) fn start_reactor_threads(serv: view::Server<'_>) -> bool {
     let state = serv.state();
     let config = state.config_ref();
@@ -235,14 +256,10 @@ pub(crate) fn start_reactor_threads(serv: view::Server<'_>) -> bool {
             });
         }
     }
-    if config.heartbeat_check_interval.get() >= 1 {
-        if single {
-            let timer = heartbeat_timer(state, reactor);
-            config.heartbeat_timer.store(timer);
-        } else {
-            let share = SharedServer::of(serv);
-            ServerState::start_heartbeat(serv, move || heartbeat_main(share.view()));
-        }
+    if single && config.heartbeat_check_interval.get() > 0 {
+        config
+            .heartbeat_timer
+            .store(heartbeat_timer(state, reactor));
     }
     methods::start_master_thread(serv, reactor)
 }
@@ -258,15 +275,22 @@ pub(crate) fn main_loop(serv: view::Server<'_>, id: u16) {
     };
     record.id.set(c_int::from(id));
     crate::objects::set_thread_bus(Some(crate::objects::ThreadBus::Reactor(usize::from(id))));
+    let mode = state.config_ref().mode_;
     if swoole_rs_corebase::reactor::swoole_event_init(0).is_err() {
+        if mode == Mode::Process {
+            methods::reactor_barrier(serv);
+        }
         return;
     }
     ctx.reactor = Some(Reactor::thread());
-    let mode = state.config_ref().mode_;
     if mode != Mode::Thread {
         swoole_rs_corebase::set_thread(crate::THREAD_REACTOR, id);
     }
-    if init_thread(&mut ctx, state, id).unwrap_or(-1) < 0 {
+    let initialized = init_thread(&mut ctx, state, id);
+    if mode == Mode::Process {
+        methods::reactor_barrier(serv);
+    }
+    if initialized != Some(0) {
         swoole_rs_corebase::reactor::swoole_event_free();
         return;
     }
@@ -280,10 +304,6 @@ pub(crate) fn main_loop(serv: view::Server<'_>, id: u16) {
         if swoole_rs_corebase::process::pool::bailout_pending() {
             return;
         }
-    }
-    // Every reactor thread is ready before the master runs.
-    if mode == Mode::Process {
-        methods::reactor_barrier(serv);
     }
     #[expect(
         clippy::let_underscore_must_use,
@@ -320,28 +340,17 @@ fn heartbeat_thread(serv: view::Server<'_>) {
     let state = serv.state();
     while state.heartbeat_running() {
         let now = swoole_rs_corebase::microtime();
-        each_connection(state, |conn| {
-            // Recent activity is an advisory fast filter; every candidate is
-            // checked again under the slot lock before copying its generation.
-            let last_recv = conn.last_recv_time();
-            if !state.heartbeat_running()
-                || last_recv == 0.0
-                || last_recv > now - f64::from(min_idle)
-            {
-                return;
+        for (session, owner) in idle_sessions(serv, now, min_idle) {
+            if !state.heartbeat_running() {
+                break;
             }
-            let candidate = {
-                let _guard = conn.hold_slot();
-                let session = conn.session_id();
-                (session > 0 && conn.is_active() && !serv.healthy(now, conn))
-                    .then(|| (session, conn.reactor_id()))
-            };
-            if let Some((session, owner)) = candidate
-                && state.heartbeat_running()
-            {
-                send_close_force(serv, owner, session);
+            if !send_close_force(serv, owner, session) {
+                swoole_rs_corebase::log::sys_warning(
+                    c"heartbeat_thread",
+                    format_args!("send heartbeat close to reactor#{owner} failed"),
+                );
             }
-        });
+        }
         let interval = state.config_ref().heartbeat_check_interval.get();
         if state.heartbeat_running() {
             std::thread::park_timeout(core::time::Duration::from_secs(u64::from(interval)));
@@ -349,17 +358,40 @@ fn heartbeat_thread(serv: view::Server<'_>) {
     }
 }
 
-/// `serv->get_reactor_pipe_socket(session, conn->reactor_id)` told to close
-/// `session`: the reactor verifies the connection before closing it.
-fn send_close_force(serv: view::Server<'_>, owner: u8, session: c_long) {
-    let state = serv.state();
-    let pipes = i64::from(state.tables_ref().reactor_pipe_num.get());
-    let index = session.checked_rem(pipes).unwrap_or_default();
-    let reactors = i64::from(state.config_ref().reactor_num.get());
-    let id = i64::from(owner) + index * reactors;
-    if let Some(worker) = worker(serv, id) {
-        send_event(worker_pipe(worker, false), session, ServerEvent::CloseForce);
-    }
+/// Recent activity skips the slot lock. Copy the generation and owner under
+/// the lock, then release it before the producer can block writing to the pipe.
+fn idle_sessions(
+    serv: view::Server<'_>,
+    now: f64,
+    min_idle: u16,
+) -> impl Iterator<Item = (c_long, u8)> {
+    connections(serv.state())
+        .take_while(move |_| serv.state().heartbeat_running())
+        .filter_map(move |conn| {
+            let last_recv = conn.last_recv_time();
+            if last_recv == 0.0 || last_recv > now - f64::from(min_idle) {
+                return None;
+            }
+            let _guard = conn.hold_slot();
+            let session = conn.session_id();
+            (session > 0 && conn.is_active() && !serv.healthy(now, conn))
+                .then(|| (session, conn.reactor_id()))
+        })
+}
+
+fn send_close_force(serv: view::Server<'_>, owner: u8, session: c_long) -> bool {
+    let writer = serv
+        .state()
+        .tables_ref()
+        .reactor_thread(usize::from(owner))
+        .and_then(crate::reactor_ops::ThreadRecord::heartbeat_writer);
+    let head = DataHead {
+        fd: session,
+        kind: ServerEvent::CloseForce.code(),
+        reactor_id: owner.into(),
+        ..DataHead::default()
+    };
+    writer.is_some_and(|writer| send_event(writer, &head))
 }
 
 /// `ReactorThread_onPipeRead`: a worker's message.
@@ -385,6 +417,7 @@ fn pipe_read(ctx: &ReactorContext<'_>, event: &Event) -> Option<c_int> {
     let thread = ctx.thread_record()?;
     let bus = thread.message_bus();
     let sock = event.socket()?;
+    let mut closes = 0;
     loop {
         if bus.read_dgram(*sock) <= Some(0) {
             return Some(0);
@@ -427,6 +460,7 @@ fn pipe_read(ctx: &ReactorContext<'_>, event: &Event) -> Option<c_int> {
             }
             Some(ServerEvent::CloseForce) => {
                 crate::reactor_thread::close(serv, reactor, session);
+                closes += 1;
             }
             Some(ServerEvent::CloseForward) => {
                 if serv.config().mode_ == Mode::Process {
@@ -442,6 +476,9 @@ fn pipe_read(ctx: &ReactorContext<'_>, event: &Event) -> Option<c_int> {
             }
         }
         bus.pop();
+        if closes == 64 {
+            return Some(0);
+        }
     }
 }
 
@@ -467,6 +504,14 @@ pub(crate) fn shutdown(ctx: &ReactorContext<'_>) -> Option<()> {
         }
     }
     let thread = ctx.thread_record()?;
+    if let Some(reader) = thread
+        .heartbeat_pipe
+        .get()
+        .and_then(socket_pair::SocketPair::worker_end)
+        && !reader.read(SocketFields::has_left_reactor)
+    {
+        reactor.del(*reader);
+    }
     if let Some(timer) = thread.close_timer.take() {
         swoole_rs_corebase::timer::del_id(timer);
     }
@@ -497,3 +542,7 @@ pub(crate) fn shutdown(ctx: &ReactorContext<'_>) -> Option<()> {
     reactor.handle().set_wait_exit(true);
     Some(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/heartbeat_pipe.rs"]
+mod heartbeat_tests;

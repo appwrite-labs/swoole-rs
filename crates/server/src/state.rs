@@ -194,39 +194,13 @@ impl<'a> IntoIterator for &'a Ports {
     }
 }
 
-/// `Server::lock_`: whether it is held, and how many threads wait for it.
+/// Serializes changes to the connection list's descriptor range with scan snapshots.
 #[derive(Default)]
-pub(crate) struct FdLock(std::sync::Mutex<(bool, u32)>, std::sync::Condvar);
+pub(crate) struct FdLock(std::sync::Mutex<()>);
 
 impl FdLock {
-    /// `Server::lock()`: blocks until this thread holds the lock.
-    pub(crate) fn lock(&self) {
-        let Self(lock, released) = self;
-        let mut lock = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while lock.0 {
-            lock.1 += 1;
-            lock = released
-                .wait(lock)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            lock.1 -= 1;
-        }
-        lock.0 = true;
-    }
-
-    /// `Server::unlock()`, by the thread holding the lock. std's condvar makes a
-    /// futex syscall on every notify, so only a waiter is woken: `add` and
-    /// `close_connection` unlock once each a connection (#2964).
-    pub(crate) fn unlock(&self) {
-        let Self(lock, released) = self;
-        let mut lock = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        lock.0 = false;
-        if lock.1 > 0 {
-            released.notify_one();
-        }
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.0)
     }
 }
 
@@ -530,11 +504,9 @@ impl ServerState {
     /// The caller holds no lock while visiting slots or running callbacks.
     pub(crate) fn connection_fds(&self) -> Option<core::ops::RangeInclusive<c_int>> {
         let shared = &crate::shared::ServerShared::of_state(self)?.counters;
-        self.locked.lock();
+        let _guard = self.locked.lock();
         let bounds = self.fd_bounds(shared);
-        let range = bounds.min_fd()..=bounds.max_fd();
-        self.locked.unlock();
-        Some(range)
+        Some(bounds.min_fd()..=bounds.max_fd())
     }
 
     /// The table view, written as `config_ref` says.
@@ -676,9 +648,10 @@ fn make_task_result_dir() -> Option<std::path::PathBuf> {
     None
 }
 
-/// A lock of one of the state's lists, which a panic can't leave inconsistent.
-fn lock<T>(list: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    list.lock()
+/// Recover the state's mutex guard if a previous holder unwound.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -887,30 +860,36 @@ pub(crate) mod tests {
         assert_eq!(&*state.text(ServerText::PidFile), b"");
 
         let lock = std::sync::Arc::new(FdLock::default());
-        lock.lock();
-        // Two waiters: the unlock wakes one, whose unlock wakes the other.
+        let guard = lock.lock();
+        let (ready, attempts) = std::sync::mpsc::channel();
         let waiters: Vec<_> = (0..2)
             .map(|_| {
                 let lock = std::sync::Arc::clone(&lock);
+                let ready = ready.clone();
                 std::thread::spawn(move || {
-                    lock.lock();
-                    lock.unlock();
+                    assert!(matches!(
+                        lock.0.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    ready.send(()).unwrap();
+                    drop(ready);
+                    drop(lock.lock());
                 })
             })
             .collect();
-        // Both blocked in the wait before the unlock, so it must hand over twice.
-        while lock.0.lock().unwrap().1 < 2 {
-            std::thread::yield_now();
+        drop(ready);
+        for _ in 0..2 {
+            attempts.recv().unwrap();
         }
         assert!(
             !waiters.iter().any(std::thread::JoinHandle::is_finished),
             "the lock is held"
         );
-        lock.unlock();
+        drop(guard);
         for waiter in waiters {
             waiter.join().unwrap();
         }
-        assert_eq!(*lock.0.lock().unwrap(), (false, 0), "free, no waiters");
+        assert!(lock.0.try_lock().is_ok(), "free, no waiters");
     }
 
     #[test]

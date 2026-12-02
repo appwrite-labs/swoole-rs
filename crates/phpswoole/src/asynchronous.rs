@@ -5,7 +5,7 @@
 use crate::{
     constants::IOURING,
     module::PHP_FATAL_ERROR,
-    options::{self, get},
+    options::{self, get, setting_double, setting_long, setting_ok},
 };
 use std::{
     cell::Cell,
@@ -94,32 +94,32 @@ pub(crate) extern "C" fn rshutdown() {
 
 /// `php_swoole_set_aio_option(options)`, after MINIT: the AIO pool's sizes and
 /// timeouts, and `io_uring`'s when the build has it.
-pub fn php_swoole_set_aio_option(options: &Array) {
-    if let Some(value) = get(options, c"aio_core_worker_num").and_then(Value::applied_long) {
+pub fn php_swoole_set_aio_option(options: &Array) -> bool {
+    if let Some(value) = get(options, c"aio_core_worker_num").and_then(setting_long) {
         swr_v1_core_set_aio_core_worker_num(bounded(value, 1));
     }
-    if let Some(value) = get(options, c"aio_worker_num").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"aio_worker_num").and_then(setting_long) {
         swr_v1_core_set_aio_worker_num(bounded(value, 1));
     }
-    if let Some(value) = get(options, c"aio_max_wait_time").and_then(Value::applied_double) {
+    if let Some(value) = get(options, c"aio_max_wait_time").and_then(setting_double) {
         swr_v1_core_set_aio_max_wait_time(value);
     }
-    if let Some(value) = get(options, c"aio_max_idle_time").and_then(Value::applied_double) {
+    if let Some(value) = get(options, c"aio_max_idle_time").and_then(setting_double) {
         swr_v1_core_set_aio_max_idle_time(value);
     }
-    if crate::FLAGS.load(Ordering::Relaxed) & IOURING == 0 {
-        return;
+    if crate::FLAGS.load(Ordering::Relaxed) & IOURING != 0 {
+        if let Some(value) = get(options, c"iouring_entries").and_then(setting_long) {
+            swr_v1_core_set_iouring_entries(bounded(value, 0));
+        }
+        if let Some(value) = get(options, c"iouring_workers").and_then(setting_long) {
+            swr_v1_core_set_iouring_workers(bounded(value, 0));
+        }
+        if let Some(value) = get(options, c"iouring_flag").and_then(setting_long) {
+            let flag = value.c_cast::<u32>();
+            swr_v1_core_set_iouring_flag(flag);
+        }
     }
-    if let Some(value) = get(options, c"iouring_entries").and_then(Value::applied_long) {
-        swr_v1_core_set_iouring_entries(bounded(value, 0));
-    }
-    if let Some(value) = get(options, c"iouring_workers").and_then(Value::applied_long) {
-        swr_v1_core_set_iouring_workers(bounded(value, 0));
-    }
-    if let Some(value) = get(options, c"iouring_flag").and_then(Value::applied_long) {
-        let flag = value.c_cast::<u32>();
-        swr_v1_core_set_iouring_flag(flag);
-    }
+    setting_ok()
 }
 
 /// `php_swoole_fatal_error(level, message)`: the error code, then the error,
@@ -148,23 +148,22 @@ fn async_set(call: &Call) {
         call.set_bool(false);
         return;
     };
-    if !options::set_global(options) {
+    if !options::set_global(options) || !php_swoole_set_aio_option(options) {
         return;
     }
-    php_swoole_set_aio_option(options);
     if let Some(value) = get(options, c"wait_signal") {
         swr_v1_core_set_wait_signal(truthy(value));
     }
-    if let Some(value) = get(options, c"dns_cache_refresh_time").and_then(Value::applied_double) {
+    if let Some(value) = get(options, c"dns_cache_refresh_time").and_then(setting_double) {
         DNS_REFRESH_SECONDS.store(value.to_bits(), Ordering::Relaxed);
     }
     if let Some(value) = get(options, c"thread_num")
         .or_else(|| get(options, c"min_thread_num"))
-        .and_then(Value::applied_long)
+        .and_then(setting_long)
     {
         swr_v1_core_set_aio_core_worker_num(bounded(value, 1));
     }
-    if let Some(value) = get(options, c"max_thread_num").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"max_thread_num").and_then(setting_long) {
         swr_v1_core_set_aio_worker_num(bounded(value, 1));
     }
     if let Some(value) = get(options, c"dns_lookup_random") {
@@ -173,8 +172,7 @@ fn async_set(call: &Call) {
     if let Some(value) = get(options, c"enable_coroutine") {
         swr_v1_core_set_enable_coroutine(truthy(value));
     }
-    // A conversion's bailout (which `get` stops at) is the handler's to raise.
-    if !bailout::pending() {
+    if setting_ok() {
         call.set_bool(true);
     }
 }

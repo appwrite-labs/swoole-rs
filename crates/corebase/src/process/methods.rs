@@ -385,13 +385,13 @@ pub fn worker_report_error(worker: Worker<'_>, exit_status: &ExitStatus) {
 pub fn reload_warn(kind: KillWarning, pid: c_int, worker_id: u32) {
     use crate::log::{sys_warning, warning};
     match kind {
-        KillWarning::KillOneFailed => sys_warning(
+        KillWarning::KillOneFailed(signo) => sys_warning(
             c"ReloadTask::kill_one",
-            format_args!("kill({pid}, SIGTERM) [{worker_id}] failed"),
+            format_args!("kill({pid}, {signo}) [{worker_id}] failed"),
         ),
-        KillWarning::KillAllFailed => sys_warning(
+        KillWarning::KillAllFailed(signo) => sys_warning(
             c"ReloadTask::kill_all",
-            format_args!("failed to kill({pid}, SIGTERM) worker#[{worker_id}]"),
+            format_args!("failed to kill({pid}, {signo}) worker#[{worker_id}]"),
         ),
         KillWarning::TimeoutFailed => sys_warning(
             c"ReloadTask::add_timeout_killer",
@@ -687,17 +687,18 @@ pub(crate) mod tests {
         pool_ipc_free(*unsafe { Box::from_raw(pool.ipc.get()) }, keep);
     }
 
+    /// Upstream prints the signal's number, whichever it was (#6058).
     #[test]
     fn reload_kills_warn_under_upstream_reload_task() {
         install();
-        reload_warn(KillWarning::KillAllFailed, 10, 1);
+        reload_warn(KillWarning::KillAllFailed(libc::SIGTERM), 10, 1);
         reload_warn(KillWarning::ForceKill, 11, 2);
-        reload_warn(KillWarning::KillOneFailed, 12, 3);
+        reload_warn(KillWarning::KillOneFailed(libc::SIGKILL), 12, 3);
         let all = logged("ReloadTask::kill_all");
         assert_eq!(all.len(), 2, "two kill_all warnings: {all:?}");
         assert_eq!(
             (all[0].0, all[0].3.as_str()),
-            (0, "failed to kill(10, SIGTERM) worker#[1]"),
+            (0, "failed to kill(10, 15) worker#[1]"),
             "a system warning"
         );
         assert_eq!(
@@ -709,7 +710,7 @@ pub(crate) mod tests {
         assert_eq!(one.len(), 1, "one kill_one warning: {one:?}");
         assert_eq!(
             (one[0].0, one[0].3.as_str()),
-            (0, "kill(12, SIGTERM) [3] failed"),
+            (0, "kill(12, 9) [3] failed"),
             "a system warning"
         );
     }

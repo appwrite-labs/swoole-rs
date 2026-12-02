@@ -16,14 +16,14 @@ pub type Warn = fn(kind: KillWarning, pid: c_int, worker_id: u32);
 /// What a reload's kill reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillWarning {
-    /// `kill_all` could not signal a worker (a system warning).
-    KillAllFailed,
+    /// `kill_all` could not signal a worker with this signal (a system warning).
+    KillAllFailed(c_int),
     /// `kill_all` sent SIGKILL to a worker.
     ForceKill,
     /// The timeout could not signal the current worker.
     TimeoutFailed,
-    /// `kill_one` could not signal a worker (a system warning).
-    KillOneFailed,
+    /// `kill_one` could not signal a worker with this signal (a system warning).
+    KillOneFailed(c_int),
 }
 
 pub struct ReloadTask {
@@ -62,6 +62,10 @@ fn kill(pid: c_int, signo: c_int) -> Result<(), c_int> {
 impl ReloadTask {
     pub(crate) fn add(&mut self, pid: c_int, worker_id: u32) {
         if pid <= 0 {
+            crate::log::warning(
+                c"ReloadTask::add_workers",
+                format_args!("skip invalid worker(pid={pid}, id={worker_id}) for reload"),
+            );
             return;
         }
         self.workers.insert(pid, worker_id);
@@ -110,16 +114,19 @@ impl ReloadTask {
         }
     }
 
-    /// Signal every worker still in the snapshot, then drop the queue.
+    /// Signal every worker still in the snapshot, forgetting those already gone, then drop
+    /// the queue.
     pub fn kill_all(&mut self, signo: c_int, warn: Warn) {
-        for (&pid, &id) in &self.workers {
-            match (self.kill)(pid, signo) {
-                Err(error) if already_gone(error) => {}
-                Err(_) => warn(KillWarning::KillAllFailed, pid, id),
+        let kill = self.kill;
+        self.workers.retain(|&pid, &mut id| {
+            match kill(pid, signo) {
+                Err(error) if already_gone(error) => return false,
+                Err(_) => warn(KillWarning::KillAllFailed(signo), pid, id),
                 Ok(()) if signo == libc::SIGKILL => warn(KillWarning::ForceKill, pid, id),
                 Ok(()) => {}
             }
-        }
+            true
+        });
         self.kill_queue.clear();
         if signo == libc::SIGTERM {
             self.timer = self.arm.as_ref().and_then(|arm| arm());
@@ -141,7 +148,7 @@ impl ReloadTask {
                     self.workers.remove(&pid);
                     continue;
                 }
-                Err(_) => warn(KillWarning::KillOneFailed, pid, id),
+                Err(_) => warn(KillWarning::KillOneFailed(signo), pid, id),
                 Ok(()) => {}
             }
             self.current = Some(pid);
@@ -251,10 +258,45 @@ pub(crate) mod tests {
         let mut task = task();
         task.add(LIVE, 7);
         task.add(GONE, 8);
+        task.add(1, 9);
         task.kill_all(libc::SIGKILL, record);
-        assert_eq!(warned(), vec![(KillWarning::ForceKill, LIVE, 7)]);
+        let mut reported = warned();
+        reported.sort_by_key(|&(_, pid, _)| pid);
+        assert_eq!(
+            reported,
+            vec![
+                (KillWarning::KillAllFailed(libc::SIGKILL), 1, 9),
+                (KillWarning::ForceKill, LIVE, 7)
+            ]
+        );
         assert!(task.kill_queue.is_empty());
-        assert_eq!(task.workers.len(), 2);
+        // A worker already gone (ESRCH) leaves the snapshot, as upstream's erase (#6056);
+        // one the kill failed on otherwise stays until it is reaped.
+        assert_eq!(
+            task.workers
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [1, LIVE].into()
+        );
+        assert!(task.remove(LIVE) && task.remove(1) && task.completed());
+    }
+
+    #[test]
+    fn a_worker_without_a_pid_is_skipped_with_upstreams_warning() {
+        crate::process::methods::tests::install();
+        let mut task = task();
+        task.add(0, 4);
+        assert!(task.completed() && task.kill_queue.is_empty());
+        let skipped = crate::process::methods::tests::logged("ReloadTask::add_workers");
+        assert_eq!(
+            skipped
+                .iter()
+                .map(|entry| (entry.0, entry.3.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "skip invalid worker(pid=0, id=4) for reload")],
+            "a plain warning (#6058)"
+        );
     }
 
     #[test]
@@ -262,10 +304,16 @@ pub(crate) mod tests {
         let mut task = task();
         task.add(1, 3);
         task.kill_all(libc::SIGTERM, record);
-        assert_eq!(warned(), vec![(KillWarning::KillAllFailed, 1, 3)]);
+        assert_eq!(
+            warned(),
+            vec![(KillWarning::KillAllFailed(libc::SIGTERM), 1, 3)]
+        );
         task.add(1, 3);
         task.kill_one(libc::SIGTERM, record);
-        assert_eq!(warned(), vec![(KillWarning::KillOneFailed, 1, 3)]);
+        assert_eq!(
+            warned(),
+            vec![(KillWarning::KillOneFailed(libc::SIGTERM), 1, 3)]
+        );
     }
 
     #[test]

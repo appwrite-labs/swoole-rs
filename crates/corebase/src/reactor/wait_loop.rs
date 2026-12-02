@@ -557,6 +557,27 @@ mod tests {
         }
     }
 
+    /// A reactor an `UnwindExit` already terminated runs no loop body when waited on again
+    /// (#6054): upstream's `before_wait` sets `running = !terminated`, so not even the begin
+    /// callback runs.
+    #[test]
+    fn a_terminated_reactor_runs_no_loop_body() {
+        EFFECTS.with(|effects| effects.borrow_mut().clear());
+        PROBE.set((false, 0));
+        let state = crate::reactor::reactor_state::tests::state(3, 4);
+        // SAFETY: the run owns its state.
+        unsafe {
+            (*state.fields).bailout = true;
+            assert!(wait(running(state.owner), begin, end));
+            assert!((*state.fields).start && !(*state.fields).running);
+            crate::reactor::reactor_state::tests::free(state.owner);
+        }
+        assert_eq!(
+            EFFECTS.with(|effects| effects.borrow().clone()),
+            Vec::<&str>::new()
+        );
+    }
+
     /// `flags`: the reactor's `once`, a begin callback that stops it, a ONCE socket, deferred work.
     unsafe fn run(kind: c_int, flags: [bool; 4]) -> (Vec<&'static str>, bool) {
         let [once, begin_stops, socket_once, deferred] = flags;

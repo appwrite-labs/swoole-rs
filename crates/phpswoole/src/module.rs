@@ -698,6 +698,20 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
     let Some(families) = families() else {
         return SUCCESS;
     };
+    // Reject shutdown before any request or runtime state is torn down. The thread
+    // hook repeats this check later and retains its established cleanup ordering.
+    if swoole_rs_zend::is_main_thread() {
+        let running = (families.active_threads)();
+        if running > 1 {
+            swoole_rs_corebase::log::warning(
+                c"php_swoole_thread_rshutdown",
+                format_args!(
+                    "Fatal Error: {running} active threads are running, cannot exit safely."
+                ),
+            );
+            std::process::exit(200);
+        }
+    }
     let mut steps = vec![
         Step::Hook(families.server_rshutdown),
         Step::Hook(families.http.server_rshutdown),
