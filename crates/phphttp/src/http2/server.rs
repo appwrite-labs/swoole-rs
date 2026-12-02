@@ -1559,7 +1559,7 @@ fn send_ack(ctx: Ctx, frame: &[u8]) -> bool {
     true
 }
 
-fn reset_stream(session: &Session, stream: &Stream, code: u32) -> bool {
+pub(super) fn reset_stream(session: &Session, stream: &Stream, code: u32) -> bool {
     if !reset(stream.ctx(), stream.id, code)
         && swoole_rs_corebase::log::last_error()
             == swoole_rs_error::ErrorCode::SW_ERROR_OUTPUT_SEND_YIELD as c_int
