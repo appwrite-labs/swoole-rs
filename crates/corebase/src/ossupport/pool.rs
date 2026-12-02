@@ -530,7 +530,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
     fn startup_failure_joins_partial_workers_and_can_retry() {
         let storage = Box::into_raw(Box::new(Pool::new(config(1, 2, 2, 0.0, 0.0), HOOKS)));
         let pool: &'static Pool = unsafe { &*storage };
@@ -557,7 +556,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
     fn grows_to_the_cap_retires_idle_workers_and_restarts() {
         // Exercise backlog growth independently of the first task's age.
         let pool = Pool::acquire(HOOKS, 2, 1, 4, -1.0, 0.5).unwrap();

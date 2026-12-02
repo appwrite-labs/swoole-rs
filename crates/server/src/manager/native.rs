@@ -134,7 +134,7 @@ fn main(serv: view::Server<'_>) {
     {
         _ = signal_upstream::set(signo, Handler::new(signal_handler), true);
     }
-    if config.mode_ == Mode::Process {
+    if crate::control::StartupSignals::needed(config.mode_) {
         crate::control::StartupSignals::unblock();
     }
     if config.task_worker_num.get() > 0
