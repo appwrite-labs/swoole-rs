@@ -466,10 +466,14 @@ mod tests {
         assert!(sec1 == sec2 || sec1 == sec2 - 1);
     }
 
-    // One test owns the process-wide record, so parallel tests never race on it.
+    // One test owns the process-wide record, in a process of its own: it resets the
+    // record (the logger among it), which parallel tests' log capture reads (#6066).
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no srandom")]
     fn record_lifecycle() {
+        if crate::utilities::isolated_process::run_in_child("global::tests::record_lifecycle") {
+            return;
+        }
         swr_v1_core_reset();
         let pool = ptr::from_mut(&mut 7_u8).cast::<c_void>();
         let stdout = Some(Stream::stdout());
