@@ -169,6 +169,11 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
     }
     let waited = hybrid().step(serv, Step::ReactorWait);
     if swoole_rs_corebase::process::pool::bailout_pending() {
+        // The single worker leaves its worker scope here. Release its accepted
+        // sockets while their request buffers and the reactor are still live.
+        if serv.ran_its_single_worker_here() {
+            crate::event_worker::native::clean_worker_connections(serv);
+        }
         return false;
     }
     // Close every connection.
