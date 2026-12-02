@@ -58,7 +58,7 @@ unsafe extern "C" {
     safe fn swr_v1_ssh2_session_timeout(session: Session, seconds: f64);
     /// Copy the password `ssh2.cc`'s keyboard-interactive callback answers with
     /// into this session's abstract data.
-    safe fn swr_ssh2_kbd_password(session: Session, password: Text<'_>);
+    safe fn swr_ssh2_kbd_password(session: Session, password: &ZStr);
     /// Clear this session's owned keyboard-interactive password.
     safe fn swr_ssh2_kbd_password_clear(session: Session);
     /// libssh2's own declarations, with the strings typed as the C strings they
@@ -515,9 +515,8 @@ fn keyboard_auth(
     session: Session,
     name: Text<'_>,
     name_len: c_uint,
-    password: Text<'_>,
+    password: &ZStr,
 ) -> Option<bool> {
-    let _lease = SessionLease::new(session);
     let wait = Wait {
         ops: swr_v1_ssh2_bound(session),
         session,
@@ -797,14 +796,16 @@ fn auth_password(call: &Call<'_>) {
     let Some(session) = session(call, resource) else {
         return;
     };
+    // The resource can be closed by another coroutine during any authentication wait.
+    let lease = SessionLease::new(session);
     if authenticated(session) {
         warn("Connection already authenticated");
         call.set_bool(false);
         return;
     }
     let (name, name_len) = text(username);
-    let Some(methods) = hooked(session, || libssh2_userauth_list(session, name, name_len)) else {
-        call.set_bool(true);
+    let Some(methods) = lease.open(|| libssh2_userauth_list(session, name, name_len)) else {
+        call.set_bool(!swr_ssh2_forward_closed(session) && !bailout::pending());
         return;
     };
     let (secret, secret_len) = text(password);
@@ -817,7 +818,7 @@ fn auth_password(call: &Call<'_>) {
         .windows(20)
         .any(|window| window == b"keyboard-interactive");
     if offered {
-        let Some(authenticated) = keyboard_auth(session, name, c_name_len, secret) else {
+        let Some(authenticated) = keyboard_auth(session, name, c_name_len, password) else {
             call.set_bool(false);
             return;
         };
@@ -827,6 +828,9 @@ fn auth_password(call: &Call<'_>) {
         }
     }
     if hooked(session, || {
+        if swr_ssh2_forward_closed(session) || bailout::pending() {
+            return LIBSSH2_ERROR_SOCKET_NONE;
+        }
         libssh2_userauth_password_ex(session, name, name_len, secret, secret_len, None)
     }) != 0
     {

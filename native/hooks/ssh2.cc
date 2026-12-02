@@ -387,11 +387,10 @@ extern "C" LIBSSH2_SESSION *swr_ssh2_session(zval *zsession) {
 /* ssh2_auth_none and ssh2_auth_password are Rust (crates/ssh2/src/php.rs). Stays C:
  * the keyboard-interactive callback, which hands libssh2 a response it frees through
  * the session's allocator, and the session-owned password it answers with. */
-extern "C" void swr_ssh2_kbd_password(LIBSSH2_SESSION *session, const char *password) {
+extern "C" void swr_ssh2_kbd_password(LIBSSH2_SESSION *session, zend_string *password) {
     php_ssh2_session_data *data = *(php_ssh2_session_data **) libssh2_session_abstract(session);
-    zend_string *owned = zend_string_init(password, strlen(password), false);
     clear_kbd_password(data);
-    data->kbd_password = owned;
+    data->kbd_password = zend_string_copy(password);
 }
 
 extern "C" void swr_ssh2_kbd_password_clear(LIBSSH2_SESSION *session) {
