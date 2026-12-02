@@ -279,8 +279,7 @@ pub(crate) fn resume_read(
     if conn.recv_paused()
         || conn.recv_shutdown()
         || conn.timer().is_some()
-        || conn.closed().load(core::sync::atomic::Ordering::Relaxed) != 0
-        || conn.peer_closed()
+        || conn.close_requested()
         || conn.close_queued()
         || sock.read(|s| s.registered_for(Events::READ) || s.close_reported())
     {
