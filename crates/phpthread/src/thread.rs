@@ -149,7 +149,7 @@ fn construct(call: &Call) {
             main_request
         });
         drop(active);
-        state.exit_status.store(status, Ordering::Release);
+        state.exit_status.store(status.0, Ordering::Release);
         state.living.store(false, Ordering::Release);
     });
     if let Err(errno) = started {

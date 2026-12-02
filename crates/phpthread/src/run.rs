@@ -13,7 +13,7 @@ use std::{
 use swoole_rs_corebase::CellExt;
 use swoole_rs_zend::{
     Call, Minit, Owned, OwnedArray, Value, bailout,
-    thread::{Entered, Prologue, Stdio, Steps},
+    thread::{Entered, ExitStatus, Prologue, Stdio, Steps},
 };
 
 /// PHP threads running, the main thread included.
@@ -75,7 +75,7 @@ pub fn run(
     entered();
     let status = run_entry(fresh, file, false, argv, None, request::main_request);
     drop(active);
-    left(status);
+    left(status.0);
 }
 
 pub(crate) fn run_entry(
@@ -85,7 +85,7 @@ pub(crate) fn run_entry(
     argv: Option<Arguments>,
     result: Option<&std::sync::OnceLock<Box<[u8]>>>,
     main_request: impl FnOnce() -> (Option<CString>, c_int, Option<Box<[u8]>>),
-) -> c_int {
+) -> ExitStatus {
     // A C string, as Zend opens it.
     let text = file.split(|byte| *byte == 0).next().unwrap_or_default();
     let file = CString::new(text).unwrap_or_default();
@@ -103,7 +103,7 @@ pub(crate) fn run_entry(
     drop(file);
     swoole_rs_corebase::swoole_thread_clean(false);
     thread.leave();
-    status.0
+    status
 }
 
 impl Steps for Start<'_> {
