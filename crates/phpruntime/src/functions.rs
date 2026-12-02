@@ -112,8 +112,8 @@ struct Hooked {
     ori_fn_flags: u32,
     /// The arginfo copy installed with the handler, freed at RSHUTDOWN.
     arg_info_copy: Option<ArgInfoCopy>,
-    /// Whether the installed handler uses a per-request library callable.
-    library: bool,
+    /// Slot in each request for a PHP-library replacement.
+    library: Option<usize>,
 }
 
 /// A guard changes only a handler and its flags, with no allocated hook metadata.
@@ -123,18 +123,15 @@ struct Guard {
     flags: u32,
 }
 
-/// Hook and class names come from the built-in hook lists and outlive every request.
-type Symbols<T> = HashMap<&'static [u8], T>;
-
 #[derive(Default)]
 struct Table {
     /// `hook_function_table`, between RINIT and RSHUTDOWN.
-    hooked: Option<Symbols<Hooked>>,
+    hooked: Option<HashMap<Box<[u8]>, Hooked>>,
     /// `ori_func_handlers` and `ori_func_arg_infos`: each function's handler
     /// and arginfo before its first hook this request.
-    originals: Symbols<(zif_handler, *mut zend_internal_arg_info)>,
+    originals: HashMap<Box<[u8]>, (zif_handler, *mut zend_internal_arg_info)>,
     /// `child_class_entries`: classes given a parent, by name.
-    children: Symbols<ClassRef>,
+    children: HashMap<Box<[u8]>, ClassRef>,
     guards: [Option<Guard>; 7],
 }
 
@@ -157,18 +154,20 @@ unsafe impl Send for Table {}
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Mutex::default);
 
-/// This PHP request's library replacements, resolved, invoked and released only
-/// on its own thread.
-type Callables = Symbols<Rc<Callable>>;
+const LIBRARY_COUNT: usize = SOCKETS.len() + CURL.len() + NET.len();
 
-thread_local! {
-    static CALLABLES: Cell<Callables> = Cell::default();
+fn library_names() -> impl Iterator<Item = &'static CStr> {
+    SOCKETS.into_iter().chain(CURL).chain(NET)
 }
 
-/// `f` over this request's callables, taken out and put back without lending the
-/// cell across PHP code.
-fn with_callables<R>(f: impl FnOnce(&mut Callables) -> R) -> R {
-    CALLABLES.with(|callables| callables.with_taken(f))
+thread_local! {
+    // One request-local owner per built-in PHP replacement, with no heap table to grow.
+    static CALLABLES: [Cell<Option<Rc<Callable>>>; LIBRARY_COUNT] =
+        const { [const { Cell::new(None) }; LIBRARY_COUNT] };
+}
+
+fn request_callable(slot: usize) -> Option<Rc<Callable>> {
+    CALLABLES.with(|owners| owners.get(slot)?.with_taken(|owner| owner.clone()))
 }
 
 /// The table, locked. Nothing that can run PHP code (and so bail out) runs
@@ -184,8 +183,11 @@ fn same(a: zif_handler, b: zif_handler) -> bool {
 /// `hook_func(name, handler, arg_info)`, with the arginfo of `from` when given:
 /// a `handler` of `None` runs the PHP library's `swoole_<name>` through the
 /// trampoline.
-fn hook(name: &'static CStr, handler: zif_handler, from: Option<Entry>) {
-    let library = handler.is_none();
+fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
+    let library = handler
+        .is_none()
+        .then(|| library_names().position(|symbol| symbol == name))
+        .flatten();
     let handler = handler.or(raw(crate::zif_swoole_user_func_handler));
     let key = name.to_bytes();
     let mut table = table();
@@ -217,7 +219,7 @@ fn hook(name: &'static CStr, handler: zif_handler, from: Option<Entry>) {
         let arg_info_copy = from.and_then(|from| copy_arginfo(function, from));
         let record = function.with(|entry| {
             let (ori_handler, ori_arg_info) = *originals
-                .entry(key)
+                .entry(key.into())
                 .or_insert((entry.handler, entry.arg_info));
             entry.handler = handler;
             if let Some(copy) = &arg_info_copy {
@@ -232,20 +234,19 @@ fn hook(name: &'static CStr, handler: zif_handler, from: Option<Entry>) {
                 library,
             }
         });
-        hooked.insert(key, record);
+        hooked.insert(key.into(), record);
     }
     drop(table);
-    if library {
-        library_callable(key);
+    if let Some(slot) = library {
+        library_callable(key, slot);
     }
 }
 
 /// `init_php_func_cache`: the current request's `swoole_<name>` callable the
 /// trampoline runs, made outside the lock (resolving it can warn). None is made
 /// once an earlier warning's handler bailed out: upstream never got this far.
-fn library_callable(key: &'static [u8]) {
-    let has = with_callables(|callables| callables.contains_key(key));
-    if has || bailout::pending() {
+fn library_callable(key: &[u8], slot: usize) {
+    if request_callable(slot).is_some() || bailout::pending() {
         return;
     }
     let name = Owned::from(ZString::new(&[b"swoole_".as_slice(), key].concat()));
@@ -254,9 +255,7 @@ fn library_callable(key: &'static [u8]) {
     let Some(callable) = Callable::new(&name).map_err(Bailout::defer).ok().flatten() else {
         return;
     };
-    with_callables(|callables| {
-        callables.entry(key).or_insert(callable);
-    });
+    CALLABLES.with(|owners| owners[slot].set(Some(callable)));
 }
 
 /// `unhook_func(name)`: the original handler and arginfo back.
@@ -269,7 +268,7 @@ fn unhook(name: &CStr) {
     else {
         return;
     };
-    record.library = false;
+    record.library = None;
     record.function.with(|function| {
         function.handler = record.ori_handler;
         function.arg_info = record.ori_arg_info;
@@ -278,7 +277,7 @@ fn unhook(name: &CStr) {
 
 /// `disable_func` on builds without Swoole threads. No other PHP compiler can
 /// read these entries while the main request switches its runtime.
-fn disable(name: &'static CStr, handler: zif_handler) {
+fn disable(name: &CStr, handler: zif_handler) {
     let mut table = table();
     let Some(hooked) = table.hooked.as_mut() else {
         return;
@@ -297,13 +296,13 @@ fn disable(name: &'static CStr, handler: zif_handler) {
             ori_arg_info: entry.arg_info,
             ori_fn_flags: entry.fn_flags,
             arg_info_copy: None,
-            library: false,
+            library: None,
         };
         entry.handler = handler;
         entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
         record
     });
-    hooked.insert(name.to_bytes(), record);
+    hooked.insert(name.to_bytes().into(), record);
 }
 
 /// `enable_func(name)`.
@@ -467,26 +466,26 @@ pub(crate) fn copy_to_thread() {
 
 /// Resolve every installed PHP-library replacement into the current request.
 fn local_library_callables() {
-    let libraries = {
+    let active = {
         let table = table();
-        table.hooked.as_ref().map_or_else(Vec::new, |hooked| {
-            hooked
-                .iter()
-                .filter(|(_, record)| record.library)
-                .map(|(&key, _)| key)
-                .collect::<Vec<_>>()
-        })
+        let Some(hooked) = &table.hooked else { return };
+        library_names()
+            .filter_map(|name| Some((name, hooked.get(name.to_bytes())?.library?)))
+            .collect::<Vec<_>>()
     };
-    for key in libraries {
-        library_callable(key);
+    for (name, slot) in active {
+        library_callable(name.to_bytes(), slot);
     }
 }
 
 /// RSHUTDOWN on the current thread: release only this request's callables while
 /// its Zend state is still live.
 pub(crate) fn finish_callables() {
-    let callables = CALLABLES.with(Cell::take);
-    drop(callables);
+    CALLABLES.with(|owners| {
+        for owner in owners {
+            drop(owner.take());
+        }
+    });
 }
 
 /// RSHUTDOWN: every hooked function restored, its copies and callables freed,
@@ -561,7 +560,11 @@ pub(crate) fn user_func(call: &Call) -> Result<(), Bailout> {
         }
         return call.forward(original);
     }
-    let callable = with_callables(|callables| callables.get(name).cloned());
+    let slot = table()
+        .hooked
+        .as_ref()
+        .and_then(|hooked| hooked.get(name)?.library);
+    let callable = slot.and_then(request_callable);
     let Some(callable) = callable else {
         let message = message!("{} func not exists", String::from_utf8_lossy(name));
         throw(&message, SW_ERROR_UNDEFINED_BEHAVIOR);
@@ -601,7 +604,7 @@ impl ClassRef {
 }
 
 /// `inherit_class(child, parent)`: make `parent` the root of `child`'s chain.
-fn inherit_class(child_name: &'static CStr, parent_name: &CStr) -> Result<(), Bailout> {
+fn inherit_class(child_name: &CStr, parent_name: &CStr) -> Result<(), Bailout> {
     let child = ClassRef::lookup(child_name)?;
     let (Some(child), Some(parent_ce)) = (child, ClassRef::lookup(parent_name)?) else {
         return Ok(());
@@ -617,7 +620,7 @@ fn inherit_class(child_name: &'static CStr, parent_name: &CStr) -> Result<(), Ba
     // Under the name `detach_parent` is given, which names the class as it is declared.
     table()
         .children
-        .entry(child_name.to_bytes())
+        .entry(child_name.to_bytes().into())
         .or_insert(child);
     Ok(())
 }
@@ -733,7 +736,7 @@ fn family(
     requested: u32,
     installed: u32,
     bit: u32,
-    hooks: &[(&'static CStr, zif_handler)],
+    hooks: &[(&CStr, zif_handler)],
 ) -> Option<bool> {
     let change = transition(requested, installed, bit);
     for &(name, handler) in hooks {
