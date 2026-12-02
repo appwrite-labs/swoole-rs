@@ -134,9 +134,8 @@ fn main(serv: view::Server<'_>) {
     {
         _ = signal_upstream::set(signo, Handler::new(signal_handler), true);
     }
-    #[cfg(target_os = "linux")]
-    if config.mode_ == Mode::Process && swoole_rs_corebase::swr_v1_core_enable_signalfd() {
-        crate::control::ShutdownMask::unblock_manager();
+    if config.mode_ == Mode::Process {
+        crate::control::StartupSignals::unblock();
     }
     if config.task_worker_num.get() > 0
         && !methods::start(crate::process_pool_native(), serv.task_pool_ref())

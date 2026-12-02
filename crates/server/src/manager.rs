@@ -61,7 +61,8 @@ impl Manager {
     }
 
     /// Arms SIGALRM's force kill of `pids`, the children shutdown waits for.
-    fn arm_kill(&self, pids: Vec<c_int>) {
+    fn arm_kill(&self, mut pids: Vec<c_int>) {
+        pids.retain(|&pid| pid > 0);
         self.kill_workers.set(pids);
     }
 
@@ -69,9 +70,9 @@ impl Manager {
     /// allocating or logging inside the handler; wait reports the timeout.
     fn force_shutdown(&self, mut kill: impl FnMut(c_int)) {
         self.kill_workers.with_taken(|pids| {
-            for pid in pids.iter().copied().filter(|&pid| pid > 0) {
+            if !pids.is_empty() {
                 self.timed_out.set(true);
-                kill(pid);
+                pids.iter().copied().for_each(&mut kill);
             }
         });
     }
