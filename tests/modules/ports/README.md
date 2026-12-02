@@ -217,6 +217,10 @@ retry outcomes, and protocol flags:
 | `ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning` | `ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning` |
 | `late_claimed_registration_is_checked_even_when_the_map_is_nonempty` | `late_claimed_registration_is_checked_even_when_the_map_is_nonempty` |
 
+`ConnectionState.abort_escalation_preserves_first_close_reason` runs under
+the same name in `server::conn_io`. The process worker sends a deferred CLOSE,
+the reactor escalates to an I/O reset, and the queued command retires the session.
+
 These focused recovery ports substitute an already-reaped child PID and a live
 parent PID for the upstream worker fixtures, retaining the original session,
 pending-count and retry assertions. Additional regressions cover original plus

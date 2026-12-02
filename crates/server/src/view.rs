@@ -496,6 +496,7 @@ impl<'a> Server<'a> {
                     && (!conn.ssl() || conn.ssl_ready())
                     && !self.healthy(now, conn);
                 if idle && close {
+                    conn.begin_close(crate::CloseReason::IdleTimeout);
                     conn.set_close_force(true);
                 }
                 drop(guard);

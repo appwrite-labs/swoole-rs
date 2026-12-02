@@ -505,12 +505,8 @@ pub(crate) fn close_on_owner(
     flags: u16,
 ) -> bool {
     let reactor = Reactor::thread();
-    if i32::from(flags) & crate::factory::CLOSE_RESET != 0 {
-        conn.set_close_reset(true);
-    }
-    if i32::from(flags) & crate::factory::CLOSE_ABORT != 0 {
-        conn.set_close_force(true);
-    }
+    conn.begin_close(crate::CloseReason::Application);
+    conn.apply_close_flags(flags);
     if conn.close_reset()
         || conn.close_force()
         || conn.peer_closed()
