@@ -852,7 +852,7 @@ fn table_lock() {
                     unsafe { unlock(lock) };
                 })
                 .join()
-                .unwrap()
+                .unwrap();
         });
     }
 }
