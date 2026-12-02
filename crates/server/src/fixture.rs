@@ -197,9 +197,14 @@ impl LiveServer {
         self.state().ports.get(0).unwrap().config()
     }
 
-    /// Change fixture settings only while no server view is borrowed.
-    pub(crate) fn port_mut(&mut self) -> &mut PortConfig {
-        self.server.port_mut(0)
+    /// Switch an already accepted connection's listener to SSL for read-path tests.
+    pub(crate) fn enable_ssl(&mut self) {
+        self.server.port_mut(0).ssl = true;
+        // The exclusive borrow invalidated both published pointers to the port.
+        let port = self.server().port_at(0).unwrap();
+        self.port_socket()
+            .edit(|socket| socket.attach_object(port.raw()));
+        self.state().hold_port(0, self.listener_fd).unwrap();
     }
 
     /// This thread's reactor, which the fixture made.

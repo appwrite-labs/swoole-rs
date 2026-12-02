@@ -537,6 +537,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open task files with O_NONBLOCK")]
     fn reads_then_unlinks_unless_peeking() {
         let file = std::env::temp_dir().join(format!("swr-task-{}", std::process::id()));
         std::fs::write(&file, b"payload").unwrap();
