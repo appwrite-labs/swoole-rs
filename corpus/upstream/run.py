@@ -102,6 +102,12 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         "handler. An early stop can restart the worker with an abnormal-exit warning instead "
         "of the expected empty output. The Cargo process-worker-stop gate covers delivery "
         "with the handler installed and the pipe about to sleep (#6020)",
+        'tests/swoole_server/accept_reactor_owner.phpt':
+        "it asserts all 128 onClose calls once every client has read EOF, but both engines defer "
+        "an active close's PHP onClose past the transport's retirement (v6.3.0 "
+        "ext-src/swoole_server.cc:1885), so EOF doesn't order it: under TSan one run counted "
+        "127, and a 250 ms sleep after the last close() fails it on both engines every time "
+        "(#6012); companion: tests/modules/integration/companion.py --case accept_reactor_owner",
         'tests/swoole_server/dispatch_mode_9.phpt':
         "it asserts the standard deviation of per-worker request counts is below 5, which the "
         "scheduler's interleaving decides: in 258 merge-tier runs on 11-11 the first run missed "
