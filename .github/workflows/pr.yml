@@ -60,33 +60,8 @@ jobs:
       - name: Check dependencies
         run: cargo deny check
       # Module structure: no module cycle, tangle, leaked field or shallow module beyond those
-      # .deslop-please.allow records. It reads the index `rust-analyzer scip` writes.
-      # TEMPORARY (#6032 comparison, removed before review): every finding of 0.1.3 and 0.2.0 on
-      # this tree, unfiltered, and 0.2.0 on a disposable crate with an unallowed module cycle.
-      - name: Compare deslop-please 0.1.3 and 0.2.0
-        continue-on-error: true
-        run: |
-          cargo install deslop-please --version 0.1.3 --locked --root "$RUNNER_TEMP/old"
-          rustup component add rust-analyzer
-          "$RUNNER_TEMP/old/bin/deslop-please" --update-allow "$RUNNER_TEMP/old.allow" || true
-          deslop-please --lang rust --update-allow "$RUNNER_TEMP/new.allow" || true
-          for f in old new; do grep -v '^#' "$RUNNER_TEMP/$f.allow" | sort > "$RUNNER_TEMP/$f.sorted"; done
-          grep -v '^#' .deslop-please.allow | sort > "$RUNNER_TEMP/checked.sorted"
-          echo "== counts (old, new, checked in)"; wc -l "$RUNNER_TEMP"/{old,new,checked}.sorted
-          echo "== only 0.1.3"; comm -23 "$RUNNER_TEMP/old.sorted" "$RUNNER_TEMP/new.sorted"
-          echo "== only 0.2.0"; comm -13 "$RUNNER_TEMP/old.sorted" "$RUNNER_TEMP/new.sorted"
-          echo "== 0.2.0 findings the allowlist lacks"; comm -23 "$RUNNER_TEMP/new.sorted" "$RUNNER_TEMP/checked.sorted"
-          echo "== allowlist lines 0.2.0 no longer reports"; comm -13 "$RUNNER_TEMP/new.sorted" "$RUNNER_TEMP/checked.sorted"
-          fixture="$RUNNER_TEMP/cycle"
-          mkdir -p "$fixture/src"
-          printf '[package]\nname = "cycle"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
-          printf 'mod a;\nmod b;\npub fn run() { a::f(1) }\n' > "$fixture/src/lib.rs"
-          printf 'pub fn f(n: u32) { if n > 0 { crate::b::g(n - 1) } }\n' > "$fixture/src/a.rs"
-          printf 'pub fn g(n: u32) { if n > 0 { crate::a::f(n - 1) } }\n' > "$fixture/src/b.rs"
-          echo "== fixture with a module cycle"
-          (cd "$fixture" && deslop-please --lang rust; echo "exit=$?")
-      # Module structure: no module cycle, tangle, leaked field or shallow module beyond those
-      # .deslop-please.allow records. deslop-please parses the Rust sources with Tree-sitter.
+      # .deslop-please.allow records. It parses the sources with Tree-sitter, whatever their cfg;
+      # --lang rust keeps it to Rust (#6032).
       - name: Check module structure
         run: deslop-please --lang rust --allow .deslop-please.allow
 
