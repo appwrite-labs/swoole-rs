@@ -438,7 +438,7 @@ fn a_lock_whose_owner_died_is_taken_over() {
     child.wait().unwrap();
     let mut lock = ptr::null_mut();
     assert!(!t.get(b"java", &mut lock).is_null());
-    unsafe { (*lock).lock_pid.store(pid, Ordering::Relaxed) };
+    unsafe { (*lock).lock_owner.store(i64::from(pid), Ordering::Relaxed) };
     assert_eq!(read(t, b"java"), Some(1));
     assert_eq!(
         warnings(),
@@ -450,16 +450,29 @@ fn a_lock_whose_owner_died_is_taken_over() {
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri has no kill")]
-fn a_lock_held_too_long_is_taken_over() {
+fn a_live_owner_lock_is_not_taken_over() {
     let table = three_columns(64, 0.2);
     let t = table.get();
     put(t, b"java", 1);
     let mut lock = ptr::null_mut();
     assert!(!t.get(b"java", &mut lock).is_null());
-    let start = Instant::now();
-    assert_eq!(read(t, b"java"), Some(1));
-    assert!(start.elapsed().as_millis() > FORCE_UNLOCK_MS);
-    assert_eq!(warnings(), ["TableRow::lock(): timeout, force unlock"]);
+    let address = ptr::from_ref(t).expose_provenance();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let t = unsafe { &*ptr::with_exposed_provenance::<Handle>(address) };
+        started_tx.send(()).unwrap();
+        read_tx.send((read(t, b"java"), warnings())).unwrap();
+    });
+    started_rx.recv().unwrap();
+    let blocked = read_rx.recv_timeout(std::time::Duration::from_millis(2_100));
+    unsafe { unlock(lock) };
+    assert_eq!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(
+        read_rx.recv_timeout(std::time::Duration::from_secs(1)),
+        Ok((Some(1), Vec::<String>::new()))
+    );
+    worker.join().unwrap();
 }
 
 #[test]
@@ -818,16 +831,14 @@ fn table_get_value() {
     assert_eq!(unsafe { get_number(row, column_id) }.cast_signed(), 0);
 }
 
-/// `TEST(table, lock)`: four threads in turn take the row's lock and keep it; the
-/// test unlocks it once at the end.
+/// `TEST(table, lock)`: four threads in turn take the row's lock and release it.
 #[test]
 #[cfg_attr(miri, ignore = "Miri has no kill, which a contended row lock calls")]
 fn table_lock() {
     let table = Upstream::colliding(TEST_TABLE_SIZE);
     let address = ptr::from_ref(table.ptr()).expose_provenance();
-    let mut lock = 0;
     for _ in 0..=3 {
-        lock = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let ptr = unsafe { &*ptr::with_exposed_provenance::<Handle>(address) };
@@ -835,13 +846,12 @@ fn table_lock() {
                     let row = ptr.get(b"php", &mut lock);
                     let value = unsafe { get_c_string(row, ptr.column(b"name").unwrap()) };
                     assert_eq!(value, c"php");
-                    lock.expose_provenance()
+                    unsafe { unlock(lock) };
                 })
                 .join()
                 .unwrap()
         });
     }
-    unsafe { unlock(ptr::with_exposed_provenance_mut(lock)) };
 }
 
 /// `TEST(table, size_limit)`.
@@ -939,7 +949,7 @@ fn guards_read_and_write_locked_rows() {
     assert!(wide.get_mut().add_column(b"far", TYPE_STRING, 64));
     let far = wide.get().column(b"far").unwrap();
     assert_eq!(t.lock_get(b"k").unwrap().bytes(far), b"");
-    // Every guard above unlocked its bucket, or this would spin until forced.
+    // Every guard above unlocked its bucket, or this would keep spinning.
     assert!(t.lock_set(b"k").unwrap().found());
     assert_eq!(warnings(), Vec::<String>::new());
     t.rewind();
