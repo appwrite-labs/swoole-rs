@@ -126,7 +126,7 @@ pub(crate) fn kill_task_workers(serv: view::Server<'_>) {
     let pool = crate::shared::ServerShared::of(serv).task_pool();
     for index in 0..count as usize {
         let pid = pool.worker(index).map_or(0, Worker::pid);
-        if swoole_waitpid(pid, None, 0) < 0 {
+        if pid > 0 && swoole_waitpid(pid, None, 0) < 0 {
             log::sys_warning(
                 c"Factory::kill_task_workers",
                 format_args!("waitpid({pid}) failed"),

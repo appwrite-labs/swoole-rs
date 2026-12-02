@@ -69,7 +69,7 @@ impl ReloadTask {
     }
 
     /// Drop `pid` from the snapshot once it has exited. Returns whether it was there.
-    pub(crate) fn remove(&mut self, pid: c_int) -> bool {
+    pub fn remove(&mut self, pid: c_int) -> bool {
         if self.current == Some(pid) {
             self.current = None;
             self.timer = None;

@@ -6,7 +6,7 @@
 use super::*;
 use crate::TEST_STR;
 use libc::{SHUT_RDWR, SIGUSR1, SIGUSR2};
-use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU16, AtomicU64};
+use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU16};
 use swoole_rs_clients::client::{
     self as native, ClientEvent, Handle, Listener, Notification, listen,
 };
@@ -288,116 +288,8 @@ fn reload_no_task_worker() {
     serv.delete();
 }
 
-fn before_reload(_: view::Server<'_>) {
-    counter_incr(10, 1);
-}
-
-fn after_reload(_: view::Server<'_>) {
-    counter_incr(11, 1);
-}
-
-/// `reload_all_workers`' and `reload_all_workers2`'s `onWorkerStart`: worker 1 records its
-/// pid in `filename` and signals `target` to reload the task workers, then all of them;
-/// its replacement checks it is a new process, then stops the server.
-///
-/// The workers start before the master publishes its pid, which it does once the
-/// manager has installed its signal handlers. Until then `master_pid` is 0, and
-/// `kill(0, ...)` would signal the whole process group, so worker 1 waits for it.
-fn reload_on_worker_start(
-    serv: Server,
-    worker: *mut WorkerRecord,
-    filename: &str,
-    target: fn(Server) -> c_int,
-) {
-    if worker_id(worker) != 1 {
-        return;
-    }
-    if std::fs::File::open(filename).is_err() {
-        std::fs::write(filename, pid().to_string()).unwrap();
-        // Without the pid, kill(0, ...) would signal the whole process group.
-        if !wait_for(
-            "the master's pid",
-            Duration::ZERO,
-            Duration::from_millis(1),
-            Duration::from_secs(10),
-            || master_pid(serv) != 0,
-            || {},
-        ) {
-            return;
-        }
-        signal(target(serv), SIGUSR2);
-        sleep(1.0);
-        signal(target(serv), SIGUSR1);
-    } else {
-        // `char buf[10]; file >> buf; stringstream(buf) >> oldPid`.
-        let old_pid = std::fs::read_to_string(filename)
-            .ok()
-            .and_then(|text| text.split_whitespace().next()?.parse::<c_int>().ok())
-            .unwrap_or(0);
-        expect(old_pid != pid(), "oldPid != getpid()");
-        sleep(1.0);
-        let _ = std::fs::remove_file(filename);
-        signal(master_pid(serv), SIGTERM);
-    }
-}
-
-fn reload_all_workers_start(serv: view::Server<'_>, worker: Worker<'_>) {
-    let serv = Server(serv.raw());
-    reload_on_worker_start(serv, worker.raw(), "/tmp/worker_1.pid", manager_pid);
-}
-
-fn reload_all_workers2_start(serv: view::Server<'_>, worker: Worker<'_>) {
-    let serv = Server(serv.raw());
-    reload_on_worker_start(serv, worker.raw(), "/tmp/worker_2.pid", master_pid);
-}
-
-/// `reload_all_workers`' and `reload_all_workers2`'s Server: two workers and two task
-/// workers, created.
-fn reload_server(task_enable_coroutine: bool) -> Server {
-    let serv = Server::new(MODE_PROCESS);
-    serv.config().worker_num.set(2);
-    serv.config().task_worker_num.set(2);
-    serv.config().max_wait_time.set(1);
-    serv.config()
-        .task_enable_coroutine
-        .set(task_enable_coroutine);
-    counter_init();
-    set_log_warning();
-
-    serv.add_port(SW_SOCK_TCP, TEST_HOST, 0);
-    serv.set_callback(Callback::Task(status_callback!(task_ok)));
-    serv.set_callback(Callback::Receive(status_callback!(receive_ok)));
-
-    assert_eq!(serv.create(), SW_OK);
-
-    serv.set_callback(Callback::BeforeReload(before_reload));
-    serv.set_callback(Callback::AfterReload(after_reload));
-    serv
-}
-
-/// `TEST(server, reload_all_workers)`: the manager is signalled.
-fn reload_all_workers() {
-    let serv = reload_server(true);
-    serv.set_callback(Callback::WorkerStart(reload_all_workers_start));
-
-    assert_eq!(serv.start(), 0);
-    assert_eq!(counter_get(10), 2); // onBeforeReload called
-    assert_eq!(counter_get(11), 2); // onAfterReload called
-    assert_no_failure();
-    serv.delete();
-}
-
-/// `TEST(server, reload_all_workers2)`: the master is signalled.
-fn reload_all_workers2() {
-    let serv = reload_server(false);
-    serv.set_callback(Callback::WorkerStart(reload_all_workers2_start));
-
-    assert_eq!(serv.start(), 0);
-    assert_eq!(counter_get(10), 2); // onBeforeReload called
-    assert_eq!(counter_get(11), 2); // onAfterReload called
-    assert_no_failure();
-    serv.delete();
-}
+#[path = "lifecycle/manager_reload.rs"]
+pub(crate) mod manager_reload;
 
 fn kill_user_workers_user_start(_: view::Server<'_>, worker: Worker<'_>) {
     expect(worker.id() > 0, "worker->id > 0");
@@ -746,45 +638,36 @@ fn restart_worker_process() {
 }
 
 static TASK_ONLY: AtomicBool = AtomicBool::new(false);
-static WATCHDOG_DEADLINE: AtomicU64 = AtomicU64::new(0);
-
-/// `reload_watchdog`'s `completed`.
-fn reload_completed() -> bool {
-    let task_only = TASK_ONLY.load(Ordering::SeqCst);
-    counter_get(25) == 1 && counter_get(0) == if task_only { 2 } else { 3 } && counter_get(1) == 2
-}
-
-fn reload_watchdog_tick(serv: Server, held: Held) {
-    if !reload_completed() {
-        if now() < f64::from_bits(WATCHDOG_DEADLINE.load(Ordering::SeqCst)) {
-            return;
-        }
-        counter_set(31, 1);
-        eprintln!(
-            "reload timeout: before={} after={}",
-            counter_get(24),
-            counter_get(25)
-        );
-        let config = serv.config();
-        for i in 0..config.worker_num.get() + config.task_worker_num.get() {
-            let worker = serv.view().worker(u16::try_from(i).unwrap());
-            // SAFETY: one of the server's workers.
-            let worker_pid = unsafe { Worker::from(&*worker) }.pid();
-            eprintln!(
-                "worker#{i} pid={worker_pid} starts={}",
-                counter_get(i as usize)
-            );
-        }
-    }
-    swoole_rs_corebase::timer::del_id(held);
-    shutdown(serv);
-}
-
 /// `reload_watchdog(serv, completed)`: stops the server once the reload completed, or
 /// after five seconds, recording the timeout in counter 31.
-fn reload_watchdog(serv: Server) {
-    WATCHDOG_DEADLINE.store((now() + 5.0).to_bits(), Ordering::SeqCst);
-    timer_tick(10, reload_watchdog_tick, serv);
+fn reload_watchdog(serv: Server, completed: impl Fn() -> bool + 'static) {
+    let deadline = now() + 5.0;
+    _ = case::schedule(10, true, move |held| {
+        if !completed() {
+            if now() < deadline {
+                return;
+            }
+            counter_set(31, 1);
+            eprintln!(
+                "reload timeout: before={} after={}",
+                counter_get(24),
+                counter_get(25)
+            );
+            for i in 0..serv.config().worker_num.get() + serv.config().task_worker_num.get() {
+                let worker = serv
+                    .view()
+                    .worker_record(u16::try_from(i).unwrap())
+                    .unwrap();
+                eprintln!(
+                    "worker#{i} pid={} starts={}",
+                    worker.pid(),
+                    counter_get(i as usize)
+                );
+            }
+        }
+        swoole_rs_corebase::timer::del_id(held);
+        shutdown(serv);
+    });
 }
 
 fn worker_error_start(_: view::Server<'_>, worker: Worker<'_>) {
@@ -830,7 +713,14 @@ fn worker_error_after_reload(_: view::Server<'_>) {
 }
 
 fn worker_error_start_server(serv: view::Server<'_>) {
-    reload_watchdog(Server(serv.raw()));
+    let events = if TASK_ONLY.load(Ordering::SeqCst) {
+        2
+    } else {
+        3
+    };
+    reload_watchdog(Server(serv.raw()), move || {
+        counter_get(25) == 1 && counter_get(0) == events && counter_get(1) == 2
+    });
 }
 
 /// `test_reload_from_worker_error(task_only)`: a reload requested by a manager callback
@@ -1705,8 +1595,6 @@ pub(crate) const CASES: &[(&str, fn())] = &[
     ("base", base),
     ("process", process),
     ("process_single_thread", process_single_thread),
-    ("reload_all_workers", reload_all_workers),
-    ("reload_all_workers2", reload_all_workers2),
     ("kill_user_workers", kill_user_workers),
     ("force_kill_all_workers", force_kill_all_workers),
     ("kill_user_workers1", kill_user_workers1),
