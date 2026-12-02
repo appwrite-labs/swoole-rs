@@ -1043,10 +1043,24 @@ mod tests {
             r.get_header(i.bytes(), b"Missing").is_none(),
             "absent header"
         );
+    }
 
-        let (_, r) =
-            parsed(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n");
-        assert!(r.chunked && !r.excepted, "chunked with Content-Length: 0");
+    #[test]
+    fn ambiguous_message_lengths_are_rejected() {
+        for headers in [
+            &b"Content-Length: 19\r\ncontent-length: 0"[..],
+            b"Content-Length: 0\r\nContent-Length: 0",
+            b"Content-Length: 0\r\nTransfer-Encoding: chunked",
+            b"Transfer-Encoding: chunked\r\nContent-Length: 0",
+        ] {
+            let head = [&b"POST / HTTP/1.1\r\n"[..], headers, b"\r\n\r\n"].concat();
+            let (_, r) = parsed(&head);
+            assert!(
+                r.excepted && !r.header_parsed,
+                "{}",
+                String::from_utf8_lossy(headers)
+            );
+        }
     }
 
     #[test]

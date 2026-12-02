@@ -99,6 +99,10 @@ pub fn header_info(
                 None
             };
             if let Some((skip, kind)) = kind {
+                if (kind == 1 && state.flags & 9 != 0) || (kind == 3 && state.flags & 1 != 0)
+                {
+                    return Err(MalformedHead);
+                }
                 at += skip;
                 while matches!(input.get(at), Some(b' ' | b'\t')) {
                     at += 1;
@@ -259,7 +263,7 @@ mod tests {
     }
     #[test]
     fn metadata_stops_at_native_allocation_and_finishes_flags_after_resume() {
-        let input=b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Type: multipart/form-data; boundary=a\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let input=b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Type: multipart/form-data; boundary=a\r\nConnection: keep-alive\r\n\r\n";
         let mut state = HttpHeaderInfo {
             cursor: 16,
             ..Default::default()
@@ -273,7 +277,7 @@ mod tests {
             b"; boundary=a"
         );
         assert_eq!(header_info(input, input.len() - 4, &mut state), Ok(None));
-        assert_eq!(state.flags, 61);
+        assert_eq!(state.flags, 19);
     }
     #[test]
     fn only_lines_after_crlf_before_end_count() {

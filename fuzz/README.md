@@ -44,7 +44,9 @@ whether the tunnel is up and the last error they set must match.
 
 `http_header_info` runs `Request::parse_header_info` on both engines over any
 request head (up to its blank line): content length, keep-alive, chunked and
-excepted (a Transfer-Encoding not ending in chunked) flags, errno and the multipart boundary must match. `http_range`
+excepted flags, errno and the multipart boundary must match in the shared framing
+domain. Multipart NULs and ambiguous message-length headers are excluded from
+equivalence and asserted to be rejected by the candidate. `http_range`
 runs `StaticHandler::parse_range` from the pinned static_handler.cc and
 `swoole_rs_http::HttpStaticContext::parse_range`, which the server calls, over a file size up to `i64::MAX` (an `off_t`), MIME type length,
 If-Range verdict and any Range header: status, content length, every task and its

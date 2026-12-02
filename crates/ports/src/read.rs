@@ -885,6 +885,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ambiguous_lengths_close_before_static_selection() {
+        for request in [
+            &b"GET / HTTP/1.1\r\nContent-Length: 19\r\nContent-Length: 0\r\n\r\nGET /p HTTP/1.1\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let mut f = fake(&[request]);
+            f.buf.extend(128);
+            run(Readable::Http, &mut f);
+            assert_eq!(f.sent, [Reply::BadRequest], "400 for {request:?}");
+            assert!(f.effects.contains(&Effect::Close), "closed for {request:?}");
+            assert!(
+                !f.effects.contains(&Effect::Static) && f.dispatched.is_empty(),
+                "neither served nor dispatched for {request:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_body_is_awaited_then_dispatched_whole() {
         let head = b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
         let mut f = fake(&[head, b"ab"]);
