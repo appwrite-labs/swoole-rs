@@ -742,8 +742,8 @@ pub(crate) fn close_owned_connection(
         conn.set_timer(None);
     }
     let removed = sock.read(SocketFields::has_left_reactor);
-    // A TLS close notify that cannot be sent now goes behind the queued output.
-    if BUILT_PREQUEUE && owes_close_notify(conn, *sock) {
+    // A live reactor can finish the TLS close after draining queued output.
+    if BUILT_PREQUEUE && !reactor.handle().destroyed() && owes_close_notify(conn, *sock) {
         if !conn.close_queued() {
             queue_close(conn, *sock);
         }
