@@ -303,13 +303,14 @@ pub fn add<'a>(
     drop(guard);
 
     let bounds = state.fd_bounds(gs);
-    state.locked.lock();
-    if fd > bounds.max_fd() {
-        bounds.max_fd.store(fd, Relaxed);
-    } else if fd < bounds.min_fd() {
-        bounds.min_fd.store(fd, Relaxed);
+    {
+        let _guard = state.locked.lock();
+        if fd > bounds.max_fd() {
+            bounds.max_fd.store(fd, Relaxed);
+        } else if fd < bounds.min_fd() {
+            bounds.min_fd.store(fd, Relaxed);
+        }
     }
-    state.locked.unlock();
 
     gs.accept_count.fetch_add(1, Relaxed);
     let port_gs = ls.counters();
