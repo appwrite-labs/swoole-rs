@@ -113,7 +113,7 @@ struct Hooked {
     /// The arginfo copy installed with the handler, freed at RSHUTDOWN.
     arg_info_copy: Option<ArgInfoCopy>,
     /// Slot in each request for a PHP-library replacement.
-    library: Option<usize>,
+    library: Option<u8>,
 }
 
 /// A guard changes only a handler and its flags, with no allocated hook metadata.
@@ -155,6 +155,7 @@ unsafe impl Send for Table {}
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Mutex::default);
 
 const LIBRARY_COUNT: usize = SOCKETS.len() + CURL.len() + NET.len();
+const _: () = assert!(LIBRARY_COUNT <= u8::MAX as usize);
 
 fn library_names() -> impl Iterator<Item = &'static CStr> {
     SOCKETS.into_iter().chain(CURL).chain(NET)
@@ -166,8 +167,12 @@ thread_local! {
         const { [const { Cell::new(None) }; LIBRARY_COUNT] };
 }
 
-fn request_callable(slot: usize) -> Option<Rc<Callable>> {
-    CALLABLES.with(|owners| owners.get(slot)?.with_taken(|owner| owner.clone()))
+fn request_callable(slot: u8) -> Option<Rc<Callable>> {
+    CALLABLES.with(|owners| {
+        owners
+            .get(usize::from(slot))?
+            .with_taken(|owner| owner.clone())
+    })
 }
 
 /// The table, locked. Nothing that can run PHP code (and so bail out) runs
@@ -186,8 +191,13 @@ fn same(a: zif_handler, b: zif_handler) -> bool {
 fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
     let library = handler
         .is_none()
-        .then(|| library_names().position(|symbol| symbol == name))
-        .flatten();
+        .then(|| {
+            (0_u8..)
+                .zip(library_names())
+                .find(|(_, symbol)| *symbol == name)
+        })
+        .flatten()
+        .map(|(slot, _)| slot);
     let handler = handler.or(raw(crate::zif_swoole_user_func_handler));
     let key = name.to_bytes();
     let mut table = table();
@@ -245,7 +255,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
 /// `init_php_func_cache`: the current request's `swoole_<name>` callable the
 /// trampoline runs, made outside the lock (resolving it can warn). None is made
 /// once an earlier warning's handler bailed out: upstream never got this far.
-fn library_callable(key: &[u8], slot: usize) {
+fn library_callable(key: &[u8], slot: u8) {
     if request_callable(slot).is_some() || bailout::pending() {
         return;
     }
@@ -256,7 +266,7 @@ fn library_callable(key: &[u8], slot: usize) {
         return;
     };
     CALLABLES.with(|owners| {
-        if let Some(owner) = owners.get(slot) {
+        if let Some(owner) = owners.get(usize::from(slot)) {
             owner.set(Some(callable));
         }
     });
