@@ -313,6 +313,8 @@ pub struct RuntimeSteps {
     pub minit: fn(&swoole_rs_zend::Minit),
     pub mshutdown: Hook,
     pub rshutdown: Hook,
+    /// Release callable owners while the request is live if an earlier shutdown hook bailed out.
+    pub finish_callables: fn(),
 }
 
 /// crates/phphttp's and phphttp2's phase steps, and the server events and
@@ -728,6 +730,7 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
         Step::Hook(event_free),
     ]);
     if let Err(bailed) = run(steps, Phase::Request(request)) {
+        (families.runtime.finish_callables)();
         bailout::defer(Err(bailed));
         return SUCCESS;
     }
