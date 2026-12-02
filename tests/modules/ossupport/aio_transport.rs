@@ -9,8 +9,8 @@ fn failed_completion_retains_cancellation_until_and_after_teardown() {
     crate::register_upper_layer();
     let mut pipe = unix_socket_for(FD_AIO, false, libc::SOCK_STREAM);
     let endpoint = Endpoint::new(pipe.master_end().unwrap().fd()).unwrap();
-    let event = HeapEvent::new(AsyncEvent::empty(), &endpoint).unwrap();
-    let held = event.job().event.clone();
+    let event = Dispatched::register(AsyncEvent::empty(), &endpoint).unwrap();
+    let held = event.clone();
     crate::sys::shutdown(pipe.worker_end().unwrap().fd(), libc::SHUT_RD).unwrap();
     assert!(!event.send());
     assert_eq!(lock(&endpoint.pending).events.len(), 1);
@@ -24,7 +24,7 @@ fn failed_completion_retains_cancellation_until_and_after_teardown() {
     );
     held.cancel();
     assert_eq!(held.snapshot().canceled.load(Relaxed), 1);
-    assert!(HeapEvent::new(AsyncEvent::empty(), &endpoint).is_none());
+    assert!(Dispatched::register(AsyncEvent::empty(), &endpoint).is_none());
     drop(&mut pipe);
 }
 
@@ -37,10 +37,10 @@ fn full_completion_pipe_teardown_unblocks_its_writer() {
     while crate::sys::send(endpoint.stream.as_raw_fd(), &[0; 4096], libc::MSG_DONTWAIT).is_some() {}
     while crate::sys::send(endpoint.stream.as_raw_fd(), &[0], libc::MSG_DONTWAIT).is_some() {}
     assert_eq!(crate::sys::errno(), libc::EAGAIN);
-    let event = HeapEvent::new(AsyncEvent::empty(), &endpoint).unwrap();
-    let held = event.job().event.clone();
-    let token = event.into_raw().expose_provenance();
-    let worker = std::thread::spawn(move || HeapEvent::of_token(token).send());
+    let event = Dispatched::register(AsyncEvent::empty(), &endpoint).unwrap();
+    let held = event.clone();
+    let token = event.into_worker();
+    let worker = std::thread::spawn(move || Dispatched::from_worker(token).send());
     let deadline = Instant::now() + Duration::from_secs(5);
     while endpoint.writer.try_lock().is_ok() {
         assert!(Instant::now() < deadline, "worker never entered its write");
@@ -71,14 +71,14 @@ fn stopping_one_completion_endpoint_preserves_another() {
     ];
     let first = Endpoint::new(pipes[0].master_end().unwrap().fd()).unwrap();
     let second = Endpoint::new(pipes[1].master_end().unwrap().fd()).unwrap();
-    let event = HeapEvent::new(AsyncEvent::empty(), &first).unwrap();
-    let held = event.job().event.clone();
+    let event = Dispatched::register(AsyncEvent::empty(), &first).unwrap();
+    let held = event.clone();
     assert!(event.send());
     first.stop(None);
     assert_eq!(Arc::strong_count(&held.0), 1, "unread completion reclaimed");
     assert_eq!(held.snapshot().canceled.load(Relaxed), 1);
-    let event = HeapEvent::new(AsyncEvent::empty(), &second).unwrap();
-    let held = event.job().event.clone();
+    let event = Dispatched::register(AsyncEvent::empty(), &second).unwrap();
+    let held = event.clone();
     assert!(event.send());
     let mut fragment = Vec::new();
     let mut bytes = [0; 128 * size_of::<usize>()];
@@ -89,7 +89,7 @@ fn stopping_one_completion_endpoint_preserves_another() {
     )
     .unwrap();
     assert_eq!(tokens.len(), 1);
-    Endpoint::complete(usize::from_ne_bytes(tokens[0]));
+    second.complete(usize::from_ne_bytes(tokens[0]));
     assert_eq!(Arc::strong_count(&held.0), 1);
     assert_eq!(held.snapshot().canceled.load(Relaxed), 0);
     second.stop(None);
@@ -126,28 +126,40 @@ extern "C" fn on_origin(event: &AsyncEvent) {
     state.callbacks.fetch_add(1, Relaxed);
 }
 
+fn in_pool_subprocess() -> bool {
+    const CHILD: &str = "SWR_AIO_TEARDOWN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            return false;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("reactor teardown or the surviving reactor stalled");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "isolates the process-wide worker pool in a subprocess")]
 fn reactor_teardown_joins_its_jobs_while_another_reactor_keeps_the_pool() {
-    const CHILD: &str = "SWR_AIO_TEARDOWN_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "offload::threads::transport_tests::reactor_teardown_joins_its_jobs_while_another_reactor_keeps_the_pool", "--nocapture"])
-            .env(CHILD, "1")
-            .spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success());
-                return;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("reactor teardown or the surviving reactor stalled");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    if !in_pool_subprocess() {
+        return;
     }
     crate::register_upper_layer();
     crate::swr_v1_core_set_aio_core_worker_num(1);
@@ -227,4 +239,75 @@ fn reactor_teardown_joins_its_jobs_while_another_reactor_keeps_the_pool() {
     if !crate::reactor::event_api::swr_v1_event_current().is_null() {
         assert!(crate::reactor::swoole_event_free());
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolates the process-wide worker pool in a subprocess")]
+fn teardown_joins_an_unread_retirement_while_another_reactor_owns_the_pool() {
+    check_retirement(false);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "isolates the process-wide worker pool in a subprocess")]
+fn reading_a_retirement_joins_the_worker_without_changing_the_task_count() {
+    check_retirement(true);
+}
+
+fn check_retirement(read_before_close: bool) {
+    if !in_pool_subprocess() {
+        return;
+    }
+    crate::register_upper_layer();
+    crate::swr_v1_core_set_aio_core_worker_num(1);
+    crate::swr_v1_core_set_aio_worker_num(2);
+    crate::swr_v1_core_set_aio_max_idle_time(0.01);
+    crate::reactor::swoole_event_init(1).unwrap();
+    assert!(!ensure().is_null());
+
+    let (ready, default_ready) = mpsc::channel();
+    let default = std::thread::spawn(move || {
+        crate::reactor::swoole_event_init(1).unwrap();
+        assert!(!ensure().is_null());
+        ready.send(()).unwrap();
+        // All jobs belong to the other reactor. Only a retirement can wake this fd.
+        let fd = with_current(|threads| threads.pipe.worker_end().unwrap().fd()).unwrap();
+        let mut read = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        assert_eq!(crate::sys::poll(&mut read, 5000).unwrap(), 1);
+        assert_eq!(read[0].revents, libc::POLLIN);
+        assert_eq!(pending_release_worker_num(), 1);
+        if read_before_close {
+            let mut event = Event::of(fd, 0, FD_AIO, None);
+            assert!(callback(
+                crate::reactor::event_api::running().unwrap(),
+                &mut event
+            ));
+            assert_eq!(pending_release_worker_num(), 0);
+            assert_eq!(stats().unwrap().0, 0);
+        }
+        assert!(crate::reactor::swoole_event_free());
+    });
+    default_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (started, running) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let core = Arc::new(Blocked {
+        started,
+        release: Mutex::new(released),
+    });
+    let _core = dispatch(&AsyncEvent::new(
+        Arc::into_raw(core).cast_mut().cast(),
+        Some(blocked),
+        None,
+    ))
+    .unwrap();
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _extra = dispatch(&AsyncEvent::empty()).unwrap();
+    default.join().unwrap();
+    assert_eq!(pending_release_worker_num(), 0);
+    assert_eq!(stats().unwrap().1, 1, "only the core worker remains");
+    release.send(()).unwrap();
+    assert!(crate::reactor::swoole_event_free());
 }

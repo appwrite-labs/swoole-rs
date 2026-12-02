@@ -54,25 +54,14 @@ fn config(cpu: usize, core: usize, workers: usize, wait: f64, idle: f64) -> Conf
     }
 }
 
-/// Threads to create (upstream d513884e0): queued tasks beyond the idle workers,
-/// or one once the oldest task waited past the threshold, capped at free slots.
-fn expand(
-    idle: usize,
-    queued: usize,
-    threads: usize,
-    workers: usize,
-    threshold: f64,
-    age: f64,
-) -> usize {
-    if threads >= workers || queued == 0 {
-        return 0;
-    }
-    let wanted = if queued > idle {
+/// Workers needed beyond the idle threads, or one if the oldest task waited
+/// past the threshold (upstream d513884e0).
+fn demand(idle: usize, queued: usize, threshold: f64, age: f64) -> usize {
+    if queued > idle {
         queued - idle
     } else {
-        usize::from(threshold > 0.0 && age > threshold)
-    };
-    wanted.min(workers - threads)
+        usize::from(queued != 0 && threshold > 0.0 && age > threshold)
+    }
 }
 
 /// Non-core workers wait at least one microsecond before retiring.
@@ -198,19 +187,21 @@ impl Pool {
     }
 
     fn schedule(&'static self, state: &State) {
-        let mut threads = lock(&self.threads);
         let age = state
             .queue
             .front()
             .map_or(0.0, |(_, queued)| queued.elapsed().as_secs_f64());
-        let n = expand(
+        let wanted = demand(
             self.waiting.load(Ordering::SeqCst),
             state.queue.len(),
-            threads.handles.len(),
-            self.config.workers,
             self.config.wait,
             age,
         );
+        if wanted == 0 {
+            return;
+        }
+        let mut threads = lock(&self.threads);
+        let n = wanted.min(self.config.workers.saturating_sub(threads.handles.len()));
         threads.activity.scale_ups += usize::from(n > 0);
         drop(threads);
         for _ in 0..n {
@@ -486,7 +477,8 @@ mod tests {
                                     }
                                 }
                                 assert_eq!(
-                                    expand(idle, queued, threads, workers, threshold, age),
+                                    demand(idle, queued, threshold, age)
+                                        .min(workers.saturating_sub(threads)),
                                     expected
                                 );
                             }

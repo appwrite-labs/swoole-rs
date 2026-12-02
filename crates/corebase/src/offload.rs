@@ -8,7 +8,7 @@ use crate::set_errno;
 use crate::timer::Deadline;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicIsize, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+pub use threads::Dispatched;
 
 /// Where a park stores its waker before it switches out.
 pub type WakerSlot = core::cell::Cell<Option<Waker>>;
@@ -148,47 +148,6 @@ impl Clone for AsyncEvent {
     }
 }
 
-/// A queued event's shared cancellation and result state. Only its originating
-/// reactor calls the completion; a worker runs a private clone of its handler.
-struct SharedEvent(AsyncEvent);
-
-#[expect(
-    clippy::non_send_fields_in_send_ty,
-    reason = "the opaque object is paired with a private worker handler and origin-only callback; the origin joins outstanding handlers before releasing it"
-)]
-// SAFETY: handlers run on one worker over a private event copy; its origin keeps
-// the handler's object alive until completion or joins the worker at teardown.
-// Shared result/cancellation access is serialized, and callbacks stay on the origin.
-unsafe impl Send for SharedEvent {}
-
-/// A caller's owned reference survives a failed completion transport or teardown.
-#[derive(Clone)]
-pub struct Dispatched(Arc<Mutex<SharedEvent>>);
-
-impl Dispatched {
-    fn new(event: AsyncEvent) -> Self {
-        Self(Arc::new(Mutex::new(SharedEvent(event))))
-    }
-
-    fn with<R>(&self, action: impl FnOnce(&AsyncEvent) -> R) -> R {
-        action(&self.0.lock().unwrap_or_else(PoisonError::into_inner).0)
-    }
-
-    fn snapshot(&self) -> AsyncEvent {
-        self.with(Clone::clone)
-    }
-
-    fn cancel(&self) {
-        self.with(|event| event.canceled.store(1, Relaxed));
-    }
-
-    /// The caller's object, retained unchanged in the queued event.
-    #[must_use]
-    pub fn object(&self) -> *mut c_void {
-        self.with(AsyncEvent::object)
-    }
-}
-
 /// The native operations an offloaded job needs. Only this crate builds one, so the
 /// offload trusts what they return.
 pub struct AsyncOps {
@@ -316,9 +275,10 @@ pub fn swr_v1_hook_async_job(job: &mut (dyn FnMut() + Send), ops: &AsyncOps) -> 
     let waker = WakerSlot::new(None);
     let mut task = Task::new(ops, &waker, Some(job));
     let event = AsyncEvent::new((&raw mut task).cast(), Some(run_job), Some(completed));
-    let Some(_dispatched) = (ops.dispatch)(&event) else {
+    // This job always parks until completion and needs no cancellation handle.
+    if (ops.dispatch)(&event).is_none() {
         return false;
-    };
+    }
     // Parks this coroutine until `completed` resumes it.
     (ops.park)(&waker);
     set_errno(task.result.get().1);
