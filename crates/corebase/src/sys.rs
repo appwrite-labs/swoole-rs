@@ -872,40 +872,37 @@ pub fn open(path: &CStr, flags: c_int, mode: libc::mode_t) -> std::io::Result<c_
 ///
 /// # Errors
 /// The syscall's errno.
-pub fn openat(
+pub(crate) fn openat(
     directory: c_int,
     path: &CStr,
     flags: c_int,
     mode: libc::mode_t,
-) -> std::io::Result<c_int> {
+) -> std::io::Result<std::os::fd::OwnedFd> {
     // `openat(2)` reads only the path, and its one optional argument as a mode.
-    #[expect(
-        suspicious_runtime_symbol_definitions,
-        reason = "`Text` is a transparent `const char *` that is never null"
-    )]
     unsafe extern "C" {
         #[link_name = "openat"]
-        safe fn libc_openat(directory: c_int, path: Text<'_>, flags: c_int, ...) -> c_int;
+        safe fn libc_openat(
+            directory: c_int,
+            path: Text<'_>,
+            flags: c_int,
+            ...
+        ) -> Option<std::os::fd::OwnedFd>;
     }
     // The mode is promoted as C does.
-    nonnegative_result(libc_openat(
-        directory,
-        path.into(),
-        flags,
-        libc::c_uint::from(mode),
-    ))
+    libc_openat(directory, path.into(), flags, libc::c_uint::from(mode))
+        .ok_or_else(std::io::Error::last_os_error)
 }
 
 /// `readlinkat(2)` of `path` relative to `directory`, without a trailing NUL.
 ///
 /// # Errors
 /// The syscall's errno.
-pub fn readlinkat(directory: c_int, path: &CStr, output: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn readlinkat(
+    directory: c_int,
+    path: &CStr,
+    output: &mut [u8],
+) -> std::io::Result<usize> {
     // `readlinkat(2)` reads the path and writes at most the lent count into output.
-    #[expect(
-        suspicious_runtime_symbol_definitions,
-        reason = "`Text` and the branded output are transparent path and buffer pointers"
-    )]
     unsafe extern "C" {
         #[link_name = "readlinkat"]
         safe fn libc_readlinkat<'id>(

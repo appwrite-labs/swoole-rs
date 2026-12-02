@@ -230,9 +230,7 @@ mod tests {
         handler
             .publish(Filename, path.as_os_str().as_bytes())
             .unwrap();
-        let file = handler
-            .open_file(root.as_os_str().as_bytes())
-            .unwrap();
+        let file = handler.open_file(root.as_os_str().as_bytes()).unwrap();
         assert_eq!(handler.observe().filesize, 8);
         let moved = path.with_extension("old");
         std::fs::rename(&path, &moved).unwrap();
@@ -279,7 +277,9 @@ mod tests {
 
         let mut selected = HttpStaticContext::new(b"/", PATH_MAX).unwrap();
         let mut open = |path: &std::path::Path| {
-            selected.publish(Filename, path.as_os_str().as_bytes()).unwrap();
+            selected
+                .publish(Filename, path.as_os_str().as_bytes())
+                .unwrap();
             selected.open_file(root.as_os_str().as_bytes())
         };
         assert!(open(&inside).is_some());
@@ -290,11 +290,7 @@ mod tests {
         assert!(open(&root.join("outside-directory/outside.txt")).is_none());
         let repeated_separator = [root.as_os_str().as_bytes(), b"//inside.txt"].concat();
         selected.publish(Filename, &repeated_separator).unwrap();
-        assert!(
-            selected
-                .open_file(root.as_os_str().as_bytes())
-                .is_some()
-        );
+        assert!(selected.open_file(root.as_os_str().as_bytes()).is_some());
 
         let mut index = HttpStaticContext::new(b"/", PATH_MAX).unwrap();
         index

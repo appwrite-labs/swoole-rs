@@ -4,10 +4,9 @@
 use crate::CCast;
 use crate::sys::{self, ReadSlot, errno};
 use libc::{c_int, off_t};
-use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 
 /// Bytes moved by a `File::read_all`/`write_all` loop, and whether it stopped on
 /// an error native must warn about (errno is still the failing call's).
@@ -90,9 +89,7 @@ fn open_component(
         } else {
             libc::O_NONBLOCK
         };
-    let fd = sys::openat(directory.as_raw_fd(), &name, flags, 0)?;
-    // SAFETY: `openat` returned a fresh descriptor, whose ownership moves into `File`.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    sys::openat(directory.as_raw_fd(), &name, flags, 0).map(std::fs::File::from)
 }
 
 fn read_link(directory: &std::fs::File, name: &[u8]) -> io::Result<Vec<u8>> {
@@ -112,13 +109,13 @@ fn read_link(directory: &std::fs::File, name: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-fn prepend(path: &[u8], pending: &mut VecDeque<Vec<u8>>) {
+fn push_components(path: &[u8], pending: &mut Vec<Vec<u8>>) {
     for part in path
         .split(|&byte| byte == b'/')
         .filter(|part| !part.is_empty())
         .rev()
     {
-        pending.push_front(part.to_vec());
+        pending.push(part.to_vec());
     }
 }
 
@@ -166,10 +163,10 @@ pub fn open_beneath(root: &[u8], path: &[u8]) -> io::Result<std::fs::File> {
         return Err(path_error(libc::EINVAL));
     }
     let mut directories = vec![open_root(root)?];
-    let mut pending = VecDeque::new();
-    prepend(path, &mut pending);
+    let mut pending = Vec::new();
+    push_components(path, &mut pending);
     let mut symlinks = 0;
-    while let Some(part) = pending.pop_front() {
+    while let Some(part) = pending.pop() {
         if part == b"." {
             if pending.is_empty() {
                 return directories
@@ -192,9 +189,7 @@ pub fn open_beneath(root: &[u8], path: &[u8]) -> io::Result<std::fs::File> {
             }
             continue;
         }
-        let directory = directories
-            .last()
-            .ok_or_else(|| path_error(libc::EXDEV))?;
+        let directory = directories.last().ok_or_else(|| path_error(libc::EXDEV))?;
         match open_component(directory, &part, !pending.is_empty()) {
             Ok(file) if pending.is_empty() => return Ok(file),
             Ok(directory) => directories.push(directory),
@@ -205,12 +200,12 @@ pub fn open_beneath(root: &[u8], path: &[u8]) -> io::Result<std::fs::File> {
                     return Err(path_error(libc::ELOOP));
                 }
                 if target.starts_with(b"/") {
-                    let target = root_relative(root, &target)
-                        .ok_or_else(|| path_error(libc::EXDEV))?;
+                    let target =
+                        root_relative(root, &target).ok_or_else(|| path_error(libc::EXDEV))?;
                     directories.truncate(1);
-                    prepend(target, &mut pending);
+                    push_components(target, &mut pending);
                 } else {
-                    prepend(&target, &mut pending);
+                    push_components(&target, &mut pending);
                 }
                 if pending.is_empty() {
                     return directories
