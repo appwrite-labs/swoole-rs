@@ -35,6 +35,7 @@ mod sleep;
 mod socket;
 mod stream;
 mod transport;
+pub use functions::finish_callables;
 pub use putenv::*;
 pub use socket::{Report, check_reactor, co, convert_to_fd, coroutine_check, report, strerror};
 pub use stream::*;
@@ -531,8 +532,9 @@ pub extern "C" fn enable_unsafe_function() {
 }
 
 /// RINIT: on the main thread, a new hook table with stable unsafe-function guards
-/// in thread builds, and `exit` and `putenv` replaced where built (1); elsewhere the hooks copied into
-/// this thread's function table before PHP 8.3 (0).
+/// in thread builds, and `exit` and `putenv` replaced where built (1); elsewhere
+/// the hooks are copied before PHP 8.3 and library callables are resolved for
+/// this request on every version (0).
 #[unsafe(no_mangle)]
 pub extern "C" fn swr_v1_phpruntime_rinit() -> u8 {
     if !main_thread() {
@@ -544,10 +546,12 @@ pub extern "C" fn swr_v1_phpruntime_rinit() -> u8 {
     1
 }
 
-/// `php_swoole_runtime_rshutdown`, on the main thread: unhook everything,
-/// restore every function and class; a trapped bailout is raised last.
+/// `php_swoole_runtime_rshutdown`: release this thread's request callables; on
+/// the main thread, unhook everything and restore every function and class. A
+/// trapped bailout is raised last.
 pub extern "C" fn rshutdown() {
     if !can_update_hooks() {
+        functions::finish_callables();
         return;
     }
     let disabled = enable_hook(0);

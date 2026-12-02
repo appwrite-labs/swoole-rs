@@ -15,7 +15,7 @@ swoole-rs-corebase = { path = "../corebase" }
 swoole-rs-brotli = { path = "../brotli" }
 swoole-rs-zlib = { path = "../zlib" }
 # A safe zstd API over the system libzstd that config.m4's --enable-zstd links.
-zstd = { version = "=0.14.4", default-features = false, features = ["pkg-config"] }
+zstd = { version = "=0.14.5", default-features = false, features = ["pkg-config"] }
 
 [lints]
 workspace = true

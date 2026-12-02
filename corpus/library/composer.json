@@ -13,7 +13,7 @@
         "mongodb/mongodb": "^2.1",
         "deminy/counit": "~1.0",
         "nikic/php-parser": "^5.2",
-        "google/protobuf": "^4.0",
+        "google/protobuf": "^5.0",
         "exussum12/xxhash": "^1.0.0",
         "chdemko/sorted-collections": "^1.0",
         "aws/aws-sdk-php": "^3.227"
