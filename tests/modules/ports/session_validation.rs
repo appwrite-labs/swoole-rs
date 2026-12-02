@@ -51,6 +51,7 @@ fn query_and_feedback_require_ready_current_sessions() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "descriptor reuse requires an isolated subprocess")]
 fn copied_info_and_stale_queries_survive_descriptor_reuse() {
     // Isolate the fd table from other test threads so an unrelated accept cannot
     // take the descriptor between its deferred close and this test's accept.
