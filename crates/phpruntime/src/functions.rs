@@ -155,7 +155,10 @@ unsafe impl Send for Table {}
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Mutex::default);
 
 const LIBRARY_COUNT: usize = SOCKETS.len() + CURL.len() + NET.len();
-const _: () = assert!(LIBRARY_COUNT <= u8::MAX as usize);
+const _: () = assert!(
+    LIBRARY_COUNT <= u8::MAX as usize,
+    "every library hook must fit in a request slot"
+);
 
 fn library_names() -> impl Iterator<Item = &'static CStr> {
     SOCKETS.into_iter().chain(CURL).chain(NET)

@@ -97,7 +97,7 @@ pub mod exports {
     use swoole_rs_clients::protocol::Protocol;
     use swoole_rs_corebase::DataHead;
     use swoole_rs_corebase::buffer::Budget;
-    use swoole_rs_corebase::buffer::string::{StringBuffer, boxed_string};
+    use swoole_rs_corebase::buffer::string::{StringBuffer, boxed_sized_string};
     use swoole_rs_corebase::lent::lend_spare;
     use swoole_rs_corebase::log;
     use swoole_rs_corebase::net_types::PacketLength;
@@ -155,11 +155,13 @@ pub mod exports {
         /// none, answered with close 1009.
         #[inline]
         pub(super) fn start(self, payload: &[u8]) -> Option<Box<StringBuffer>> {
-            let mut buffer = boxed_string(payload);
+            // Reassembly consumes a byte slice, including for binary and empty frames.
+            let mut buffer = boxed_sized_string(payload.len().max(1), None);
             if !self.admits(buffer.size()) {
                 buffer.dispose();
                 return None;
             }
+            buffer.append(payload);
             Some(buffer)
         }
 
@@ -300,8 +302,7 @@ pub mod exports {
                 flags: swoole_rs_websocket::FrameFlags::from_bits(flags),
             };
             if frame.opcode == swoole_rs_websocket::Opcode::Continuation {
-                let max = swoole_rs_server::server_methods::package_max_length(s.server, conn.fd());
-                context.package_max_length = max as usize;
+                context.package_max_length = s.port.protocol.get().package_max_length as usize;
             }
         }
         let Some(decision) = decide_frame(&frame, length, &context) else {
