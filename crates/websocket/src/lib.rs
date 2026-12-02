@@ -186,9 +186,15 @@ pub fn mask(payload: &mut [u8], key: [u8; 4]) {
     let word = u64::from(u32::from_ne_bytes(key));
     let word_mask = word | (word << 32);
     let (words, tail) = payload.as_chunks_mut::<8>();
-    for bytes in words {
+    let mask_word = |bytes: &mut [u8; 8]| {
         *bytes = (u64::from_ne_bytes(*bytes) ^ word_mask).to_ne_bytes();
+    };
+    // A fixed-size inner loop lets the compiler unroll the mask for long frames.
+    let (blocks, rest) = words.as_chunks_mut::<32>();
+    for block in blocks {
+        block.iter_mut().for_each(mask_word);
     }
+    rest.iter_mut().for_each(mask_word);
     // Each complete word consumes two whole keys, so the tail restarts at 0.
     for (byte, key) in tail.iter_mut().zip(key.iter().cycle()) {
         *byte ^= key;
