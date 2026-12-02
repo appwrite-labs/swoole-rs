@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -50,8 +51,12 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     fault = directory / 'fcntl_fault.so'
     cases = args.case or ['callback', 'pipe', 'listen', 'flags', 'worker-stop', 'message-worker-stop']
-    subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
-                    str(Path(__file__).with_name('fcntl_fault.c')), '-ldl', '-o', str(fault)], check=True)
+    # Parallel gates may already have the published library loaded in PHP.
+    with tempfile.TemporaryDirectory(dir=directory) as build:
+        compiled = Path(build) / fault.name
+        subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
+                        str(Path(__file__).with_name('fcntl_fault.c')), '-ldl', '-o', str(compiled)], check=True)
+        compiled.replace(fault)
     for engine in parse_engines(args.engine, args.php, args.php_extension):
         report['engines'].append(engine.metadata())
         for case in cases:
