@@ -11,6 +11,27 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from tools.harness import parse_engines, run_isolated, write_report
 
+SIGNALS = ('SigPnd', 'ShdPnd', 'SigBlk', 'SigCgt')
+
+
+def group_state(group):
+    """Each live process of a timed-out case's group, as the kernel has it before cleanup: whether
+    a worker or the parent sleeps in poll or wait4, and with which signals pending (#6033)."""
+    state = []
+    for proc in sorted(Path('/proc').glob('[0-9]*'), key=lambda path: int(path.name)):
+        try:
+            stat = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+            if int(stat[2]) != group:
+                continue
+            status = dict(line.split(':', 1) for line in (proc / 'status').read_text().splitlines())
+            state.append(dict(pid=int(proc.name), ppid=int(stat[1]), state=stat[0],
+                              comm=(proc / 'comm').read_text().strip(), wchan=(proc / 'wchan').read_text(),
+                              syscall=(proc / 'syscall').read_text().split()[0],
+                              **{name: status[name].strip() for name in SIGNALS}))
+        except (OSError, ValueError, KeyError):
+            continue  # exited meanwhile, or a field this kernel doesn't show
+    return state
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -38,7 +59,19 @@ def main():
             if case in ('flags', 'worker-stop', 'message-worker-stop'):
                 env['SWR_TEST_FAULT_EXTENSION'] = str(engine.extension)
                 env['LD_PRELOAD'] = str(fault) + (':' + env['LD_PRELOAD'] if env.get('LD_PRELOAD') else '')
-            result = run_isolated(engine.command(Path(__file__).with_suffix('.php'), case), timeout=20, env=env)
+            snapshot = []
+            try:
+                result = run_isolated(engine.command(Path(__file__).with_suffix('.php'), case), timeout=20, env=env,
+                                      before_cleanup=lambda group: snapshot.extend(group_state(group)))
+            except subprocess.TimeoutExpired as error:
+                def text(value):
+                    return value.decode(errors='replace') if isinstance(value, bytes) else value or ''
+                row = dict(engine=engine.name, case=case, timed_out=True, stdout=text(error.stdout),
+                           stderr=text(error.stderr), processes=snapshot)
+                report['cases'].append(row)
+                write_report(args.output, report)
+                print(json.dumps(row), file=sys.stderr)
+                return 1
             row = dict(engine=engine.name, case=case, exit=result.returncode,
                        stdout=result.stdout, stderr=result.stderr)
             report['cases'].append(row)
