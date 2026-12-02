@@ -11,7 +11,7 @@
     )
 )]
 
-use crate::timer::Deadline;
+use crate::sys::Deadline;
 use std::ffi::c_int;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

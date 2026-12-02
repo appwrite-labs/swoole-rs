@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Compatibility derived from Swoole v6.2.4 src/core/misc.cc (Swoole contributors).
 //! Atomic wait/wakeup.
-use crate::timer::Deadline;
+use crate::sys::Deadline;
 use std::ffi::c_int;
 use std::sync::atomic::AtomicU32;
 

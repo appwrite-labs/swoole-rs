@@ -4,7 +4,7 @@
     reason = "fixed positive deadlines for scripted wait outcomes"
 )]
 use super::wait_with;
-use crate::timer::Deadline;
+use crate::sys::Deadline;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 #[test]

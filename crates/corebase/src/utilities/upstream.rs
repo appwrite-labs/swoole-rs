@@ -218,7 +218,7 @@ fn spinlock_across_threads_and_a_fork() {
 #[cfg(target_os = "linux")]
 #[expect(clippy::disallowed_methods, reason = "tests wake their own waits")]
 fn wait_result(word: &AtomicU32, timeout: f64) -> i32 {
-    let deadline = crate::timer::Deadline::from_futex_timeout(timeout);
+    let deadline = crate::sys::Deadline::from_futex_timeout(timeout);
     if super::misc::futex_wait(word, deadline) {
         0
     } else {
