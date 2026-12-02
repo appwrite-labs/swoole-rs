@@ -26,7 +26,7 @@ swoole-rs-protocols = { path = "../crates/protocols" }
 swoole-rs-websocket = { path = "../crates/websocket" }
 
 [build-dependencies]
-cc = "=1.11.2"
+cc = "=1.11.3"
 
 [[bin]]
 name = "base64_decode"
