@@ -1,4 +1,4 @@
-FROM gcr.io/oss-fuzz-base/base-builder-rust:v1@sha256:99ce521d18330119973205ac941a46f3aa5a1b13eb41d193127d1a1321e95c84
+FROM gcr.io/oss-fuzz-base/base-builder-rust:v1@sha256:b68760c2629ebc6ebc1ac3338770e003dc915a596b71e63d446bd0effe9a90f5
 # OpenSSL reaches the fuzz build through corebase::tls, libzstd and libbrotli through
 # crates/inflate. Without the -dev packages' unversioned .so links, -lssl, -lcrypto,
 # -lzstd and -lbrotli* pick their .a, so the fuzzers run without them in the runner image.
