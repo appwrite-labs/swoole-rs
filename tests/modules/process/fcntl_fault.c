@@ -9,6 +9,27 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+/* failures.py prepends this fixture for PHP. Drop just that entry before PHP
+ * starts so the sanitizer's symbolizer inherits the original preloads. Forked
+ * workers still inherit the mapping and its fault injection. */
+__attribute__((constructor)) static void restore_preload(void) {
+    const char *preload = getenv("LD_PRELOAD");
+    if (preload && getenv("SWR_TEST_FAULT_EXTENSION")) {
+        const char *original = strchr(preload, ':');
+        if (original) {
+            setenv("LD_PRELOAD", original + 1, 1);
+        } else {
+            unsetenv("LD_PRELOAD");
+        }
+    }
+}
+#endif
+
 /* Keep this fixture's fcntl visible when PHP loads the engine with RTLD_DEEPBIND.
  * The engine must still load after its PHP extension dependencies. */
 void *dlopen(const char *name, int flags) {
