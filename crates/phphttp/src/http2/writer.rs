@@ -1,7 +1,7 @@
 //! Serialize writes on a coroutine server connection. Its reader queues control
 //! frames so it can keep receiving uploads and flow-control updates.
-use super::Ctx;
-use std::cell::Cell;
+use super::{Ctx, session::Pool};
+use std::{cell::Cell, rc::Rc};
 use swoole_rs_corebase::{reactor::TimeoutKind, timer::Deadline};
 use swoole_rs_hooks::TimeoutScope;
 use swoole_rs_phpcoroutines::{channel::Channel, get_cid};
@@ -12,12 +12,46 @@ pub(super) struct Writer {
     owner: Cell<Option<(i64, Deadline)>>,
     lock: Channel<()>,
     pending: Cell<Vec<u8>>,
+    /// The bytes of `pending`, and of what a flush took from it and is still
+    /// writing, that are charged to the connection's budget (#6022).
+    charged: Charged,
     partial: Cell<bool>,
     closed: Cell<bool>,
 }
 
+/// Queued frames' share of the connection's budget, when it has one.
+struct Charged {
+    pool: Option<Rc<Pool>>,
+    held: Cell<usize>,
+}
+
+impl Charged {
+    /// Whether `more` queued bytes fit the budget; charged if so.
+    fn charge(&self, more: usize) -> bool {
+        let Some(pool) = &self.pool else {
+            return true;
+        };
+        if more == 0 || pool.charge(more, "HTTP/2 queued frames") {
+            self.held.set(self.held.get() + more);
+            return true;
+        }
+        false
+    }
+
+    /// `less` queued bytes were written, or dropped.
+    fn release(&self, less: usize) {
+        let less = less.min(self.held.get());
+        if let Some(pool) = &self.pool
+            && less > 0
+        {
+            self.held.set(self.held.get() - less);
+            pool.refund(less);
+        }
+    }
+}
+
 impl Writer {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(pool: Option<Rc<Pool>>) -> Self {
         let lock = Channel::new();
         _ = lock.try_open(1);
         Self {
@@ -25,6 +59,10 @@ impl Writer {
             owner: Cell::default(),
             lock,
             pending: Cell::default(),
+            charged: Charged {
+                pool,
+                held: Cell::default(),
+            },
             partial: Cell::default(),
             closed: Cell::default(),
         }
@@ -69,6 +107,12 @@ impl Writer {
                 self.abort(ctx);
                 return false;
             }
+            let more = parts.iter().map(|bytes| bytes.len()).sum();
+            if !self.charged.charge(more) {
+                self.pending.set(pending);
+                self.abort(ctx);
+                return false;
+            }
             for bytes in parts {
                 pending.extend_from_slice(bytes);
             }
@@ -110,9 +154,11 @@ impl Writer {
                 return true;
             }
             if !self.write(ctx, &pending) {
+                self.charged.release(pending.len());
                 self.abort(ctx);
                 break;
             }
+            self.charged.release(pending.len());
             self.partial.set(false);
         }
         false
@@ -129,6 +175,7 @@ impl Writer {
             match socket.send_once(&pending) {
                 Some(n) if n > 0 => {
                     pending.drain(..n);
+                    self.charged.release(n);
                     self.partial.set(!pending.is_empty());
                 }
                 None if socket
@@ -180,7 +227,7 @@ impl Writer {
 
     pub(super) fn close(&self) {
         self.closed.set(true);
-        drop(self.pending.take());
+        self.charged.release(self.pending.take().len());
         if let Some(lock) = self.lock.release() {
             bailout::defer(lock.close().map(|_| ()));
         }
