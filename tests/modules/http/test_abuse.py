@@ -461,7 +461,10 @@ def test_coroutine_refused_sessions_are_released(engine):
         print(f'refused sessions {engine.name}: {outcomes}; RSS +{growth / MIB:.2f} MiB')
         assert request(port)[0] == 200, 'the server stops serving after the refusals'
     assert outcomes == {'goaway 11'}
-    assert growth < MIB
+    # Without the teardown 300 refusals leak just over 1 MiB, less than ASan's 8 MiB quarantine
+    # holds resident (+4.5 MiB with the teardown), so only uninstrumented runs can tell them apart.
+    if not SANITIZED:
+        assert growth < MIB
 
 
 def process_group(group):
