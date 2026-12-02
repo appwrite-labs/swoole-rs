@@ -3,8 +3,9 @@
 //! `Response::sendfile`'s (`http2_server_send_file`), over crates/server's
 //! `StaticHandler`.
 use super::server::{
-    Value, begin_file, finish_file, of, respond, respond_with_length, send_body, set,
+    Value, begin_file, finish_file, of, reset_stream, respond, respond_with_length, send_body, set,
 };
+use super::session::{Session, Stream};
 use crate::http2::{Ctx, Field};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -18,7 +19,7 @@ use swoole_rs_server::static_select::Handler as _;
 use swoole_rs_server::view;
 use swoole_rs_zend::bailout;
 
-/// Read the entire advertised range before any of its bytes are sent.
+/// Read the entire supplied chunk before any of its bytes are sent.
 fn read_range(fd: libc::c_int, offset: i64, buf: &mut [u8], pooled: bool) -> bool {
     let length = buf.len();
     let mut used = 0;
@@ -56,8 +57,55 @@ fn entry(ctx: Ctx, array: Value, key: &[u8]) -> Option<Vec<u8>> {
     Some(ctx.entry(array, key)?.bytes()?.to_vec())
 }
 
-fn body(ctx: Ctx, data: &[u8], end_stream: bool) -> bool {
-    of(ctx).is_some_and(|(session, stream)| send_body(ctx, &session, &stream, data, end_stream))
+/// A file response's one reusable, connection-budgeted read buffer.
+fn file_buffer(stream: &Stream, length: usize) -> Result<Vec<u8>, u32> {
+    let length = length.min(swoole_rs_corebase::constants::SW_SENDFILE_CHUNK_SIZE as usize);
+    if !stream.charge(length, "HTTP/2 file response buffer") {
+        return Err(swoole_rs_http2::error_code::ENHANCE_YOUR_CALM);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(length)
+        .map_err(|_| swoole_rs_http2::error_code::INTERNAL_ERROR)?;
+    buf.resize(length, 0);
+    Ok(buf)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the file span and HTTP/2 stream are separate protocol inputs")]
+fn send_file_range(
+    ctx: Ctx,
+    session: &Session,
+    stream: &Stream,
+    fd: libc::c_int,
+    offset: i64,
+    length: usize,
+    buf: &mut [u8],
+    pooled: bool,
+    end_stream: bool,
+) -> bool {
+    if buf.is_empty() {
+        return length == 0;
+    }
+    let mut sent = 0;
+    while sent < length {
+        let n = buf.len().min(length - sent);
+        let chunk = buf.split_at_mut(n).0;
+        let Some(at) = offset.checked_add_unsigned(sent as u64) else {
+            return false;
+        };
+        if !read_range(fd, at, chunk, pooled)
+            || !send_body(
+                ctx,
+                session,
+                stream,
+                chunk,
+                end_stream && n == length - sent,
+            )
+        {
+            return false;
+        }
+        sent += n;
+    }
+    true
 }
 
 /// `http2_server_is_static_file`: answer the request from the document root
@@ -204,27 +252,52 @@ fn content_range(offset: i64, length: usize, size: usize) -> String {
 /// `http2_server_send_range_file`: the file's ranges, the stream (and so the
 /// context) held while a coroutine reads it.
 fn send_ranges(ctx: Ctx, handler: &mut StaticHandler<'_>) -> bool {
-    let _held = of(ctx);
+    let Some((session, stream)) = of(ctx) else {
+        return false;
+    };
     let deadline = ctx.send_deadline();
+    let tasks = handler.tasks();
+    let length = tasks.iter().map(|task| task.length).max().unwrap_or(0);
+    let mut buf = match file_buffer(&stream, length) {
+        Ok(buf) => buf,
+        Err(code) => return reset_stream(&session, &stream, code),
+    };
     let Some(trailer) = begin_file(ctx, &handler.content_type(), handler.content_length()) else {
         return false;
     };
     let end_stream = !trailer;
-    let tasks = handler.tasks();
     let multipart = tasks.len() > 1;
     let mut error = false;
     for task in &tasks {
-        if multipart && !body(ctx, c_text(&task.part_header), false) {
+        if multipart
+            && !send_body(
+                ctx,
+                &session,
+                &stream,
+                c_text(&task.part_header),
+                false,
+            )
+        {
             error = true;
             break;
         }
         if task.length > 0 {
             let pooled = !multipart && swoole_rs_phpcoroutines::in_coroutine();
-            let mut buf = vec![0; task.length];
             if !handler
                 .file()
-                .is_some_and(|f| read_range(f.descriptor(), task.offset, &mut buf, pooled))
-                || !body(ctx, &buf, !multipart && end_stream)
+                .is_some_and(|file| {
+                    send_file_range(
+                        ctx,
+                        &session,
+                        &stream,
+                        file.descriptor(),
+                        task.offset,
+                        task.length,
+                        &mut buf,
+                        pooled,
+                        !multipart && end_stream,
+                    )
+                })
             {
                 error = true;
                 break;
@@ -232,7 +305,13 @@ fn send_ranges(ctx: Ctx, handler: &mut StaticHandler<'_>) -> bool {
         }
     }
     if multipart && !error {
-        error = !body(ctx, &handler.end_part(), end_stream);
+        error = !send_body(
+            ctx,
+            &session,
+            &stream,
+            &handler.end_part(),
+            end_stream,
+        );
     }
     finish_file(ctx, trailer, error, deadline);
     true
@@ -252,33 +331,26 @@ pub(crate) fn send_file(ctx: Ctx, path: &[u8], offset: i64, length: usize) -> bo
         return false;
     };
     let deadline = ctx.send_deadline();
+    let mut buf = match file_buffer(&stream, length) {
+        Ok(buf) => buf,
+        Err(code) => return reset_stream(&session, &stream, code),
+    };
     let Some(trailer) = begin_file(ctx, &swoole_rs_framing::mime::get(path), length) else {
         return false;
     };
-    let mut buf =
-        vec![0; length.min(swoole_rs_corebase::constants::SW_SENDFILE_CHUNK_SIZE as usize)];
     let pooled = swoole_rs_phpcoroutines::in_coroutine();
-    let mut sent = 0;
-    while sent < length {
-        let n = buf.len().min(length - sent);
-        let chunk = buf.split_at_mut(n).0;
-        let Some(at) = offset.checked_add_unsigned(sent as u64) else {
-            break;
-        };
-        if !read_range(file.as_raw_fd(), at, chunk, pooled)
-            || !send_body(
-                ctx,
-                &session,
-                &stream,
-                chunk,
-                !trailer && n == length - sent,
-            )
-        {
-            break;
-        }
-        sent += n;
-    }
-    finish_file(ctx, trailer, sent != length, deadline)
+    let sent = send_file_range(
+        ctx,
+        &session,
+        &stream,
+        file.as_raw_fd(),
+        offset,
+        length,
+        &mut buf,
+        pooled,
+        !trailer,
+    );
+    finish_file(ctx, trailer, !sent, deadline)
 }
 
 #[cfg(test)]
