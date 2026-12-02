@@ -201,6 +201,7 @@ fn queued_data_after_close_does_not_overwrite_the_last_error() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "descriptor reuse requires an isolated subprocess")]
 fn late_forwarded_close_and_connect_cannot_touch_a_reused_descriptor() {
     if std::env::var_os("SWOOLE_CLOSE_REUSE_CHILD").is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
