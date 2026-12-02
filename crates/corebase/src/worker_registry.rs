@@ -116,6 +116,12 @@ impl<T> WorkerRegistry<T> {
         write(&self.detached).insert(pid);
     }
 
+    /// Whether any replaced worker is still waiting to be reaped.
+    #[must_use]
+    pub fn has_detached(&self) -> bool {
+        !read(&self.detached).is_empty()
+    }
+
     /// Reap a detached worker's exit. Returns false when `pid` was never detached.
     pub fn reap_detached(&self, pid: c_int) -> bool {
         write(&self.detached).remove(&pid)

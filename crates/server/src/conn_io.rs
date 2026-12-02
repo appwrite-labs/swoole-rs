@@ -1214,7 +1214,7 @@ pub(crate) mod tests {
     #[test]
     fn dtls_read_without_a_session_retires_the_connection() {
         let (mut live, _clients) = reading();
-        live.port_mut().ssl = true;
+        live.enable_ssl();
         let conn = session(&live, 1);
         let id = conn.session_id();
         let context = swoole_rs_corebase::tls::TlsContext::new();
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
             DtlsRead::Error(libc::ECONNRESET),
         ] {
             let (mut live, _clients) = reading();
-            live.port_mut().ssl = true;
+            live.enable_ssl();
             let conn = session(&live, 1);
             let context = swoole_rs_corebase::tls::TlsContext::new();
             context

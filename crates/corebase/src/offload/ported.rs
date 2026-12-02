@@ -6,7 +6,7 @@
 //! glue composes it, runs over the same facade, and every scenario's effects must match.
 use super::*;
 use crate::ResolverCompletion;
-use std::cell::{Cell, RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const AIO_TIMEOUT: c_int = 1779;
@@ -62,7 +62,7 @@ thread_local! {
     /// The seconds `async_event` turned into the offload's deadline.
     static TIMEOUT: Cell<f64> = const { Cell::new(0.0) };
     /// The pool's copy of the event, and the request its `data` shares.
-    static WORKER: UnsafeCell<AsyncEvent> = const { UnsafeCell::new(empty()) };
+    static WORKER: RefCell<Option<Dispatched>> = const { RefCell::new(None) };
     static WORKER_REQUEST: RefCell<Option<Rc<Request>>> = const { RefCell::new(None) };
     /// The request the caller's event holds while it dispatches.
     static CALLER_REQUEST: RefCell<Option<Rc<Request>>> = const { RefCell::new(None) };
@@ -78,12 +78,11 @@ use crate::sys::errno;
 fn flag(value: bool) -> u8 {
     u8::from(value)
 }
-fn worker() -> *mut AsyncEvent {
-    WORKER.with(UnsafeCell::get)
+fn worker() -> Dispatched {
+    WORKER.with_borrow(|worker| worker.as_ref().unwrap().clone())
 }
 fn reset_worker() {
-    // SAFETY: no callback holds the worker between scenarios.
-    unsafe { *worker() = empty() };
+    drop(WORKER.replace(Some(Dispatched::new(empty()))));
     drop(WORKER_REQUEST.take());
 }
 
@@ -91,17 +90,16 @@ fn complete_worker() {
     if !QUEUED.replace(false) {
         return;
     }
-    let event = worker();
-    // SAFETY: the dispatched copy, live for the thread; the handlers run as the pool would.
-    unsafe {
-        if let Some(handler) = (*event).handler
-            && (*event).canceled.load(Relaxed) == 0
-        {
-            handler(&mut *event);
-        }
-        if let Some(callback) = (*event).callback {
-            callback(&*event);
-        }
+    let shared = worker();
+    let mut event = shared.snapshot();
+    if let Some(handler) = event.handler
+        && event.canceled.load(Relaxed) == 0
+    {
+        handler(&mut event);
+    }
+    shared.with(|copy| copy.publish(event.result()));
+    if let Some(callback) = event.callback {
+        callback(&event);
     }
 }
 
@@ -109,7 +107,7 @@ extern "C" fn current() -> *mut c_void {
     record("current".into());
     core::ptr::dangling_mut()
 }
-fn dispatch(event: &AsyncEvent) -> *mut AsyncEvent {
+fn dispatch(event: &AsyncEvent) -> Option<Dispatched> {
     record(format!(
         "dispatch:{}:{}",
         flag(event.handler.is_some()),
@@ -117,25 +115,18 @@ fn dispatch(event: &AsyncEvent) -> *mut AsyncEvent {
     ));
     let k = knobs();
     if !k.dispatch_ok {
-        return core::ptr::null_mut();
+        return None;
     }
-    let copy = worker();
-    // SAFETY: plain copy into the thread's worker slot, as `worker = *event` does.
-    unsafe {
-        *copy = AsyncEvent::new(
-            event.object,
-            event.handler,
-            event.callback,
-            event.pipe_socket,
-        );
-        (*copy).canceled = AtomicU8::new(flag(k.worker_canceled));
-        (*copy).set_result(k.worker_result, k.worker_error);
-    }
+    let mut event = AsyncEvent::new(event.object, event.handler, event.callback);
+    event.canceled = AtomicU8::new(flag(k.worker_canceled));
+    event.set_result(k.worker_result, k.worker_error);
+    let copy = Dispatched::new(event);
+    WORKER.replace(Some(copy.clone()));
     // The copy shares the caller's request, releasing the one it replaced.
     let shared = CALLER_REQUEST.with_borrow(Clone::clone);
     drop(WORKER_REQUEST.replace(shared));
     QUEUED.set(true);
-    copy
+    Some(copy)
 }
 fn park(waker: &WakerSlot) {
     record("yield".into());
@@ -337,8 +328,7 @@ fn run(scenario: i32) -> Vec<String> {
         record(format!("caller-canceled:{}", event.canceled.load(Relaxed)));
         record(format!("caller-retval:{}", event.result().0));
         record(format!("caller-error:{}", event.result().1));
-        // SAFETY: the worker slot, read between callbacks.
-        let canceled = unsafe { (*worker()).canceled.load(Relaxed) };
+        let canceled = worker().with(|event| event.canceled.load(Relaxed));
         record(format!("worker-canceled:{canceled}"));
         record(format!("errno:{}", errno()));
         late_completion();

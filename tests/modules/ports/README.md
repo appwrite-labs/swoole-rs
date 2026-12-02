@@ -278,7 +278,10 @@ until its reactor takes it or shutdown discards it. No pointer is serialized.
 
 Additional cases reject adoption after shutdown starts, fail TLS setup before
 publication, and balance a failed connect notification with one published close.
-The original `tests/swoole_server/accept_reactor_owner.phpt` and
-`tests/swoole_server/ssl/dtls_reactor_owner.phpt` exercise reactor ownership with
-multiple reactors; run them through the official runner using an `inventory.py`
-manifest for the `swoole_server` family.
+The original `tests/swoole_server/ssl/dtls_reactor_owner.phpt` exercises reactor
+ownership with multiple reactors; run it through the official runner using an
+`inventory.py` manifest for the `swoole_server` family. The original
+`tests/swoole_server/accept_reactor_owner.phpt` is RACY (its close count races the
+deferred onClose, #6012); its companion,
+`tests/modules/integration/companion.py --case accept_reactor_owner`, runs it with
+that count synchronized.

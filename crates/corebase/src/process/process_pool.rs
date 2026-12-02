@@ -474,6 +474,13 @@ impl<'a> PoolRef<'a> {
         self.record().message_box()
     }
 
+    /// A reaped worker will have no replacement. Remove its PID before shutdown.
+    pub fn retire_worker(self, worker: Worker<'_>) {
+        self.record()
+            .with_registry(|registry| registry.unregister(worker.pid()));
+        worker.set_pid(0);
+    }
+
     /// Takes the pool's message box out, leaving none.
     pub(crate) fn take_message_box(self) -> SharedChannel {
         self.replace(|record| &mut record.message_box, SharedChannel::none())
@@ -1877,8 +1884,9 @@ impl<H: PoolHost> Pool<'_, H> {
         let Some(old) = self.record().own(worker).map(Worker::pid) else {
             return Ok(None);
         };
-        self.with_registry(|registry| registry.unregister(old));
-        let pid = self.h.fork(worker).unwrap_or(-1);
+        let Some(pid) = self.h.fork(worker) else {
+            return Ok(None);
+        };
         if pid == 0 {
             let Err(bailed) = self.child(worker);
             return Err(bailed);
@@ -1887,9 +1895,10 @@ impl<H: PoolHost> Pool<'_, H> {
             worker.set_pid(pid);
         }
         self.with_registry(|registry| {
+            registry.unregister(old);
             registry.register(pid, worker.cast(), 0);
         });
-        Ok((pid > 0).then_some(pid))
+        Ok(Some(pid))
     }
 
     /// The forked worker: its callbacks and loop, then `exit`.
@@ -2140,9 +2149,13 @@ impl<H: PoolHost> Pool<'_, H> {
                 continue;
             }
             // Leave the callback bailout pending for the enclosing native boundary.
-            if self.spawn(worker).is_err() {
-                crate::process::pool::defer_bailout();
-                return;
+            match self.spawn(worker) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(_) => {
+                    crate::process::pool::defer_bailout();
+                    return;
+                }
             }
             self.with_registry(|registry| registry.detach(pid));
             // A detached worker no longer counts toward a reload.
@@ -2168,15 +2181,13 @@ impl<H: PoolHost> Pool<'_, H> {
         if !libc::WIFEXITED(status) {
             self.on(worker, Op::WorkerError, exited(pid, status));
         }
-        // Leave the callback bailout pending for the enclosing native boundary. The
-        // worker isn't replaced, so its reaped pid goes too.
+        self.retire(worker);
+        // Leave the callback bailout pending for the enclosing native boundary.
         if crate::process::pool::bailout_pending() {
-            self.retire(worker, pid);
             return false;
         }
         // onWorkerError may have stopped the pool: never fork a replacement then.
         if !self.running() {
-            self.retire(worker, pid);
             return true;
         }
         if self.spawn(worker).is_err() {
@@ -2188,10 +2199,9 @@ impl<H: PoolHost> Pool<'_, H> {
 
     /// A worker that exited as `pid` and won't be replaced: its pid forgotten, so
     /// shutdown neither signals nor waits for it (`map_->erase`, `worker->pid = 0`).
-    fn retire(&mut self, worker: *mut WorkerRecord, pid: c_int) {
-        self.with_registry(|registry| registry.unregister(pid));
+    fn retire(&mut self, worker: *mut WorkerRecord) {
         if let Some(worker) = self.record().own(worker) {
-            worker.set_pid(0);
+            self.p.retire_worker(worker);
         }
     }
 
@@ -2340,10 +2350,6 @@ impl<H: PoolHost> Pool<'_, H> {
 }
 
 impl<H: PoolHost> Reap for Pool<'_, H> {
-    fn leave_when_stopped(&self) -> bool {
-        true
-    }
-
     fn running(&mut self) -> bool {
         Pool::running(self)
     }
@@ -2401,7 +2407,7 @@ impl<H: PoolHost> Reap for Pool<'_, H> {
     fn forget_reaped(&mut self, pid: c_int) {
         let worker = self.worker_by_pid(pid);
         if !worker.is_null() {
-            self.retire(worker, pid);
+            self.retire(worker);
         }
     }
 
@@ -3150,6 +3156,11 @@ mod tests {
         pool.p.set_registry(Some(Box::default()));
         let worker = pool.worker(0);
         assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        assert_eq!(pool.worker_by_pid(4321), worker);
+        // A failed replacement leaves the current generation registered.
+        pool.h.answers.insert(Op::Fork, -1);
+        assert_eq!(pool.spawn(worker).ok(), Some(None));
+        assert_eq!(pool.worker_at(0).pid(), 4321);
         assert_eq!(pool.worker_by_pid(4321), worker);
         // A respawn forgets the old pid.
         pool.h.answers.insert(Op::Fork, 4322);

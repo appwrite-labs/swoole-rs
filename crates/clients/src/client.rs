@@ -1218,10 +1218,9 @@ fn dispatch_dns(lookup: Lookup, request: &crate::resolver::Request) -> bool {
         std::ptr::without_provenance_mut(lookup.0),
         Some(crate::resolver::handler_gethostbyname),
         Some(client_completed),
-        std::ptr::null_mut(),
     );
     event.set_record(request.reference());
-    !swoole_rs_corebase::offload::threads::dispatch(&event).is_null()
+    swoole_rs_corebase::offload::threads::dispatch(&event).is_some()
 }
 
 extern "C" fn client_completed(event: &AsyncEvent) {

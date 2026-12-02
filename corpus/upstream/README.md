@@ -245,8 +245,8 @@ companion `tests/modules/integration/server_exit.py` instead, which keeps the
 original's exit, restart and output assertions; its report does not claim the
 original passed.
 
-Two RACY originals that never run have companions instead, which the merge tier's
-`phpt-root` job runs on both engines with `tests/modules/integration/companion.py`:
+Three RACY originals have companions instead, which the merge tier's `phpt-root` job
+runs on both engines with `tests/modules/integration/companion.py`:
 
 - `swoole_process/process_exec.phpt` execs its `echo.py` with Python, and the file is
   Python 2 (#1974). `--case process_exec` keeps the original's child, pipe and expected
@@ -255,6 +255,10 @@ Two RACY originals that never run have companions instead, which the merge tier'
   which answers 502 (#1986). The PHPT jobs' own httpbin speaks only HTTP/1.1, so
   `--case connect_twice` keeps the original's two coroutines and assertions against a
   Swoole HTTP/2 server the fixture starts on loopback.
+- `swoole_server/accept_reactor_owner.phpt` asserts its 128 onClose calls as soon as
+  every client reads EOF, which doesn't order an active close's deferred onClose
+  (#6012). `--case accept_reactor_owner` keeps its 128 connections, reactor-owner
+  checks and exact counts, and waits for the last onClose before asserting them.
 
 
 ### PHPT rerun trends

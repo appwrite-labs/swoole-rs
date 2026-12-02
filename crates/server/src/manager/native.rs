@@ -18,11 +18,12 @@ use swoole_rs_error::ErrorCode as E;
 
 use super::{Manager, Reload, stop_message, worker_ids};
 use crate::callbacks::ServerSlot;
-use crate::event_worker::{SignalHandler, sigrtmin};
+use crate::event_worker::sigrtmin;
 use crate::process_factory::native::{
     check_exit_status, kill_task_workers, spawn_event_worker, spawn_user_worker,
 };
 use crate::{view, worker_methods};
+use process::signal_upstream::{self, Handler};
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_ERROR as ERROR, SW_LOG_WARNING as WARNING};
 
 /// `SWR_WORKER_EVENT`, `SWR_WORKER_USER`: the registry's categories.
@@ -41,9 +42,11 @@ impl EventData {
     fn kind(&self) -> u8 {
         self.0[core::mem::offset_of!(DataHead, kind)]
     }
-    /// The payload after the head.
-    fn data(&self) -> &[u8] {
-        self.0.get(size_of::<DataHead>()..).unwrap_or_default()
+    /// Only the bytes supplied by this pop belong to the current message.
+    fn payload(&self, received: usize) -> Option<&[u8]> {
+        let bytes = self.0.get(..received)?;
+        let head = DataHead::from_bytes(bytes.first_chunk()?);
+        bytes.get(size_of::<DataHead>()..)?.get(..head.len as usize)
     }
 }
 
@@ -61,11 +64,6 @@ fn manager(serv: view::Server<'_>) -> Option<&Manager> {
 /// Whether this process is the server's manager.
 fn is_manager(serv: view::Server<'_>) -> bool {
     std::process::id().cast_signed() == serv.counters().manager_pid.load(Relaxed)
-}
-
-/// Installs the manager's `handler` (one of the event worker's) for `signo`.
-fn set_signal(signo: c_int, handler: SignalHandler) {
-    crate::event_worker::native::swr_workers_signal_set(signo, handler, signal_handler);
 }
 
 /// `Factory::kill_event_workers()` (`origin` `kill_event_workers`) and
@@ -121,15 +119,23 @@ pub(crate) fn start_manager_process(serv: view::Server<'_>) -> bool {
 fn main(serv: view::Server<'_>) {
     const ORIGIN: &core::ffi::CStr = c"Server::start_manager_process";
     let config = serv.config();
-    let pid = std::process::id().cast_signed();
-    serv.counters().manager_pid.store(pid, Relaxed);
-    // A SIGTERM while the workers are still forking must stop the manager once
-    // they are up, not kill it outright and orphan the ones already forked.
-    // The children's fork resets their handlers.
-    set_signal(libc::SIGTERM, SignalHandler::Own);
-    #[cfg(target_os = "linux")]
-    if config.mode_ == Mode::Process && swoole_rs_corebase::swr_v1_core_enable_signalfd() {
-        crate::control::ShutdownMask::unblock_manager();
+    init(serv, &config.manager);
+    if swoole_rs_corebase::timer::swoole_timer_is_available() {
+        swoole_rs_corebase::timer::swoole_timer_free();
+    }
+    swoole_rs_corebase::reactor::swoole_event_free();
+    _ = signal_upstream::set(libc::SIGHUP, Handler::NONE, false);
+    for signo in [libc::SIGCHLD, libc::SIGTERM, libc::SIGIO] {
+        _ = signal_upstream::set(signo, Handler::new(signal_handler), false);
+    }
+    for signo in [libc::SIGUSR1, libc::SIGUSR2, libc::SIGALRM, libc::SIGWINCH]
+        .into_iter()
+        .chain(sigrtmin())
+    {
+        _ = signal_upstream::set(signo, Handler::new(signal_handler), true);
+    }
+    if config.mode_ == Mode::Process {
+        crate::control::StartupSignals::unblock();
     }
     if config.task_worker_num.get() > 0
         && !methods::start(crate::process_pool_native(), serv.task_pool_ref())
@@ -178,26 +184,6 @@ fn spawn<'a>(
 fn wait(serv: view::Server<'_>) {
     let (state, config) = (serv.state(), serv.config());
     let manager = &config.manager;
-    init(serv, manager);
-    if swoole_rs_corebase::timer::swoole_timer_is_available() {
-        swoole_rs_corebase::timer::swoole_timer_free();
-    }
-    swoole_rs_corebase::reactor::swoole_event_free();
-    set_signal(libc::SIGHUP, SignalHandler::None);
-    for signo in [
-        libc::SIGCHLD,
-        libc::SIGTERM,
-        libc::SIGUSR1,
-        libc::SIGUSR2,
-        libc::SIGIO,
-        libc::SIGALRM,
-        libc::SIGWINCH,
-    ]
-    .into_iter()
-    .chain(sigrtmin())
-    {
-        set_signal(signo, SignalHandler::Own);
-    }
     if config.mode_ == Mode::Process {
         swoole_rs_corebase::ossupport::swr_v1_os_set_process_death_signal(libc::SIGTERM);
         swoole_rs_corebase::locks::barrier_wait(crate::server_object::barrier(serv, true));
@@ -217,8 +203,6 @@ fn wait(serv: view::Server<'_>) {
     methods::drop_reload_task(crate::process_pool_native(), serv.event_pool_ref());
     if swoole_rs_corebase::timer::swoole_timer_is_available() {
         swoole_rs_corebase::timer::swoole_timer_free();
-        // The timer overrode SIGALRM's handler: the manager needs it back.
-        set_signal(libc::SIGALRM, SignalHandler::Own);
     }
     // Wait for the children.
     let max_wait_time = config.max_wait_time.get();
@@ -235,6 +219,8 @@ fn wait(serv: view::Server<'_>) {
         pids.extend(serv.registry().pids(REGISTRY_USER));
         manager.arm_kill(pids);
         // Twice max_wait_time, so as not to race the workers' own deadline.
+        // Blocking shutdown waits have no loop to dispatch a deferred alarm.
+        _ = signal_upstream::set(libc::SIGALRM, Handler::new(signal_handler), false);
         alarm(max_wait_time.saturating_mul(2));
     }
     kill_workers(serv, REGISTRY_EVENT, c"Factory::kill_event_workers");
@@ -243,6 +229,14 @@ fn wait(serv: view::Server<'_>) {
     // Force kill.
     if max_wait_time != 0 {
         alarm(0);
+        if manager.finish_shutdown() {
+            log::error_log(
+                WARNING,
+                E::SW_ERROR_SERVER_WORKER_EXIT_TIMEOUT as c_int,
+                c"Manager::terminate_all_worker",
+                format_args!("wait timeout, all worker processes will be forcibly terminated"),
+            );
+        }
     }
     state.callbacks.call_server(ServerSlot::ManagerStop, serv);
     manager.leave();
@@ -293,7 +287,7 @@ impl Reaping<'_> {
         serv.state()
             .callbacks
             .call_server(ServerSlot::BeforeReload, serv);
-        if process::pool::bailout_pending() {
+        if process::pool::bailout_pending() || !serv.state().running() {
             return;
         }
         if events {
@@ -306,8 +300,12 @@ impl Reaping<'_> {
 }
 
 impl Reap for Reaping<'_> {
-    fn leave_when_stopped(&self) -> bool {
-        false
+    fn forget_reaped(&mut self, pid: c_int) {
+        let serv = self.serv;
+        if let Some(w) = serv.own_worker(worker_methods::get_worker_by_pid(serv, pid)) {
+            retire(serv, w);
+        }
+        serv.registry().unregister(pid);
     }
 
     fn running(&mut self) -> bool {
@@ -341,28 +339,43 @@ impl Reap for Reaping<'_> {
         if pool.read_message() {
             pool.set_read_message(false);
             let mut msg = EventData([0; EVENT_DATA_SIZE]);
-            while methods::pop_message(pool, &mut msg.0).is_some_and(|length| length > 0) {
+            while let Some(length) = methods::pop_message(pool, &mut msg.0).filter(|&len| len > 0) {
                 if process::pool::bailout_pending() {
                     return;
                 }
                 if !serv.state().running() {
                     continue;
                 }
-                if msg.kind() != WORKER_MESSAGE_STOP && pool.call_on_worker_message(&msg.0) {
+                let Some(data) = msg.payload(length) else {
+                    continue;
+                };
+                if msg.kind() != WORKER_MESSAGE_STOP {
+                    pool.call_on_worker_message(&msg.0);
                     continue;
                 }
-                let (pid, id) = stop_message(msg.data());
-                let worker = worker_at(serv, id.into());
-                if u32::from(id) >= serv.config().worker_num.get() {
-                    let worker = worker.map_or(core::ptr::null_mut(), Worker::raw);
-                    methods::spawn(crate::process_pool_native(), serv.task_pool_ref(), worker);
-                } else {
-                    _ = spawn(serv, spawn_event_worker, worker);
-                }
+                let Some((pid, id)) = stop_message(data) else {
+                    continue;
+                };
+                let Some(worker) = serv.worker_record(id).filter(|w| w.pid() == pid) else {
+                    continue;
+                };
+                let replacement = match worker.kind() {
+                    Some(WorkerType::Event) => spawn_event_worker(serv, worker),
+                    Some(WorkerType::Task) => methods::spawn(
+                        crate::process_pool_native(),
+                        serv.task_pool_ref(),
+                        worker.raw(),
+                    ),
+                    _ => None,
+                };
                 if process::pool::bailout_pending() {
                     return;
                 }
+                if replacement.is_none() {
+                    continue;
+                }
                 serv.registry().detach(pid);
+                pool.with_reload_task(|task| task.remove(pid));
             }
         }
         swoole_rs_corebase::swr_v1_core_set_signal_alarm(false);
@@ -386,16 +399,10 @@ impl Reap for Reaping<'_> {
             Reload::None => ReloadStart::None,
             Reload::All => {
                 self.begin("all", true);
-                // With reload_async every worker gets SIGTERM now: it stops reading,
-                // asks the manager for its replacement and exits once its work is
-                // done, so the old and the new worker briefly run side by side.
-                if !config.reload_async.get() {
-                    return ReloadStart::KillOne;
-                }
-                self.with_reload(|task| task.kill_all(libc::SIGTERM, methods::reload_warn));
-                ReloadStart::Signalled
+                ReloadStart::KillOne
             }
             Reload::NoTaskWorkers => {
+                methods::drop_reload_task(crate::process_pool_native(), self.serv.event_pool_ref());
                 let m = format_args!("cannot reload task workers, task workers is not started");
                 log::warning(c"Manager::wait", m);
                 ReloadStart::Skip
@@ -436,9 +443,12 @@ extern "C" fn signal_handler(signo: c_int) {
 /// [`signal_handler`]'s body over the server.
 pub(crate) fn signal(serv: view::Server<'_>, signo: c_int) {
     if signo == libc::SIGTERM {
-        // Before `wait` sets up the manager too: `main` takes it while forking.
         if is_manager(serv) {
             serv.state().set_running(false);
+        } else {
+            // A child can receive shutdown before fork cleanup resets its handlers.
+            _ = process::signal::swoole_signal_set_action(libc::SIGTERM, usize::MAX, 0, 0);
+            _ = kill(process::os::getpid(), libc::SIGTERM);
         }
         return;
     }
@@ -450,19 +460,9 @@ pub(crate) fn signal(serv: view::Server<'_>, signo: c_int) {
         libc::SIGIO => serv.event_pool_ref().set_read_message(true),
         libc::SIGALRM => {
             // Manager::terminate_all_worker
-            let Some(pids) = manager.kill_list() else {
-                return;
-            };
-            alarm(0);
-            log::error_log(
-                WARNING,
-                E::SW_ERROR_SERVER_WORKER_EXIT_TIMEOUT as c_int,
-                c"Manager::terminate_all_worker",
-                format_args!("wait timeout, all worker processes will be forcibly terminated"),
-            );
-            for pid in pids {
+            manager.force_shutdown(|pid| {
                 _ = kill(pid, libc::SIGKILL);
-            }
+            });
         }
         _ if signo == libc::SIGWINCH || sigrtmin() == Some(signo) => {
             // Manager::reopen_logger
@@ -473,7 +473,9 @@ pub(crate) fn signal(serv: view::Server<'_>, signo: c_int) {
             let all = config.worker_num.get() + config.task_worker_num.get();
             let all = all + u32::try_from(serv.workers().user_count()).unwrap_or(u32::MAX);
             for id in 0..all {
-                _ = kill(worker_at(serv, id).map_or(0, Worker::pid), libc::SIGWINCH);
+                if let Some(pid) = worker_at(serv, id).map(Worker::pid).filter(|&pid| pid > 0) {
+                    _ = kill(pid, libc::SIGWINCH);
+                }
             }
         }
         _ => {}
@@ -522,6 +524,15 @@ fn read_worker_message(pool: PoolRef<'_>, msg: &[u8; EVENT_DATA_SIZE]) {
     }
 }
 
+/// Shutdown must no longer signal or wait for a child the manager has reaped.
+fn retire(serv: view::Server<'_>, worker: Worker<'_>) {
+    if worker.kind() == Some(WorkerType::Task) {
+        serv.task_pool_ref().retire_worker(worker);
+    } else {
+        worker.set_pid(0);
+    }
+}
+
 /// `Server::restart_worker_process(exit_status)`: replace the worker whose process
 /// exited. Upstream's result, -1 or the new pid, has no reader.
 pub fn restart_worker_process(serv: view::Server<'_>, status: &ExitStatus) {
@@ -543,16 +554,19 @@ pub fn restart_worker_process(serv: view::Server<'_>, status: &ExitStatus) {
     // Drop the stale pid; the respawn registers the new one.
     serv.registry().unregister(pid);
     check_exit_status(serv, Some(worker), status);
-    if process::pool::bailout_pending() {
+    retire(serv, worker);
+    if process::pool::bailout_pending() || !serv.state().running() {
         return;
     }
     match worker.kind() {
         Some(WorkerType::Event) => _ = spawn_event_worker(serv, worker),
-        Some(WorkerType::Task) => methods::spawn(
-            crate::process_pool_native(),
-            serv.task_pool_ref(),
-            worker.raw(),
-        ),
+        Some(WorkerType::Task) => {
+            _ = methods::spawn(
+                crate::process_pool_native(),
+                serv.task_pool_ref(),
+                worker.raw(),
+            );
+        }
         Some(WorkerType::User) => _ = spawn_user_worker(serv, worker),
         _ => log::warning(
             ORIGIN,

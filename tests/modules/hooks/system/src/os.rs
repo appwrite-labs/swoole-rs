@@ -30,7 +30,7 @@ pub(super) fn new_event(
     handler: Option<Handler>,
     callback: Option<Callback>,
 ) -> AsyncEvent {
-    AsyncEvent::new(object, handler, callback, std::ptr::null_mut())
+    AsyncEvent::new(object, handler, callback)
 }
 
 unsafe extern "C" {
@@ -179,8 +179,7 @@ fn async_dispatch_() {
 
     for _ in 0..count {
         let ret = dispatch(&event);
-        // SAFETY: the pool's live copy.
-        assert_eq!(unsafe { (*ret).object() }, event.object());
+        assert_eq!(ret.unwrap().object(), event.object());
     }
 
     event_wait();
@@ -217,8 +216,7 @@ fn schedule() {
         while i < swoole_rand(5, 15) {
             i += 1;
             let ret = dispatch(&event);
-            // SAFETY: the pool's live copy.
-            assert_eq!(unsafe { (*ret).object() }, event.object());
+            assert_eq!(ret.unwrap().object(), event.object());
             count.set(count.get() - 1);
             let (worker_num, queue_size, task_num) = stats();
             if count.get() == 0 {
@@ -269,15 +267,14 @@ fn misc() {
     event_init();
 
     let ret = dispatch(&event);
-    // SAFETY: the pool's live copy.
-    assert_eq!(unsafe { (*ret).object() }, event.object());
+    assert_eq!(ret.unwrap().object(), event.object());
 
     // sw_async_threads()->notify_one() has no exported counterpart (tests README).
 
     // SAFETY: the callback reads only the event's retval and error.
     let event2 = new_event(std::ptr::null_mut(), None, Some(bad_request_callback));
     let rv = dispatch(&event2);
-    assert!(!rv.is_null());
+    assert!(rv.is_some());
 
     event_wait();
 

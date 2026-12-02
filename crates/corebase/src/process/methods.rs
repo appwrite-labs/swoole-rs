@@ -91,12 +91,15 @@ pub fn signal(native: &dyn PoolNative, pool: PoolRef<'_>, signo: c_int, worker: 
     deferred(with(native, pool, |p| p.signal(signo, worker)));
 }
 
-/// `ProcessPool::spawn(worker)`, whose pid every caller ignores; nothing when `worker`
-/// is none of the pool's.
-pub fn spawn(native: &dyn PoolNative, pool: PoolRef<'_>, worker: *mut WorkerRecord) {
-    if let Some(worker) = pool.worker_of(worker) {
-        deferred(with(native, pool, |p| p.spawn(worker.raw())));
-    }
+/// Forks the pool's worker and returns the replacement PID in the parent.
+#[must_use]
+pub fn spawn(
+    native: &dyn PoolNative,
+    pool: PoolRef<'_>,
+    worker: *mut WorkerRecord,
+) -> Option<c_int> {
+    let worker = pool.worker_of(worker)?;
+    deferred(with(native, pool, |p| p.spawn(worker.raw())))
 }
 
 /// `ProcessPool::create(worker_num, msgqueue_key, ipc_mode)`.

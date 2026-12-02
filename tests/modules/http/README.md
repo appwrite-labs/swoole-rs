@@ -219,7 +219,7 @@ the `Address::assign` body (crates/clients' `address::assign`).
 | `schedule_10` | `DISPATCH_CONCURRENT_LB` (`Worker::concurrency`) |
 
 The TESTs that reload, kill and restart a started Server's workers are
-`server/src/http1/lifecycle.rs`. Upstream's lambdas are `extern "C"` callbacks in the Rust
+`server/src/http1/lifecycle.rs` and `lifecycle/manager_reload.rs`. Upstream's lambdas are `extern "C"` callbacks in the Rust
 slots, and what they captured is a static. `test::counter_*` is a shared anonymous mapping,
 made before the server forks, as core-tests' main makes it from `sw_mem_pool()`. One more
 slot in it counts failed expectations, so one in a forked worker fails the case too,
@@ -229,7 +229,11 @@ is crates/server's.
 
 | Upstream TEST | What it drives |
 | --- | --- |
-| `reload_all_workers`, `reload_all_workers2` | `SIGUSR2` then `SIGUSR1` to the manager (to the master in `2`) from worker 1; `onBeforeReload`/`onAfterReload` twice each |
+| `reload_all_workers`, `reload_all_workers2` | Task-only then full reload via the master, with coroutine tasks enabled and disabled. Checks the callback counts and the old and replacement PIDs of all four workers. |
+| `reload_reaped_worker_task_only`, `reload_reaped_worker_sync` | A deferred SIGCHLD requests reload in the iteration that reaps the original worker. |
+| `reload_task_during_worker_start`, `reload_from_manager_callbacks` | A task worker stops during startup; manager-start and after-reload callbacks request successive reloads. |
+| `reload_workers_sequential`, `reload_async_detached_workers` | Three workers advance on reap or detach. Checks ordering across unrelated wakeups and that every detached PID is reaped. |
+| `manager_signal_in_forked_child` | A child with inherited manager handlers terminates on SIGTERM. |
 | `kill_user_workers`, `force_kill_all_workers`, `kill_user_workers1` | stopping a server whose user, task or event workers never return, with `max_wait_time` 1 |
 | `create_task_worker_fail` | `create()` refusing coroutine task workers over a message queue (`SW_ERROR_WRONG_OPERATION`) |
 | `reload_single_process`, `reload_no_task_worker` | `reload(true)` in a single-process base server (`SW_ERROR_OPERATION_NOT_SUPPORT`), and `reload(false)` with no task workers |
@@ -278,7 +282,6 @@ then fails, unchanged:
 | `no_idle_task_worker` | sends one packet, sleeps 3 s | also a packet a second until the master logs "No idle task worker is available", up to 10 s: the event worker can queue every task before a task worker is busy |
 | `abort_worker` | c2 connects as soon as c1 reads EOF | c2 waits for the third worker start, up to 10 s: the manager retires the dead worker's sessions only before starting its replacement |
 | `thread` | asserts `read_message` 1 ms after SIGIO, then shuts down | waits for `read_message` and for both pipe messages, up to 3 s each: the master's reactor and a starting worker can be scheduled later under load |
-| `reload_all_workers`, `reload_all_workers2` | worker 1 signals `master_pid` at once | worker 1 waits for the pid, up to 10 s: before the master publishes it, `kill(0, ...)` would signal the whole group. Without it, worker 1 returns and the watchdog stops the case |
 
 `reload_all_from_worker_error`'s and `reload_tasks_from_worker_error`'s waits, worker 0's wait for
 `onManagerStart` and `onBeforeReload`'s three-second wait for the handlers, are upstream's own

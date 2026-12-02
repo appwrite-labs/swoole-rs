@@ -471,16 +471,20 @@ RUNS_QUERY = '''query($owner: String!, $repo: String!, $rev: String!, $after: St
       annotations(first: 50) { nodes { title message } } } } } } } } } }'''
 READY_QUERY = '''query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) {
   issues(states: OPEN, labels: ["status:ready"], first: 100) { nodes {
-    number title createdAt labels(first: 20) { nodes { name } } issueDependenciesSummary { blockedBy } } } } }'''
+    number title createdAt author { login } labels(first: 20) { nodes { name } }
+    issueDependenciesSummary { blockedBy } } } } }'''
 
 
 def claimable():
     """Open, ready, unblocked issues without needs:decision: p0, p1, p2, then unprioritised,
-    oldest first within each (AGENTS.md's claim order)."""
+    oldest first within each (AGENTS.md's claim order). Tracking goals (kind:goal) and Renovate's
+    Dependency Dashboard are never claimable, even labelled status:ready by mistake (#5962);
+    another bot's ticket, such as a scheduled run's failure, is."""
     data, scopes = graphql(READY_QUERY)
     issues = [{**issue, 'labels': {label['name'] for label in issue['labels']['nodes']}}
               for issue in data['issues']['nodes'] if not issue['issueDependenciesSummary']['blockedBy']]
-    issues = [issue for issue in issues if 'needs:decision' not in issue['labels']]
+    issues = [issue for issue in issues if not {'needs:decision', 'kind:goal'} & issue['labels']
+              and not (issue.get('author') or {}).get('login', '').startswith('renovate')]
     # Editing .github/workflows/ needs a token with workflow scope; such issues say so in their title.
     if scopes is not None and 'workflow' not in {scope.strip() for scope in scopes.split(',')}:
         workflows = [issue for issue in issues if WORKFLOW_SCOPE.search(issue['title'])]

@@ -8,19 +8,22 @@
 use crate::offload::AsyncEvent;
 use crate::ossupport::{Pool, PoolHooks, pool_complete};
 use crate::reactor::event_api::{on_destroy, swr_v1_event_current};
-use crate::reactor::{Event, Running, Socket};
+use crate::reactor::{Event, Running};
 use crate::tls::socket_pair::{SocketPair, drop, unix_socket_for};
-use crate::tls::upstream::write_sync;
 use crate::{
     log, microtime, set_thread_async_threads, swoole_thread_clean, swoole_thread_init,
-    swr_v1_core_aio_core_worker_num, swr_v1_core_aio_default_socket, swr_v1_core_aio_max_idle_time,
-    swr_v1_core_aio_max_wait_time, swr_v1_core_aio_worker_num, swr_v1_core_cpu_num,
-    swr_v1_core_set_aio_default_socket, thread_async_threads,
+    swr_v1_core_aio_core_worker_num, swr_v1_core_aio_max_idle_time, swr_v1_core_aio_max_wait_time,
+    swr_v1_core_aio_worker_num, swr_v1_core_cpu_num, thread_async_threads,
 };
 use std::cell::Cell;
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
+use std::io::Write;
+use std::net::Shutdown;
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
 use std::ptr;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 /// `SW_FD_AIO`.
 const FD_AIO: c_int = crate::constants::FdType::SW_FD_AIO as c_int;
@@ -37,6 +40,7 @@ pub struct AsyncThreads {
     task_num: usize,
     completed_bytes: Vec<u8>,
     pipe: SocketPair,
+    endpoint: Option<Arc<Endpoint>>,
     pool: Option<&'static Pool>,
 }
 
@@ -55,72 +59,244 @@ fn with_current<R>(f: impl FnOnce(&mut AsyncThreads) -> R) -> Option<R> {
     unsafe { current.as_mut() }.map(f)
 }
 
-/// A heap event holding its own reference to the request. Its `pipe_socket` is the
-/// live write end of the dispatching thread's pipe, or the default one. Whoever
-/// holds this owns the copy. `dispatch` hands its address to the pool and to its
-/// caller, which only sets `canceled` (atomically) until the worker sends it back, so
-/// the copy is reached through its address, never a `Box`, until it is freed.
-struct HeapEvent(*mut AsyncEvent);
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-impl HeapEvent {
-    /// Transfers the owned event to the heap for the completion pipe.
-    fn new(event: AsyncEvent) -> Self {
-        Self(Box::into_raw(Box::new(event)))
+#[derive(Default)]
+struct Pending {
+    events: Vec<Dispatched>,
+    spare: Option<Dispatched>,
+    active: usize,
+    closed: bool,
+}
+
+/// The origin owns pending events until completion or teardown. Workers own a
+/// descriptor reference, never a pointer into the origin's socket records.
+struct Endpoint {
+    stream: UnixStream,
+    writer: Mutex<()>,
+    retirement: Mutex<Option<usize>>,
+    pending: Mutex<Pending>,
+    idle: Condvar,
+}
+
+static DEFAULT_ENDPOINT: Mutex<Weak<Endpoint>> = Mutex::new(Weak::new());
+
+impl Endpoint {
+    fn new(fd: c_int) -> Option<Arc<Self>> {
+        let fd = crate::sys::dup(fd).ok()?;
+        // SAFETY: dup returned a fresh descriptor transferred to this stream.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        stream.set_nonblocking(false).ok()?;
+        Some(Arc::new(Self {
+            stream,
+            writer: Mutex::new(()),
+            retirement: Mutex::new(None),
+            pending: Mutex::new(Pending::default()),
+            idle: Condvar::new(),
+        }))
     }
 
-    /// The copy whose address the pool or the pipe hands back as `token`: the worker,
-    /// or the reactor thread it came back to, owns it from here.
-    fn of_token(token: usize) -> Self {
-        Self(ptr::with_exposed_provenance_mut(token))
-    }
-
-    /// The copy's address, for the pool or the pipe to hand to its next owner.
-    fn into_raw(self) -> *mut AsyncEvent {
-        core::mem::ManuallyDrop::new(self).0
-    }
-
-    /// The copy, shared. The one other party that reaches it, the dispatching
-    /// coroutine, only sets `canceled` (an atomic) until its completion, and the
-    /// worker writes its result only once it has finished reading.
-    fn event(&self) -> &AsyncEvent {
-        // SAFETY: the type's invariant: the live copy, written through no other
-        // pointer but its atomic `canceled` while its owner borrows it.
-        unsafe { &*self.0 }
-    }
-
-    /// Hands the copy to the reactor thread that owns its pipe, or frees it if the
-    /// write fails.
-    #[inline(always)]
-    fn send(self) -> bool {
-        static SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        // A token may need several writes. Serialize their fragments and the
-        // shared socket's bookkeeping across pool workers.
-        let _send = SEND
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pipe = self.event().pipe_socket;
-        // SAFETY: the type's invariant: the live write end of the event's pipe.
-        let socket = unsafe { Socket::from_ptr(pipe.cast()) };
-        let token = self.0.expose_provenance().to_ne_bytes();
-        if write_token(&token, |bytes| {
-            socket.and_then(|socket| write_sync(socket, bytes))
-        }) {
-            // The reactor thread owns it now.
-            _ = self.into_raw();
-            return true;
+    fn finished(&self) {
+        let mut pending = lock(&self.pending);
+        pending.active -= 1;
+        if pending.closed && pending.active == 0 {
+            self.idle.notify_one();
         }
-        if let Some(socket) = socket {
-            // Once a fragment cannot be finished, no later token may follow it.
-            // EOF wakes the reactor instead of leaving it waiting for this task.
+    }
+
+    fn write(&self, token: usize) -> bool {
+        // A token can span writes. Serialize only writers to this endpoint.
+        let _guard = lock(&self.writer);
+        let sent = write_token(&token.to_ne_bytes(), |bytes| {
+            (&self.stream).write(bytes).ok()
+        });
+        if !sent {
             let error = crate::sys::errno();
-            _ = crate::sys::shutdown(socket.fd(), libc::SHUT_WR);
+            _ = self.stream.shutdown(Shutdown::Write);
             crate::sys::set_errno(error);
+            log::sys_warning(
+                c"ThreadPool::main_func",
+                format_args!("sendto swoole_aio_pipe_write failed"),
+            );
         }
-        log::sys_warning(
-            c"ThreadPool::main_func",
-            format_args!("sendto swoole_aio_pipe_write failed"),
-        );
-        false
+        sent
+    }
+
+    fn retire(&self, key: usize) -> bool {
+        // The pool allows one retirement at a time. Zero is never a job pointer.
+        let mut retirement = lock(&self.retirement);
+        if !self.write(0) {
+            return false;
+        }
+        *retirement = Some(key);
+        true
+    }
+
+    fn join_retired(&self, pool: &Pool) {
+        let key = lock(&self.retirement).take();
+        if let Some(key) = key
+            && !pool.join(key)
+        {
+            log::warning(
+                c"ThreadPool::release_thread",
+                format_args!("AIO thread#{key} is missing"),
+            );
+        }
+    }
+
+    /// Claims a completion before invoking a callback that may dispatch or yield.
+    fn complete(&self, token: usize) {
+        let event_ref = {
+            let mut pending = lock(&self.pending);
+            let Some(index) = pending.events.iter().position(|held| held.token() == token) else {
+                return;
+            };
+            let mut event = pending.events.swap_remove(index);
+            if pending.spare.is_none()
+                && let Some(job) = Arc::get_mut(&mut event.0)
+            {
+                // Reentrant dispatch can reuse this allocation as soon as the
+                // callback runs. Keep no request data in the idle slot.
+                let slot = job.event.get_mut().unwrap_or_else(PoisonError::into_inner);
+                let completed = std::mem::replace(&mut slot.0, AsyncEvent::empty());
+                pending.spare = Some(event);
+                completed
+            } else {
+                event.snapshot()
+            }
+        };
+        if event_ref.canceled.load(Relaxed) == 0
+            && let Some(callback) = event_ref.callback
+        {
+            callback(&event_ref);
+        }
+        with_current(|threads| threads.task_num = threads.task_num.wrapping_sub(1));
+    }
+
+    fn stop(&self, pool: Option<&Pool>) {
+        let tokens = {
+            let mut pending = lock(&self.pending);
+            pending.closed = true;
+            pending
+                .events
+                .iter()
+                .map(|event| {
+                    event.cancel();
+                    event.token()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Wake writers before waiting: a full completion pipe needs no reader.
+        _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(pool) = pool {
+            self.join_retired(pool);
+            pool.discard_pending(&tokens);
+        }
+        let pending = lock(&self.pending);
+        let mut pending = self
+            .idle
+            .wait_while(pending, |pending| pending.active != 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.events.clear();
+    }
+}
+
+/// A queued event's shared cancellation and result state. Only its originating
+/// reactor calls the completion; a worker runs a private clone of its handler.
+struct SharedEvent(AsyncEvent);
+
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the opaque object is paired with a private worker handler and origin-only callback; the origin joins outstanding handlers before releasing it"
+)]
+// SAFETY: handlers run on one worker over a private event copy; its origin keeps
+// the handler's object alive until completion or joins the worker at teardown.
+// Shared result/cancellation access is serialized, and callbacks stay on the origin.
+unsafe impl Send for SharedEvent {}
+
+/// A caller's owned reference survives a failed completion transport or teardown.
+#[derive(Clone)]
+pub struct Dispatched(Arc<Job>);
+
+struct Job {
+    event: Mutex<SharedEvent>,
+    endpoint: Weak<Endpoint>,
+}
+
+impl Dispatched {
+    #[cfg(test)]
+    pub(super) fn new(event: AsyncEvent) -> Self {
+        Self::for_endpoint(event, Weak::new())
+    }
+
+    fn for_endpoint(event: AsyncEvent, endpoint: Weak<Endpoint>) -> Self {
+        Self(Arc::new(Job {
+            event: Mutex::new(SharedEvent(event)),
+            endpoint,
+        }))
+    }
+
+    pub(super) fn with<R>(&self, action: impl FnOnce(&AsyncEvent) -> R) -> R {
+        let shared = lock(&self.0.event);
+        action(&shared.0)
+    }
+
+    pub(super) fn snapshot(&self) -> AsyncEvent {
+        self.with(Clone::clone)
+    }
+
+    pub(super) fn cancel(&self) {
+        self.with(|event| event.canceled.store(1, Relaxed));
+    }
+
+    /// The caller's object, retained unchanged in the queued event.
+    #[must_use]
+    pub fn object(&self) -> *mut c_void {
+        self.with(AsyncEvent::object)
+    }
+
+    fn register(event: AsyncEvent, endpoint: &Arc<Endpoint>) -> Option<Self> {
+        let mut pending = lock(&endpoint.pending);
+        if pending.closed {
+            return None;
+        }
+        let event = if let Some(spare) = pending.spare.take() {
+            lock(&spare.0.event).0 = event;
+            spare
+        } else {
+            Self::for_endpoint(event, Arc::downgrade(endpoint))
+        };
+        pending.events.push(event.clone());
+        pending.active += 1;
+        Some(event)
+    }
+
+    fn token(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+
+    fn into_worker(self) -> usize {
+        Arc::into_raw(self.0).expose_provenance()
+    }
+
+    fn from_worker(token: usize) -> Self {
+        // SAFETY: dispatch transfers one strong reference to the queue. Exactly one
+        // of its execute and discard hooks takes that reference when it pops the token.
+        Self(unsafe { Arc::from_raw(ptr::with_exposed_provenance(token)) })
+    }
+
+    fn send(self) -> bool {
+        // The origin keeps the endpoint alive until all its workers finish.
+        let Some(endpoint) = self.0.endpoint.upgrade() else {
+            return false;
+        };
+        let token = self.token();
+        core::mem::drop(self);
+        let sent = endpoint.write(token);
+        endpoint.finished();
+        sent
     }
 }
 
@@ -146,57 +322,35 @@ fn write_token(mut token: &[u8], mut write: impl FnMut(&[u8]) -> Option<usize>) 
     true
 }
 
-impl Drop for HeapEvent {
-    fn drop(&mut self) {
-        // SAFETY: the copy this owns, which nothing reaches any more; its reference to
-        // the request goes with it.
-        core::mem::drop(unsafe { Box::from_raw(self.0) });
-    }
-}
-
 /// The pool's worker: runs the event's handler over a copy unless it has none or
 /// was canceled, then sends the event back with the copy's result.
 extern "C" fn execute(token: usize) {
-    let event = HeapEvent::of_token(token);
-    // Until it is sent back the reactor thread only sets `canceled`, atomically, and
-    // reads nothing the worker writes.
-    let mut job = event.event().clone();
+    let state = Dispatched::from_worker(token);
+    let mut job = state.snapshot();
     match job.handler {
         None => job.set_result(-1, AIO_BAD_REQUEST),
         Some(_) if job.canceled.load(Relaxed) != 0 => job.set_result(-1, AIO_CANCELED),
         Some(handler) => handler(&mut job),
     }
-    event.event().publish(job.result());
-    event.send();
+    state.with(|event| event.publish(job.result()));
+    core::mem::drop(job);
+    state.send();
 }
 
-/// A retirement notice, back on the reactor thread: joins the idle worker.
-extern "C" fn release_callback(event: &AsyncEvent) {
-    // The notice's object is the worker's key.
-    let key = event.object.addr();
-    // The reactor thread's handle owns the pipe the notice came on.
-    with_current(|threads| {
-        if !threads.pool.is_some_and(|pool| pool.join(key)) {
-            log::warning(
-                c"ThreadPool::release_thread",
-                format_args!("AIO thread#{key} is missing"),
-            );
-        }
-        // Balances `complete`'s decrement: the notice was never dispatched.
-        threads.task_num += 1;
-    });
+extern "C" fn discard(token: usize) {
+    let event = Dispatched::from_worker(token);
+    event.cancel();
+    if let Some(endpoint) = event.0.endpoint.upgrade() {
+        core::mem::drop(event);
+        endpoint.finished();
+    }
 }
 
-/// Asks the main thread to join idle worker `key`.
+/// Ask the default reactor to join an idle worker. Its teardown also consumes
+/// an accepted notice if the reactor exits before reading it.
 extern "C" fn retire(key: usize) -> bool {
-    let pipe = swr_v1_core_aio_default_socket();
-    let notice = AsyncEvent::new(
-        ptr::without_provenance_mut(key),
-        None,
-        Some(release_callback),
-        pipe,
-    );
-    HeapEvent::new(notice).send()
+    let endpoint = lock(&DEFAULT_ENDPOINT).upgrade();
+    endpoint.is_some_and(|endpoint| endpoint.retire(key))
 }
 
 extern "C" fn thread_init() {
@@ -221,6 +375,7 @@ static HOOKS: PoolHooks = PoolHooks {
     thread_init,
     thread_clean,
     execute,
+    discard,
     retire,
     spawn_failed,
 };
@@ -278,6 +433,9 @@ fn create() -> *mut AsyncThreads {
 
 impl Drop for AsyncThreads {
     fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.stop(self.pool);
+        }
         if let Some(pool) = self.pool {
             pool.release();
         }
@@ -293,6 +451,7 @@ fn create_with(
         task_num: 0,
         completed_bytes: Vec::new(),
         pipe,
+        endpoint: None,
         pool: None,
     });
     // On any failure the handle drops its pipe, including a registered read end.
@@ -305,18 +464,25 @@ fn create_with(
         log::set_last_error(SYSTEM_CALL_FAIL);
         return ptr::null_mut();
     }
+    threads.endpoint = threads
+        .pipe
+        .master_end()
+        .and_then(|write| Endpoint::new(write.fd()));
+    let Some(endpoint) = threads.endpoint.as_ref() else {
+        log::set_last_error(SYSTEM_CALL_FAIL);
+        return ptr::null_mut();
+    };
     let Some(pool) = acquire() else {
         log::set_last_error(SYSTEM_CALL_FAIL);
         return ptr::null_mut();
     };
     threads.pool = Some(pool);
+    *lock(&DEFAULT_ENDPOINT) = Arc::downgrade(endpoint);
     on_destroy(destroyed);
     crate::reactor::swr_v1_event_set_exit_condition(
         crate::reactor::ExitCondition::AioTask,
         pending,
     );
-    let write = threads.pipe.raw_ends().0;
-    swr_v1_core_set_aio_default_socket(write.cast());
     let address = ptr::from_mut(&mut *threads);
     set_thread_async_threads(address.cast());
     THREADS.set(Some(threads));
@@ -331,41 +497,21 @@ pub fn ensure() -> *mut AsyncThreads {
     if threads.is_null() { create() } else { threads }
 }
 
-/// `AsyncEvent *async::dispatch(const AsyncEvent *request)`: queues a copy of
-/// `request` on the pool and returns it, or null without a reactor or a pipe.
+/// Queue a copy of `request`, retaining its cancellation/result state for the
+/// caller independently of completion transport ownership.
 #[must_use]
-pub fn dispatch(request: &AsyncEvent) -> *mut AsyncEvent {
-    if ensure().is_null() {
-        return ptr::null_mut();
-    }
+pub fn dispatch(request: &AsyncEvent) -> Option<Dispatched> {
+    // SAFETY: ensure returns this origin's live, serially accessed handle or null.
+    // Queueing work does not yield or invoke a reactor callback.
+    let threads = unsafe { ensure().as_mut() }?;
+    let pool = threads.pool?;
     let mut fields = request.clone();
-    with_current(|threads| {
-        fields.task_id = threads.pool.map_or(0, Pool::task_id);
-        fields.timestamp = microtime();
-        fields.pipe_socket = threads.pipe.raw_ends().0.cast();
-        // The event stays live until a worker sends it back.
-        let event = HeapEvent::new(fields).into_raw();
-        if let Some(pool) = threads.pool {
-            pool.dispatch(event.expose_provenance());
-        }
-        threads.task_num += 1;
-        event
-    })
-    .unwrap_or(ptr::null_mut())
-}
-
-/// A completed event on its reactor thread: runs its callback unless canceled.
-fn complete(token: usize) {
-    let event = HeapEvent::of_token(token);
-    // The worker sent the event back and no longer touches it.
-    let event_ref = event.event();
-    if event_ref.canceled.load(Relaxed) == 0
-        && let Some(callback) = event_ref.callback
-    {
-        callback(event_ref);
-    }
-    // The callback may not free the handle that owns its pipe.
-    with_current(|threads| threads.task_num = threads.task_num.wrapping_sub(1));
+    fields.task_id = pool.task_id();
+    fields.timestamp = microtime();
+    let state = Dispatched::register(fields, threads.endpoint.as_ref()?)?;
+    pool.dispatch(state.clone().into_worker());
+    threads.task_num += 1;
+    Some(state)
 }
 
 /// Upstream's `AsyncThreads::callback`, the pipe's reactor handler: completes every event
@@ -373,9 +519,10 @@ fn complete(token: usize) {
 pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
     let mut events = [0; 128 * size_of::<usize>()];
     let tokens = with_current(|threads| {
-        pool_complete(event.fd(), &mut threads.completed_bytes, &mut events)
+        let tokens = pool_complete(event.fd(), &mut threads.completed_bytes, &mut events)?;
+        Some((tokens, threads.endpoint.clone()?, threads.pool?))
     });
-    let Some(Some(tokens)) = tokens else {
+    let Some(Some((tokens, endpoint, pool))) = tokens else {
         if crate::sys::errno() == libc::EPIPE {
             log::set_last_error(swoole_rs_error::ErrorCode::SW_ERROR_SOCKET_CLOSED as c_int);
         }
@@ -389,7 +536,12 @@ pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
     // Completion callbacks may dispatch again or yield; release the handle's
     // mutable borrow before running any of them.
     for token in tokens {
-        complete(usize::from_ne_bytes(*token));
+        let token = usize::from_ne_bytes(*token);
+        if token == 0 {
+            endpoint.join_retired(pool);
+        } else {
+            endpoint.complete(token);
+        }
     }
     true
 }
@@ -480,18 +632,18 @@ mod tests {
     fn concurrent_workers_deliver_each_completion_once() {
         crate::register_upper_layer();
         let mut pipe = unix_socket_for(FD_AIO, false, libc::SOCK_STREAM);
-        let address = pipe.raw_ends().0.expose_provenance();
+        let endpoint = Endpoint::new(pipe.master_end().unwrap().fd()).unwrap();
         std::thread::scope(|scope| {
             for worker in 0..4 {
+                let endpoint = endpoint.clone();
                 scope.spawn(move || {
                     for event in 0..16 {
                         let request = AsyncEvent::new(
                             ptr::without_provenance_mut(worker * 16 + event),
                             None,
                             Some(record_completion),
-                            ptr::with_exposed_provenance_mut(address),
                         );
-                        assert!(HeapEvent::new(request).send());
+                        assert!(Dispatched::register(request, &endpoint).unwrap().send());
                     }
                 });
             }
@@ -508,7 +660,7 @@ mod tests {
             );
             completed += tokens.len();
             for token in tokens {
-                complete(usize::from_ne_bytes(*token));
+                endpoint.complete(usize::from_ne_bytes(*token));
             }
         }
         let mut tokens = COMPLETED.take();
@@ -559,6 +711,7 @@ mod tests {
             task_num: 1,
             completed_bytes: vec![1],
             pipe: unix_socket_for(FD_AIO, false, libc::SOCK_STREAM),
+            endpoint: None,
             pool: None,
         });
         assert!(
@@ -586,3 +739,7 @@ mod tests {
         assert!(thread_async_threads().is_null());
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/modules/ossupport/aio_transport.rs"]
+mod transport_tests;

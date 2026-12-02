@@ -18,15 +18,10 @@ pub enum ReloadStart {
     KillOne,
     /// The reload request was refused: start the next iteration.
     Skip,
-    /// A reload started and every worker was already signalled: carry on reaping.
-    Signalled,
 }
 
 /// One manager's side of the loop.
 pub trait Reap {
-    /// `ProcessPool::wait` leaves as soon as a failed wait finds it stopped; the
-    /// server's manager finishes that iteration first.
-    fn leave_when_stopped(&self) -> bool;
     fn running(&mut self) -> bool;
     /// A callback requested an escape; stop without running shutdown callbacks.
     fn bailed(&self) -> bool {
@@ -51,7 +46,7 @@ pub trait Reap {
     fn finish_reload(&mut self);
     fn warn(&self) -> Warn;
     /// The loop leaves with `pid` reaped but not handled: the pool stopped on that
-    /// turn (a [`Reap::leave_when_stopped`] manager), or a callback bailed out.
+    /// turn, or a callback bailed out.
     /// Forget that worker, so shutdown neither signals nor waits for the pid.
     fn forget_reaped(&mut self, _pid: c_int) {}
 }
@@ -129,7 +124,7 @@ pub fn run(host: &mut impl Reap) -> Result<(), crate::process::pool::Bailed> {
             return Err(crate::process::pool::Bailed);
         }
         // The wait may have reaped a worker before the stop it then dispatched.
-        if host.leave_when_stopped() && !host.running() {
+        if !host.running() {
             if let Ok(Some(pid)) = pid {
                 host.forget_reaped(pid);
             }
@@ -146,31 +141,33 @@ pub fn run(host: &mut impl Reap) -> Result<(), crate::process::pool::Bailed> {
             continue;
         }
 
-        if host.running() {
-            let reload = host.start_reload();
+        let reload = host.start_reload();
+        if host.bailed() {
+            return Err(crate::process::pool::Bailed);
+        }
+        if !host.running() {
+            if let Ok(Some(pid)) = pid {
+                host.forget_reaped(pid);
+            }
+            break;
+        }
+        let kill_next = reload == ReloadStart::KillOne;
+        if let Ok(Some(pid)) = pid {
+            let reaped = host.reap(pid, status);
             if host.bailed() {
                 return Err(crate::process::pool::Bailed);
             }
-            let kill_next = reload == ReloadStart::KillOne;
-            if let Ok(Some(pid)) = pid {
-                let reaped = host.reap(pid, status);
-                if host.bailed() {
-                    return Err(crate::process::pool::Bailed);
-                }
-                if reaped {
-                    host.with_reload(|task| task.remove(pid));
-                } else if !kill_next {
-                    continue;
-                }
+            if reaped {
+                host.with_reload(|task| task.remove(pid));
             } else if !kill_next {
                 continue;
             }
-            if reload == ReloadStart::Skip {
-                continue;
-            }
+        }
+        if reload == ReloadStart::Skip {
+            continue;
         }
 
-        if !host.reload_requested() {
+        if host.running() && !host.reload_requested() {
             let completed = host.with_reload(|task| {
                 let completed = task.completed();
                 if !completed {
@@ -207,7 +204,6 @@ mod tests {
         start: VecDeque<ReloadStart>,
         task: Option<Box<ReloadTask>>,
         log: Vec<String>,
-        leave_when_stopped: bool,
         escape_at: Option<&'static str>,
         bailed: bool,
         /// The pool stops while servicing the wait that just returned.
@@ -217,9 +213,6 @@ mod tests {
     impl Reap for Script {
         fn bailed(&self) -> bool {
             self.bailed
-        }
-        fn leave_when_stopped(&self) -> bool {
-            self.leave_when_stopped
         }
         fn running(&mut self) -> bool {
             self.running
@@ -288,26 +281,20 @@ mod tests {
         WARNED.with(|w| w.borrow_mut().push(pid));
     }
 
-    fn run(s: &mut Script, leave_when_stopped: bool) {
+    fn run(s: &mut Script) {
         s.running = true;
-        s.leave_when_stopped = leave_when_stopped;
         assert!(super::run(s).is_ok());
     }
 
     #[test]
     fn a_worker_reaped_on_the_stopping_turn_is_forgotten_not_restarted() {
-        for (leave, expected) in [
-            (true, vec!["wait nonblock=false", "service", "forget 10"]),
-            (false, vec!["wait nonblock=false", "service"]),
-        ] {
-            let mut script = Script {
-                waits: VecDeque::from([(10, 0)]),
-                stop_at_service: true,
-                ..Script::default()
-            };
-            run(&mut script, leave);
-            assert_eq!(script.log, expected, "leave_when_stopped: {leave}");
-        }
+        let mut script = Script {
+            waits: VecDeque::from([(10, 0)]),
+            stop_at_service: true,
+            ..Script::default()
+        };
+        run(&mut script);
+        assert_eq!(script.log, ["wait nonblock=false", "service", "forget 10"]);
     }
 
     #[test]
@@ -338,7 +325,7 @@ mod tests {
             waits: VecDeque::from([(10, 0), (-1, libc::EINTR), (-1, libc::ECHILD), (11, 0)]),
             ..Script::default()
         };
-        run(&mut s, false);
+        run(&mut s);
         assert_eq!(
             s.log,
             [
@@ -371,7 +358,7 @@ mod tests {
             task: Some(Box::new(reload)),
             ..Script::default()
         };
-        run(&mut s, false);
+        run(&mut s);
         assert_eq!(
             s.log,
             [
@@ -399,7 +386,7 @@ mod tests {
             task: Some(Box::new(reload)),
             ..Script::default()
         };
-        run(&mut script, false);
+        run(&mut script);
         assert!(script.log.contains(&format!("reap {GONE} 9")));
         assert!(script.task.is_none());
     }
@@ -411,7 +398,7 @@ mod tests {
             task: Some(Box::new(task())),
             ..Script::default()
         };
-        run(&mut s, true);
+        run(&mut s);
         assert_eq!(
             s.log,
             ["wait nonblock=false", "service", "reap 13 9", "service"]
@@ -426,7 +413,7 @@ mod tests {
             start: VecDeque::from([ReloadStart::Skip]),
             ..Script::default()
         };
-        run(&mut s, false);
+        run(&mut s);
         assert_eq!(
             s.log,
             [
@@ -441,17 +428,15 @@ mod tests {
 
     #[test]
     fn a_wake_without_an_exited_child_reaps_nothing() {
-        for leave_when_stopped in [false, true] {
-            let mut reload = task();
-            reload.add(GONE, 1);
-            let mut script = Script {
-                waits: VecDeque::from([(0, 0)]),
-                task: Some(Box::new(reload)),
-                ..Script::default()
-            };
-            run(&mut script, leave_when_stopped);
-            assert!(!script.log.iter().any(|line| line.starts_with("reap")));
-        }
+        let mut reload = task();
+        reload.add(GONE, 1);
+        let mut script = Script {
+            waits: VecDeque::from([(0, 0)]),
+            task: Some(Box::new(reload)),
+            ..Script::default()
+        };
+        run(&mut script);
+        assert!(!script.log.iter().any(|line| line.starts_with("reap")));
     }
 
     #[test]
@@ -460,14 +445,8 @@ mod tests {
             task: Some(Box::new(task())),
             ..Script::default()
         };
-        run(&mut s, true);
+        run(&mut s);
         assert_eq!(s.log, ["service"]);
         assert!(s.task.is_some());
-        let mut manager = Script {
-            task: Some(Box::new(task())),
-            ..Script::default()
-        };
-        run(&mut manager, false);
-        assert_eq!(manager.log, ["service", "finish"]);
     }
 }

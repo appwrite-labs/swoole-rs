@@ -14,17 +14,17 @@ fn mode(serv: Server<'_>) -> Mode {
     serv.config().mode_
 }
 
-/// Keep an early shutdown pending until the master's signalfd is ready. The
+/// Keep shutdown and reload pending until the master can receive them. The
 /// caller's mask is restored on startup errors as well as normal shutdown.
-#[cfg(target_os = "linux")]
-pub(crate) struct ShutdownMask(libc::sigset_t);
+pub(crate) struct StartupSignals(libc::sigset_t);
 
-#[cfg(target_os = "linux")]
-impl ShutdownMask {
-    fn signal() -> libc::sigset_t {
+impl StartupSignals {
+    fn signals() -> libc::sigset_t {
         let mut mask = swoole_rs_corebase::sys::zeroed();
         swoole_rs_corebase::sys::sigemptyset(&mut mask);
-        swoole_rs_corebase::sys::sigaddset(&mut mask, libc::SIGTERM);
+        for signo in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+            swoole_rs_corebase::sys::sigaddset(&mut mask, signo);
+        }
         mask
     }
 
@@ -32,39 +32,38 @@ impl ShutdownMask {
         let mut previous = swoole_rs_corebase::sys::zeroed();
         let error = swoole_rs_corebase::sys::pthread_sigmask(
             libc::SIG_BLOCK,
-            Some(&Self::signal()),
+            Some(&Self::signals()),
             Some(&mut previous),
         );
         if error != 0 {
             log::sys_warning_errno(
                 error,
                 c"Server::start",
-                format_args!("block SIGTERM failed"),
+                format_args!("block startup signals failed"),
             );
             return None;
         }
         Some(Self(previous))
     }
 
-    /// The forked manager has installed its own handler and must receive SIGTERM.
-    pub(crate) fn unblock_manager() {
+    /// Native signal handlers are installed and can take pending requests.
+    pub(crate) fn unblock() {
         let error = swoole_rs_corebase::sys::pthread_sigmask(
             libc::SIG_UNBLOCK,
-            Some(&Self::signal()),
+            Some(&Self::signals()),
             None,
         );
         if error != 0 {
             log::sys_warning_errno(
                 error,
-                c"Server::start_manager_process",
-                format_args!("unblock SIGTERM failed"),
+                c"Server::start",
+                format_args!("unblock startup signals failed"),
             );
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for ShutdownMask {
+impl Drop for StartupSignals {
     fn drop(&mut self) {
         let error =
             swoole_rs_corebase::sys::pthread_sigmask(libc::SIG_SETMASK, Some(&self.0), None);
@@ -338,12 +337,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore = "Miri does not deliver POSIX signals")]
-    fn early_shutdown_stays_pending_and_the_original_mask_is_restored() {
+    fn early_reload_and_shutdown_stay_pending_until_the_handlers_are_ready() {
         std::thread::spawn(|| {
             use swoole_rs_corebase::sys;
             let mut initial = sys::zeroed();
             sys::sigemptyset(&mut initial);
-            sys::sigaddset(&mut initial, libc::SIGUSR1);
+            sys::sigaddset(&mut initial, libc::SIGPIPE);
             assert_eq!(
                 sys::pthread_sigmask(libc::SIG_SETMASK, Some(&initial), None),
                 0
@@ -356,27 +355,30 @@ mod tests {
                 );
                 mask
             };
-            let guard = ShutdownMask::block().unwrap();
-            assert_eq!(sys::sigismember(&current(), libc::SIGTERM), 1);
-            assert_eq!(sys::sigismember(&current(), libc::SIGUSR1), 1);
-            assert_eq!(sys::sigismember(&current(), libc::SIGUSR2), 0);
-            let sent = unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) };
-            let mut pending = sys::zeroed();
-            let queried = unsafe { libc::sigpending(&raw mut pending) };
-            let mut received = 0;
-            // Consume the pending default-fatal signal before any assertion can
-            // unwind the guard and restore this thread's unblocked mask.
-            let waited = unsafe { libc::sigwait(&ShutdownMask::signal(), &raw mut received) };
-            assert_eq!((sent, queried, waited), (0, 0, 0));
-            assert_eq!(sys::sigismember(&pending, libc::SIGTERM), 1);
-            assert_eq!(received, libc::SIGTERM);
+            let guard = StartupSignals::block().unwrap();
+            for signo in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+                assert_eq!(sys::sigismember(&current(), signo), 1);
+                let sent = unsafe { libc::pthread_kill(libc::pthread_self(), signo) };
+                let mut pending = sys::zeroed();
+                let queried = unsafe { libc::sigpending(&raw mut pending) };
+                let mut received = 0;
+                // Consume the default-fatal signal before any assertion can unwind the guard.
+                let waited =
+                    unsafe { libc::sigwait(&StartupSignals::signals(), &raw mut received) };
+                assert_eq!((sent, queried, waited), (0, 0, 0));
+                assert_eq!(sys::sigismember(&pending, signo), 1);
+                assert_eq!(received, signo);
+            }
             drop(guard);
-            assert_eq!(sys::sigismember(&current(), libc::SIGTERM), 0);
-            assert_eq!(sys::sigismember(&current(), libc::SIGUSR1), 1);
-            let _manager_mask = ShutdownMask::block().unwrap();
-            ShutdownMask::unblock_manager();
-            assert_eq!(sys::sigismember(&current(), libc::SIGTERM), 0);
-            assert_eq!(sys::sigismember(&current(), libc::SIGUSR1), 1);
+            for signo in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+                assert_eq!(sys::sigismember(&current(), signo), 0);
+            }
+            let _manager_mask = StartupSignals::block().unwrap();
+            StartupSignals::unblock();
+            for signo in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+                assert_eq!(sys::sigismember(&current(), signo), 0);
+            }
+            assert_eq!(sys::sigismember(&current(), libc::SIGPIPE), 1);
         })
         .join()
         .unwrap();
