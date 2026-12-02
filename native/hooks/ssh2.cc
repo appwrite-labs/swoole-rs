@@ -211,11 +211,19 @@ static void free_callback(zval *callback) {
     }
 }
 
+static void clear_kbd_password(php_ssh2_session_data *data) {
+    if (data->kbd_password) {
+        zend_string_release(data->kbd_password);
+        data->kbd_password = nullptr;
+    }
+}
+
 static void free_session_data(php_ssh2_session_data *data) {
     free_callback(data->ignore_cb);
     free_callback(data->debug_cb);
     free_callback(data->macerror_cb);
     free_callback(data->disconnect_cb);
+    clear_kbd_password(data);
     efree(data);
 }
 
@@ -378,11 +386,16 @@ extern "C" LIBSSH2_SESSION *swr_ssh2_session(zval *zsession) {
 
 /* ssh2_auth_none and ssh2_auth_password are Rust (crates/ssh2/src/php.rs). Stays C:
  * the keyboard-interactive callback, which hands libssh2 a response it frees through
- * the session's allocator, and the password it answers with. */
-static const char *password_for_kbd_callback;
+ * the session's allocator, and the session-owned password it answers with. */
+extern "C" void swr_ssh2_kbd_password(LIBSSH2_SESSION *session, const char *password) {
+    php_ssh2_session_data *data = *(php_ssh2_session_data **) libssh2_session_abstract(session);
+    zend_string *owned = zend_string_init(password, strlen(password), false);
+    clear_kbd_password(data);
+    data->kbd_password = owned;
+}
 
-extern "C" void swr_ssh2_kbd_password(const char *password) {
-    password_for_kbd_callback = password;
+extern "C" void swr_ssh2_kbd_password_clear(LIBSSH2_SESSION *session) {
+    clear_kbd_password(*(php_ssh2_session_data **) libssh2_session_abstract(session));
 }
 
 extern "C" void swr_ssh2_kbd_callback(const char *name,
@@ -397,12 +410,12 @@ extern "C" void swr_ssh2_kbd_callback(const char *name,
     (void) name_len;
     (void) instruction;
     (void) instruction_len;
-    if (num_prompts == 1) {
-        responses[0].text = estrdup(password_for_kbd_callback);
-        responses[0].length = strlen(password_for_kbd_callback);
+    php_ssh2_session_data *data = abstract && *abstract ? (php_ssh2_session_data *) *abstract : nullptr;
+    if (num_prompts == 1 && data && data->kbd_password) {
+        responses[0].text = estrndup(ZSTR_VAL(data->kbd_password), ZSTR_LEN(data->kbd_password));
+        responses[0].length = ZSTR_LEN(data->kbd_password);
     }
     (void) prompts;
-    (void) abstract;
 }
 
 /* ssh2_auth_pubkey_file, ssh2_auth_pubkey and ssh2_auth_hostbased_file are Rust

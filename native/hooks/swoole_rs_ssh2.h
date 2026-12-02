@@ -140,6 +140,7 @@ struct php_ssh2_session_data {
     zval *disconnect_cb;
     SocketImpl *socket;
     ssh2_forwarding forwarding;
+    zend_string *kbd_password;
 };
 static_assert(offsetof(php_ssh2_session_data, ignore_cb) == 0 &&
               offsetof(php_ssh2_session_data, debug_cb) == sizeof(void *) &&
@@ -147,8 +148,9 @@ static_assert(offsetof(php_ssh2_session_data, ignore_cb) == 0 &&
               offsetof(php_ssh2_session_data, disconnect_cb) == 3 * sizeof(void *) &&
               offsetof(php_ssh2_session_data, socket) == 4 * sizeof(void *) &&
               offsetof(php_ssh2_session_data, forwarding) == 5 * sizeof(void *) &&
+              offsetof(php_ssh2_session_data, kbd_password) == 7 * sizeof(void *) &&
               offsetof(ssh2_forwarding, active) == 0 && offsetof(ssh2_forwarding, close_pending) == sizeof(void *) &&
-              sizeof(php_ssh2_session_data) == 7 * sizeof(void *) &&
+              sizeof(php_ssh2_session_data) == 8 * sizeof(void *) &&
               alignof(php_ssh2_session_data) == alignof(void *), "hooks::ssh2::SessionData layout");
 #endif
 #endif
