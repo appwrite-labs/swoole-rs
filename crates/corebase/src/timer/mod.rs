@@ -9,7 +9,7 @@ pub use runtime::*;
 mod owner;
 mod wrapper;
 pub use crate::sys::Deadline;
-pub use owner::{Owner, owner_reinit};
+pub use owner::{Owner, firing, owner_reinit};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};

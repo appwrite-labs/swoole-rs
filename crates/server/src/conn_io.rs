@@ -16,7 +16,7 @@ use swoole_rs_corebase::buffer::EntryKind;
 use swoole_rs_corebase::buffer::string::with_thread_buffer;
 use swoole_rs_corebase::constants::SW_SEND_BUFFER_SIZE;
 use swoole_rs_corebase::reactor::{Event, Heap, SendStall, Socket, SocketFields, what_event_want};
-use swoole_rs_corebase::timer::{del_id, delay_held};
+use swoole_rs_corebase::timer::{Held, del_id, delay_held};
 use swoole_rs_corebase::tls::upstream as tls;
 use swoole_rs_corebase::tls::{Accept, DtlsRead};
 use swoole_rs_corebase::{CCast, CellExt, DataHead, microtime};
@@ -155,7 +155,7 @@ fn read_as(prequeue: bool, serv: view::Server<'_>, reactor: Reactor, event: &mut
     if process && max != 0 && conn.timer().is_none() && conn.recv_queued_bytes().load(SeqCst) > max
     {
         conn.set_waiting_time(1);
-        if resume_timer(conn) {
+        if resume_timer(conn, sock) {
             reactor.interest(sock, swoole_rs_corebase::reactor::Interest::RemoveRead);
         }
     }
@@ -306,43 +306,39 @@ fn client_cert_file(port: &PortConfig) -> bool {
         .is_some_and(|settings| settings.has_client_cert())
 }
 
-/// Arms `conn`'s resume timer for its paused `socket`, after its waiting time.
-///
-/// The connection's own socket, which deletes this timer before it goes.
-fn resume_timer(conn: Connection<'_>) -> bool {
-    let (msec, fd) = (c_long::from(conn.waiting_time()), c_long::from(conn.fd()));
-    let timer = swoole_rs_corebase::timer::add_fn(msec, false, move || {
-        // The server of the reactor that armed the timer: this thread's.
-        if let Some(serv) = Reactor::current().and_then(Reactor::server) {
-            resume_data_receiving(serv, fd);
+/// Arm the receive throttle for this session and transport.
+fn resume_timer(conn: Connection<'_>, sock: Heap<'_>) -> bool {
+    let session = conn.session_id();
+    let transport = sock.as_ptr().addr();
+    let timer = swoole_rs_corebase::timer::add_fn(conn.waiting_time().into(), false, move || {
+        if let Some(serv) = Reactor::current().and_then(Reactor::server)
+            && let Some(firing) = swoole_rs_corebase::timer::firing()
+        {
+            resume_data_receiving(serv, session, transport, firing);
         }
     });
     conn.set_timer(timer);
     timer.is_some()
 }
 
-/// `ReactorThread_resume_data_receiving`, the timer of a paused session socket: back
-/// off (doubling up to 1024ms) while the workers still hold too many bytes, then
-/// read again. The connection's close deletes the timer, so `fd`'s slot is its own.
-fn resume_data_receiving(serv: view::Server<'_>, fd: c_long) {
-    let state = serv.state();
-    let Some((conn, socket)) = state
-        .connection(fd, Lookup::ByFd)
-        .and_then(|conn| Some((conn, conn.socket()?)))
-    else {
+/// Release only the throttle this timer installed, then reconsider receive interest.
+fn resume_data_receiving(serv: view::Server<'_>, session: c_long, transport: usize, firing: Held) {
+    let Some(conn) = serv.verified(session) else {
         return;
     };
-    if conn.recv_queued_bytes().load(SeqCst) > state.config_ref().max_queued_bytes.get() {
-        let waiting = conn.waiting_time();
-        if waiting != MAX_WAITING_TIME {
-            conn.set_waiting_time(waiting.saturating_mul(2));
-        }
-        if resume_timer(conn) {
-            return;
-        }
+    let Some(socket) = conn.socket().filter(|s| s.as_ptr().addr() == transport) else {
+        return;
+    };
+    if conn.timer() != Some(firing) {
+        return;
     }
-    // The firing timer's reactor: this thread's.
     conn.set_timer(None);
+    if !conn.close_requested()
+        && conn.recv_queued_bytes().load(SeqCst) > serv.config().max_queued_bytes.get()
+    {
+        conn.set_waiting_time(conn.waiting_time().saturating_mul(2).min(MAX_WAITING_TIME));
+        resume_timer(conn, socket);
+    }
     crate::send::resume_read(Reactor::thread(), conn, socket);
 }
 
@@ -1207,6 +1203,69 @@ pub(crate) mod tests {
         read(serv, reactor, &mut conn.event(0, 0));
         assert_eq!(conn.waiting_time(), 0, "base mode");
         assert_eq!(reads().len(), 3);
+    }
+
+    #[test]
+    fn receive_throttle_only_rearms_its_own_live_transport() {
+        let (live, _clients) = reading();
+        let (serv, conn) = (live.server(), session(&live, 1));
+        let socket = conn.socket().unwrap().as_ptr().addr();
+        let id = conn.session_id();
+        serv.config().max_queued_bytes.set(8);
+        conn.recv_queued_bytes().store(9, SeqCst);
+        read(serv, live.reactor(), &mut conn.event(0, 0));
+        let firing = conn.timer().unwrap();
+        for (session, transport, timer) in [
+            (id, socket, Held::detached(1)),
+            (
+                id,
+                session(&live, 2).socket().unwrap().as_ptr().addr(),
+                firing,
+            ),
+            (0, socket, firing),
+        ] {
+            resume_data_receiving(serv, session, transport, timer);
+            assert_eq!(conn.timer(), Some(firing));
+            assert_eq!(conn.waiting_time(), 1);
+        }
+
+        resume_data_receiving(serv, id, socket, firing);
+        let replacement = conn.timer().unwrap();
+        assert_ne!(replacement, firing);
+        assert_eq!(conn.waiting_time(), 2);
+        del_id(firing);
+        conn.set_closing(true);
+        resume_data_receiving(serv, id, socket, replacement);
+        assert!(conn.timer().is_none(), "a closing connection cannot rearm");
+        assert_eq!(conn.waiting_time(), 2);
+        assert!(
+            !conn
+                .socket()
+                .unwrap()
+                .read(|s| s.registered_for(Events::READ))
+        );
+        del_id(replacement);
+    }
+
+    #[test]
+    fn releasing_the_receive_throttle_preserves_pause_and_shutdown() {
+        for shutdown in [false, true] {
+            let (live, _clients) = reading();
+            let conn = session(&live, 1);
+            let serv = live.server();
+            serv.config().max_queued_bytes.set(8);
+            conn.recv_queued_bytes().store(9, SeqCst);
+            read(serv, live.reactor(), &mut conn.event(0, 0));
+            let firing = conn.timer().unwrap();
+            conn.set_recv_paused(!shutdown);
+            conn.set_recv_shutdown(shutdown);
+            conn.recv_queued_bytes().store(0, SeqCst);
+            let sock = conn.socket().unwrap();
+            resume_data_receiving(serv, conn.session_id(), sock.as_ptr().addr(), firing);
+            assert!(conn.timer().is_none());
+            assert!(!sock.read(|s| s.registered_for(Events::READ)));
+            del_id(firing);
+        }
     }
 
     // core-tests/src/server/connection_state.cpp: same published transport and missing DTLS session.
