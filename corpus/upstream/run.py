@@ -130,11 +130,6 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         'tests/swoole_coroutine/dnslookup_ipv6.phpt':
         "the verdict depends on the runner's resolver reply, and both engines fail on some "
         'replies (#428)',
-        'tests/swoole_process_pool/message_bus_sync_timer.phpt':
-        "a worker the master's SIGTERM reaches between its running check and its pipe poll "
-        'blocks in a poll with no timeout; the master waits for worker 0 only and exits, and '
-        'the orphan holds stdout to the deadline on both engines (local loop: upstream 14 of '
-        '100, Cargo 1 of 300; Cargo 2 of 10 scheduled runs, #5837)',
         'tests/swoole_runtime/nonblock.phpt':
         'it connects to live www.baidu.com:80 with a 1 s timeout, and every engine sometimes '
         'misses it with the same "Unable to connect" (16 merge-tier runs: upstream 3/32, hybrid '
