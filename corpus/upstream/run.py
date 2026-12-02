@@ -317,6 +317,19 @@ def racy(case, metadata):
     return RACY.get(case['path'])
 
 
+# Control characters XML 1.0 forbids. run-tests.php copies a skip reason into the JUnit file as it
+# is, and upstream's skip() colours every reason with ANSI escapes (tests/include/skipif.inc), so a
+# skipped case's report holds a raw ESC (#6034).
+XML_FORBIDDEN = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def junit_times(report):
+    """Each case's duration in a batch's JUnit REPORT (bytes), by path. The characters XML forbids go
+    first; a report that is still malformed raises, as do a case without a name or time."""
+    return {node.attrib['name'].split(' (', 1)[0]: float(node.attrib['time'])
+            for node in ET.fromstring(XML_FORBIDDEN.sub(b'', report)).iter('testcase')}
+
+
 def require_free_port(port):
     with socket.socket() as guard:
         guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -613,8 +626,7 @@ def run_cases(engine, cases, sandbox, artifacts, timeout, jobs, *, offline=True,
     times = {}
     if junit.exists():
         try:
-            times = {node.attrib['name'].split(' (', 1)[0]: float(node.attrib['time'])
-                     for node in ET.parse(junit).iter('testcase')}
+            times = junit_times(junit.read_bytes())
         except (ET.ParseError, KeyError, ValueError) as error:
             # The cases keep their statuses; only their timings are lost.
             annotate('warning', 'PHPT timings unreadable', f'{junit}: {error}')

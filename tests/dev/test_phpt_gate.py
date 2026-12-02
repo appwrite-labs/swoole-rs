@@ -75,6 +75,29 @@ class PhptGate(unittest.TestCase):
         self.assertTrue(verdict_failed({'test': enable_ssl, 'status': 'failed'}, True))
         self.assertTrue(verdict_failed({'test': case['path'], 'status': 'failed'}, True))
 
+    def test_junit_times_survive_upstreams_coloured_skip_reasons(self):
+        from corpus.upstream.run import junit_times
+        import xml.etree.ElementTree as ET
+        # Threadcontext batch 221 of main's merge run 46784455924 (fce382781), byte for byte:
+        # skip() wraps the reason in ANSI escapes, and the raw ESC made the whole report
+        # unreadable (#6034).
+        report = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                  b'<testsuites name="php" tests="1" failures="0" errors="0" skip="1" time="0.0297">\n'
+                  b'<testsuite name="php.tests.swoole_coroutine_system" tests="1" failures="0" errors="0" '
+                  b'skip="1" time="0.0297">\n'
+                  b"<testcase name='tests/swoole_coroutine_system/aio_thread_num.phpt "
+                  b"(swoole_coroutine_system: gethostbyname)' time='0.0297'>\n"
+                  b'<skipped>\x1b[33mit&#039;s the online test but you are offline\x1b[0m</skipped>\n'
+                  b'</testcase>\n</testsuite>\n</testsuites>')
+        with self.assertRaises(ET.ParseError):
+            ET.fromstring(report)
+        self.assertEqual(junit_times(report), {'tests/swoole_coroutine_system/aio_thread_num.phpt': 0.0297})
+        # A report malformed otherwise still raises, which the runner annotates.
+        with self.assertRaises(ET.ParseError):
+            junit_times(report[:-12])
+        with self.assertRaises(KeyError):
+            junit_times(b"<testsuites><testcase name='tests/a.phpt'/></testsuites>")
+
     def test_shards_partition_every_path(self):
         paths = [f'tests/t/{n}.phpt' for n in range(25)]
         parts = [shard(paths, index, 4) for index in range(1, 5)]
