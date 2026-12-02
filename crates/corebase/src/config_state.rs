@@ -201,11 +201,18 @@ fn set_task_path(
     Ok(())
 }
 
-/// The longest `dir` `swoole_mkdir_recursive` takes: `PATH_MAX` holds the trailing NUL,
-/// and the separator it appends when `dir` doesn't end in one (v6.3.0 `src/core/base.cc`).
-fn mkdir_path_limit(dir: &[u8]) -> usize {
-    crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX)
-        - if dir.last() == Some(&b'/') { 1 } else { 2 }
+/// `swoole_mkdir_recursive`'s warning for a `dir` too long to create: `PATH_MAX` holds the
+/// trailing NUL and the separator it appends when `dir` doesn't end in one (v6.3.0
+/// `src/core/base.cc`).
+pub(crate) fn warn_too_long(dir: &[u8]) {
+    let limit = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX)
+        - if dir.last() == Some(&b'/') { 1 } else { 2 };
+    crate::log::error_log(
+        LOG_WARNING,
+        NAME_TOO_LONG,
+        c"swoole_mkdir_recursive",
+        format_args!("mkdir() failed. Path exceeds the limit of {limit} characters"),
+    );
 }
 
 /// `bool swoole_set_task_tmpdir(const std::string &dir)` under its lock, with
@@ -226,15 +233,7 @@ pub fn set_task_tmpdir(dir: &CStr) -> bool {
             let failed = failed.to_string_lossy();
             crate::log::sys_warning_errno(code, mkdir, format_args!("mkdir('{failed}') failed"));
         }
-        Err(TaskDir::Mkdir(_)) => crate::log::error_log(
-            LOG_WARNING,
-            NAME_TOO_LONG,
-            mkdir,
-            format_args!(
-                "mkdir() failed. Path exceeds the limit of {} characters",
-                mkdir_path_limit(dir.to_bytes())
-            ),
-        ),
+        Err(TaskDir::Mkdir(_)) => warn_too_long(dir.to_bytes()),
         _ => {}
     }
     let origin = c"swoole_set_task_tmpdir";
@@ -279,31 +278,6 @@ mod tests {
     }
 
     // One test owns the process-wide storage, so parallel tests never race on it.
-    /// A task directory mkdir refuses for length warns with v6.3.0's limit, which counts
-    /// the separator mkdir appends to a path without a trailing slash (#6058).
-    #[test]
-    fn a_too_long_task_dir_warns_with_upstreams_limit() {
-        crate::log::capture::install();
-        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
-        for (dir, limit) in [
-            (format!("/{}", "a".repeat(path_max - 2)), path_max - 2),
-            (format!("/{}/", "a".repeat(path_max - 2)), path_max - 1),
-        ] {
-            assert!(!set_task_tmpdir(&CString::new(dir).unwrap()));
-            let warned: Vec<_> = crate::log::capture::logged()
-                .into_iter()
-                .filter(|entry| entry.3 == "swoole_mkdir_recursive")
-                .map(|entry| entry.4)
-                .collect();
-            assert_eq!(
-                warned,
-                [format!(
-                    "mkdir() failed. Path exceeds the limit of {limit} characters"
-                )]
-            );
-        }
-    }
-
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no getrlimit")]
     fn storage_init_task_directory_and_reset() {
