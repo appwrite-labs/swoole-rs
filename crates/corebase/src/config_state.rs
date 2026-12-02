@@ -201,6 +201,13 @@ fn set_task_path(
     Ok(())
 }
 
+/// The longest `dir` `swoole_mkdir_recursive` takes: `PATH_MAX` holds the trailing NUL,
+/// and the separator it appends when `dir` doesn't end in one (v6.3.0 `src/core/base.cc`).
+fn mkdir_path_limit(dir: &[u8]) -> usize {
+    crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX)
+        - if dir.last() == Some(&b'/') { 1 } else { 2 }
+}
+
 /// `bool swoole_set_task_tmpdir(const std::string &dir)` under its lock, with
 /// upstream's warnings.
 #[expect(
@@ -225,7 +232,7 @@ pub fn set_task_tmpdir(dir: &CStr) -> bool {
             mkdir,
             format_args!(
                 "mkdir() failed. Path exceeds the limit of {} characters",
-                libc::PATH_MAX - 1
+                mkdir_path_limit(dir.to_bytes())
             ),
         ),
         _ => {}
@@ -323,6 +330,10 @@ mod tests {
             Err(TaskDir::TooLong)
         );
         assert!(path().len() >= 256);
+        // The warning's limit counts the separator mkdir appends (#6058).
+        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
+        assert_eq!(mkdir_path_limit(b"/tmp/a"), path_max - 2);
+        assert_eq!(mkdir_path_limit(b"/tmp/a/"), path_max - 1);
 
         // A reader's handle outlives any number of replacements on other threads.
         let other = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
