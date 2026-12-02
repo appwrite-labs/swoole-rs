@@ -16,6 +16,16 @@ void *dlopen(const char *name, int flags) {
     const char *engine = getenv("SWR_TEST_FAULT_EXTENSION");
     if (name && engine && strcmp(name, engine) == 0) {
         flags &= ~RTLD_DEEPBIND;
+        /* failures.py prepends the fixture for PHP. Workers inherit its mappings
+         * across fork, but exec'd helpers such as llvm-symbolizer need the original preloads. */
+        const char *original = getenv("SWR_TEST_ORIGINAL_PRELOAD");
+        if (original) {
+            if (*original) {
+                setenv("LD_PRELOAD", original, 1);
+            } else {
+                unsetenv("LD_PRELOAD");
+            }
+        }
     }
     return next(name, flags);
 }
