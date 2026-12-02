@@ -382,7 +382,6 @@ pub fn swr_v1_os_sendfile(
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
-    use std::os::fd::AsRawFd;
 
     fn scratch(content: &[u8]) -> std::fs::File {
         let path = std::env::temp_dir().join(format!(
