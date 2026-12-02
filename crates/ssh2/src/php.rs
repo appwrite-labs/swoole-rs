@@ -12,7 +12,7 @@
 //! are read through `swr_ssh2_session`, `swr_ssh2_listener` and `swr_ssh2_sftp`.
 mod publickey;
 
-use crate::{Ops, Session, Sftp, Wait};
+use crate::{LIBSSH2_ERROR_SOCKET_NONE, Ops, Session, Sftp, Wait};
 use std::ffi::{CStr, CString, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr::NonNull;
 use swoole_rs_corebase::sys::Text;
@@ -56,9 +56,11 @@ unsafe extern "C" {
     safe fn swr_v1_ssh2_bound(session: Session) -> &'static Ops;
     /// The read and write timeout on the live session socket.
     safe fn swr_v1_ssh2_session_timeout(session: Session, seconds: f64);
-    /// The password `ssh2.cc`'s keyboard-interactive callback answers with,
-    /// which must stay live until the authentication returns.
-    safe fn swr_ssh2_kbd_password(password: Text<'_>);
+    /// Copy the password `ssh2.cc`'s keyboard-interactive callback answers with
+    /// into this session's abstract data.
+    safe fn swr_ssh2_kbd_password(session: Session, password: &ZStr);
+    /// Clear this session's owned keyboard-interactive password.
+    safe fn swr_ssh2_kbd_password_clear(session: Session);
     /// libssh2's own declarations, with the strings typed as the C strings they
     /// are and their lengths beside them.
     safe fn libssh2_userauth_list<'a>(
@@ -82,7 +84,7 @@ unsafe extern "C" {
         response: KbdintResponse,
     ) -> c_int;
     /// `ssh2.cc`'s keyboard-interactive callback, which answers the one prompt
-    /// with the password [`swr_ssh2_kbd_password`] set.
+    /// with this session's password set by [`swr_ssh2_kbd_password`].
     fn swr_ssh2_kbd_callback(
         name: *const std::ffi::c_char,
         name_len: c_int,
@@ -507,6 +509,42 @@ fn authenticated(session: Session) -> bool {
     hooked(session, || libssh2_userauth_authenticated(session)) != 0
 }
 
+/// Keyboard-interactive authentication with each callback attempt's password
+/// owned by this session. `None` means the session closed meanwhile.
+fn keyboard_auth(
+    session: Session,
+    name: Text<'_>,
+    name_len: c_uint,
+    password: &ZStr,
+) -> Option<bool> {
+    let wait = Wait {
+        ops: swr_v1_ssh2_bound(session),
+        session,
+    };
+    if bailout::pending() {
+        return None;
+    }
+    let status = wait.run(|| {
+        if swr_ssh2_forward_closed(session) {
+            return LIBSSH2_ERROR_SOCKET_NONE;
+        }
+        swr_ssh2_kbd_password(session, password);
+        let mut result = LIBSSH2_ERROR_SOCKET_NONE;
+        let bailed = swoole_rs_zend::contain_with(|| {
+            result = libssh2_userauth_keyboard_interactive_ex(
+                session,
+                name,
+                name_len,
+                swr_ssh2_kbd_callback,
+            );
+        });
+        swr_ssh2_kbd_password_clear(session);
+        bailout::defer(bailed);
+        result
+    });
+    (!swr_ssh2_forward_closed(session) && !bailout::pending()).then_some(status == 0)
+}
+
 /// The session `resource` holds, or false returned (with Zend's error raised)
 /// when it isn't an `SSH2 Session` resource.
 fn session(call: &Call<'_>, resource: &Value) -> Option<Session> {
@@ -758,18 +796,19 @@ fn auth_password(call: &Call<'_>) {
     let Some(session) = session(call, resource) else {
         return;
     };
+    // The resource can be closed by another coroutine during any authentication wait.
+    let lease = SessionLease::new(session);
     if authenticated(session) {
         warn("Connection already authenticated");
         call.set_bool(false);
         return;
     }
     let (name, name_len) = text(username);
-    let Some(methods) = hooked(session, || libssh2_userauth_list(session, name, name_len)) else {
-        call.set_bool(true);
+    let Some(methods) = lease.open(|| libssh2_userauth_list(session, name, name_len)) else {
+        call.set_bool(!swr_ssh2_forward_closed(session) && !bailout::pending());
         return;
     };
     let (secret, secret_len) = text(password);
-    swr_ssh2_kbd_password(secret);
     // C's libssh2_userauth_keyboard_interactive measured the name with strlen,
     // unlike the other calls, which take the PHP string's length.
     let c_name_len: c_uint = name.get().count_bytes().c_cast();
@@ -778,20 +817,20 @@ fn auth_password(call: &Call<'_>) {
         .to_bytes()
         .windows(20)
         .any(|window| window == b"keyboard-interactive");
-    if offered
-        && hooked(session, || {
-            libssh2_userauth_keyboard_interactive_ex(
-                session,
-                name,
-                c_name_len,
-                swr_ssh2_kbd_callback,
-            )
-        }) == 0
-    {
-        call.set_bool(true);
-        return;
+    if offered {
+        let Some(authenticated) = keyboard_auth(session, name, c_name_len, password) else {
+            call.set_bool(false);
+            return;
+        };
+        if authenticated {
+            call.set_bool(true);
+            return;
+        }
     }
     if hooked(session, || {
+        if swr_ssh2_forward_closed(session) || bailout::pending() {
+            return LIBSSH2_ERROR_SOCKET_NONE;
+        }
         libssh2_userauth_password_ex(session, name, name_len, secret, secret_len, None)
     }) != 0
     {
@@ -1079,10 +1118,10 @@ fn auth_agent(call: &Call<'_>) {
     }
 }
 
-/// Keeps the native session through callbacks and coroutine waits during forwarding.
-struct Forwarding(Session);
+/// Keeps the native session through callbacks and coroutine waits during an operation.
+struct SessionLease(Session);
 
-impl Forwarding {
+impl SessionLease {
     fn new(session: Session) -> Self {
         swr_ssh2_forward_enter(session);
         Self(session)
@@ -1102,7 +1141,7 @@ impl Forwarding {
     }
 }
 
-impl Drop for Forwarding {
+impl Drop for SessionLease {
     fn drop(&mut self) {
         swoole_rs_zend::bailout::defer(swoole_rs_zend::contain_with(|| {
             swr_ssh2_forward_leave(self.0);
@@ -1135,7 +1174,7 @@ fn forward_listen(call: &Call<'_>) {
     let Some(session) = session(call, resource) else {
         return;
     };
-    let forwarding = Forwarding::new(session);
+    let forwarding = SessionLease::new(session);
     if !authenticated(session) {
         warn("Connection not authenticated");
         call.set_bool(false);
@@ -1168,7 +1207,7 @@ fn forward_accept(call: &Call<'_>) {
         return;
     };
     let session = swr_ssh2_listener_session(resource);
-    let forwarding = Forwarding::new(session);
+    let forwarding = SessionLease::new(session);
     let Some(channel) = forwarding.open(|| libssh2_channel_forward_accept(listener)) else {
         call.set_bool(false);
         return;
