@@ -110,16 +110,19 @@ impl ReloadTask {
         }
     }
 
-    /// Signal every worker still in the snapshot, then drop the queue.
+    /// Signal every worker still in the snapshot, forgetting those already gone, then drop
+    /// the queue.
     pub fn kill_all(&mut self, signo: c_int, warn: Warn) {
-        for (&pid, &id) in &self.workers {
-            match (self.kill)(pid, signo) {
-                Err(error) if already_gone(error) => {}
+        let kill = self.kill;
+        self.workers.retain(|&pid, &mut id| {
+            match kill(pid, signo) {
+                Err(error) if already_gone(error) => return false,
                 Err(_) => warn(KillWarning::KillAllFailed, pid, id),
                 Ok(()) if signo == libc::SIGKILL => warn(KillWarning::ForceKill, pid, id),
                 Ok(()) => {}
             }
-        }
+            true
+        });
         self.kill_queue.clear();
         if signo == libc::SIGTERM {
             self.timer = self.arm.as_ref().and_then(|arm| arm());
@@ -251,10 +254,28 @@ pub(crate) mod tests {
         let mut task = task();
         task.add(LIVE, 7);
         task.add(GONE, 8);
+        task.add(1, 9);
         task.kill_all(libc::SIGKILL, record);
-        assert_eq!(warned(), vec![(KillWarning::ForceKill, LIVE, 7)]);
+        let mut reported = warned();
+        reported.sort_by_key(|&(_, pid, _)| pid);
+        assert_eq!(
+            reported,
+            vec![
+                (KillWarning::KillAllFailed, 1, 9),
+                (KillWarning::ForceKill, LIVE, 7)
+            ]
+        );
         assert!(task.kill_queue.is_empty());
-        assert_eq!(task.workers.len(), 2);
+        // A worker already gone (ESRCH) leaves the snapshot, as upstream's erase (#6056);
+        // one the kill failed on otherwise stays until it is reaped.
+        assert_eq!(
+            task.workers
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [1, LIVE].into()
+        );
+        assert!(task.remove(LIVE) && task.remove(1) && task.completed());
     }
 
     #[test]
