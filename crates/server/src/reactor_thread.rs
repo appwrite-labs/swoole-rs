@@ -125,15 +125,16 @@ fn receive_packets(serv: view::Server<'_>, reactor: Reactor, fd: c_int, buffer: 
 /// `Server::foreach_connection`: active candidates within one bounds snapshot.
 /// This does not pin a session or socket; cross-role callbacks must revalidate
 /// its generation, while socket users must use the owner traversal below.
-pub(crate) fn each_connection(state: &ServerState, mut each: impl FnMut(Connection<'_>)) {
-    for fd in state.connection_fds().into_iter().flatten() {
-        let conn = state.connection(c_long::from(fd), Lookup::ByFd);
-        // Only accepted session slots are active. Inspecting their socket here
-        // would race another reactor closing it, before `each` selects its owner.
-        if let Some(conn) = conn.filter(|conn| conn.is_active()) {
-            each(conn);
-        }
-    }
+pub(crate) fn connections(state: &ServerState) -> impl Iterator<Item = Connection<'_>> {
+    state
+        .connection_fds()
+        .into_iter()
+        .flatten()
+        .filter_map(|fd| {
+            state
+                .connection(c_long::from(fd), Lookup::ByFd)
+                .filter(|conn| conn.is_active())
+        })
 }
 
 /// Visit only this reactor's descriptors before reading mutable slot fields.
@@ -241,24 +242,24 @@ pub(crate) fn join_reactor_threads(serv: view::Server<'_>) {
                 .notify_worker
                 .get()
                 .and_then(|worker| serv.worker_pipe(worker, false));
-            send_event(pipe, 0, ServerEvent::Shutdown);
+            if let Some(pipe) = pipe {
+                send_event(
+                    pipe,
+                    &DataHead {
+                        kind: ServerEvent::Shutdown.code(),
+                        ..DataHead::default()
+                    },
+                );
+            }
         }
         joining.join().unwrap_or_default();
     }
 }
 
 /// `socket->send_sync(&head, sizeof(head))` of a bare event.
-pub(crate) fn send_event(sock: Option<Heap<'_>>, fd: c_long, kind: ServerEvent) {
-    let head = DataHead {
-        fd,
-        kind: kind.code(),
-        ..DataHead::default()
-    };
-    if let Some(sock) = sock {
-        let data = swoole_rs_corebase::process::process_pool::head_view(&head);
-        let data = swoole_rs_corebase::reactor::Drain::new(&data);
-        _ = swoole_rs_corebase::tls::upstream::send_sync_drain(*sock, data, 0);
-    }
+pub(crate) fn send_event(sock: Heap<'_>, head: &DataHead) -> bool {
+    let data = swoole_rs_corebase::process::process_pool::head_view(head);
+    swoole_rs_corebase::tls::upstream::send_sync(*sock, &data, 0) == Some(data.len())
 }
 
 #[cfg(test)]
@@ -276,7 +277,7 @@ mod tests {
         let conn = crate::conn_io::tests::session(&live, 1);
         let mut sessions = Vec::new();
         conn.socket().unwrap().edit(|_| {
-            each_connection(live.state(), |conn| sessions.push(conn.session_id()));
+            sessions.extend(connections(live.state()).map(Connection::session_id));
         });
         sessions.sort_unstable();
         assert_eq!(sessions, [1, 2], "only active sessions, not the listener");
@@ -507,9 +508,24 @@ mod tests {
         for id in 0..u64::from(config.reactor_num.get()) {
             ServerState::start_thread(serv, id, joined(id));
         }
-        ServerState::start_heartbeat(serv, joined(crate::state::HEARTBEAT));
-        config.heartbeat_check_interval.set(1);
+        let interval = std::time::Duration::from_secs(30);
+        let (ready, parked) = std::sync::mpsc::sync_channel(0);
+        let (elapsed, result) = std::sync::mpsc::channel();
+        state.set_running(true);
+        ServerState::start_heartbeat(serv, move || {
+            ready.send(()).unwrap();
+            let start = std::time::Instant::now();
+            std::thread::park_timeout(interval);
+            elapsed.send(start.elapsed()).unwrap();
+            joined(crate::state::HEARTBEAT)();
+        });
+        parked.recv().unwrap();
         join_reactor_threads(serv);
+        assert!(
+            result.recv().unwrap() < interval,
+            "shutdown woke the producer"
+        );
+        assert!(!state.heartbeat_running());
         let mut ran = JOINED.lock().unwrap().clone();
         ran.sort_unstable();
         assert_eq!(

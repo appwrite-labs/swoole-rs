@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering::Relaxed;
 fn callbacks_can_change_bounds_without_changing_the_scan() {
     let (live, _clients) = accepted();
     let mut seen = Vec::new();
-    each_connection(live.state(), |conn| {
+    connections(live.state()).for_each(|conn| {
         seen.push(conn.session_id());
         // A close or accept can take this same lock from inside a callback.
         live.state().locked.lock();
