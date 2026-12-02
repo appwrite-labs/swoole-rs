@@ -520,11 +520,13 @@ pub mod pool {
 
     pub use crate::utilities::wait_registry_init;
 
-    /// `sw_mem_pool()->alloc(size)`: a zeroed block, or null for the caller's
-    /// existing allocation-failure cleanup.
-    #[must_use]
-    pub fn alloc(size: u32) -> *mut std::ffi::c_void {
-        POOL.alloc(size).unwrap_or(ptr::null_mut())
+    /// `sw_mem_pool()->alloc(size)`: a zeroed block.
+    ///
+    /// # Errors
+    /// `InvalidSize` above half a page (upstream's `std::invalid_argument`), otherwise
+    /// `InvalidPool` or `NoMemory` (upstream's null).
+    pub fn alloc(size: u32) -> Result<*mut std::ffi::c_void, super::AllocationError> {
+        POOL.alloc(size)
     }
 
     /// `sw_mem_pool()->get_memory_size()`, or 0 before `swoole_init`.

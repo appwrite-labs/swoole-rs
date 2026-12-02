@@ -38,7 +38,7 @@ use swoole_rs_bus::MessageBus;
 use swoole_rs_corebase::DataHead;
 use swoole_rs_corebase::constants::SW_IPC_MAX_SIZE;
 use swoole_rs_corebase::log;
-use swoole_rs_corebase::memory::members::pool as mem_pool;
+use swoole_rs_corebase::memory::members::{AllocationError, pool as mem_pool};
 use swoole_rs_corebase::reactor::event_api::{
     event_write, set_handlers, swoole_event_is_available,
 };
@@ -527,10 +527,12 @@ impl Native {
 }
 
 impl PoolNative for Native {
-    fn alloc_workers(&self, count: u32) -> *mut WorkerRecord {
-        // `count` workers, which the pool counts once they're allocated.
-        let size = u32::try_from(count as usize * size_of::<WorkerRecord>());
-        size.map_or(core::ptr::null_mut(), |size| mem_pool::alloc(size).cast())
+    fn alloc_workers(&self, count: u32) -> Result<*mut WorkerRecord, AllocationError> {
+        // `count` workers, which the pool counts once they're allocated. `create` refuses
+        // a size past u32 first.
+        let size = u32::try_from(count as usize * size_of::<WorkerRecord>())
+            .map_err(|_| AllocationError::InvalidSize)?;
+        mem_pool::alloc(size).map(<*mut _>::cast)
     }
 
     fn new_message_bus(&self) -> Option<Box<dyn core::any::Any>> {
