@@ -70,7 +70,10 @@ fn file_buffer(stream: &Stream, length: usize) -> Result<Vec<u8>, u32> {
     Ok(buf)
 }
 
-#[expect(clippy::too_many_arguments, reason = "the file span and HTTP/2 stream are separate protocol inputs")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the file span and HTTP/2 stream are separate protocol inputs"
+)]
 fn send_file_range(
     ctx: Ctx,
     session: &Session,
@@ -269,49 +272,32 @@ fn send_ranges(ctx: Ctx, handler: &mut StaticHandler<'_>) -> bool {
     let multipart = tasks.len() > 1;
     let mut error = false;
     for task in &tasks {
-        if multipart
-            && !send_body(
-                ctx,
-                &session,
-                &stream,
-                c_text(&task.part_header),
-                false,
-            )
-        {
+        if multipart && !send_body(ctx, &session, &stream, c_text(&task.part_header), false) {
             error = true;
             break;
         }
         if task.length > 0 {
             let pooled = !multipart && swoole_rs_phpcoroutines::in_coroutine();
-            if !handler
-                .file()
-                .is_some_and(|file| {
-                    send_file_range(
-                        ctx,
-                        &session,
-                        &stream,
-                        file.descriptor(),
-                        task.offset,
-                        task.length,
-                        &mut buf,
-                        pooled,
-                        !multipart && end_stream,
-                    )
-                })
-            {
+            if !handler.file().is_some_and(|file| {
+                send_file_range(
+                    ctx,
+                    &session,
+                    &stream,
+                    file.descriptor(),
+                    task.offset,
+                    task.length,
+                    &mut buf,
+                    pooled,
+                    !multipart && end_stream,
+                )
+            }) {
                 error = true;
                 break;
             }
         }
     }
     if multipart && !error {
-        error = !send_body(
-            ctx,
-            &session,
-            &stream,
-            &handler.end_part(),
-            end_stream,
-        );
+        error = !send_body(ctx, &session, &stream, &handler.end_part(), end_stream);
     }
     finish_file(ctx, trailer, error, deadline);
     true
@@ -333,7 +319,10 @@ pub(crate) fn send_file(ctx: Ctx, path: &[u8], offset: i64, length: usize) -> bo
     let deadline = ctx.send_deadline();
     let mut buf = match file_buffer(&stream, length) {
         Ok(buf) => buf,
-        Err(code) => return reset_stream(&session, &stream, code),
+        Err(code) => {
+            reset_stream(&session, &stream, code);
+            return false;
+        }
     };
     let Some(trailer) = begin_file(ctx, &swoole_rs_framing::mime::get(path), length) else {
         return false;
