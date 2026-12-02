@@ -50,8 +50,12 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     fault = directory / 'fcntl_fault.so'
     cases = args.case or ['callback', 'pipe', 'listen', 'flags', 'worker-stop', 'message-worker-stop']
+    # dev.py runs this script's lanes at once: each links its own copy and renames it into place,
+    # so no lane preloads (or keeps running from) a library another lane is still writing.
+    building = fault.with_name(f'.{fault.name}.{os.getpid()}')
     subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
-                    str(Path(__file__).with_name('fcntl_fault.c')), '-ldl', '-o', str(fault)], check=True)
+                    str(Path(__file__).with_name('fcntl_fault.c')), '-ldl', '-o', str(building)], check=True)
+    os.replace(building, fault)
     for engine in parse_engines(args.engine, args.php, args.php_extension):
         report['engines'].append(engine.metadata())
         for case in cases:
