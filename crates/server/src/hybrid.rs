@@ -36,6 +36,8 @@ pub(crate) enum Step {
     EventWait,
     /// `reactor_thread_barrier.wait()`.
     ReactorBarrier,
+    /// Start the heartbeat producer once all owner pipes are registered.
+    StartHeartbeat,
     /// `gs->manager_barrier.wait()`.
     ManagerBarrier,
     /// `join_reactor_thread()`.

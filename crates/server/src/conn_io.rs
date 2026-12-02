@@ -863,7 +863,7 @@ fn lower_max_fd(state: &crate::ServerState, fd: c_int) {
         return;
     };
     let bounds = state.fd_bounds(gs);
-    state.locked.lock();
+    let _guard = state.locked.lock();
     if fd == bounds.max_fd() {
         let mut find = fd - 1;
         while !state
@@ -875,7 +875,6 @@ fn lower_max_fd(state: &crate::ServerState, fd: c_int) {
         }
         bounds.max_fd.store(find, Relaxed);
     }
-    state.locked.unlock();
 }
 
 #[cfg(test)]

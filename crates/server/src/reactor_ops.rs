@@ -1,10 +1,11 @@
 //! A reactor thread's context and record, and the connection and socket checks
 //! its handlers share.
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::{c_int, c_long};
 
 use swoole_rs_corebase::TrustedAllocator;
-use swoole_rs_corebase::reactor::SocketRecord;
+use swoole_rs_corebase::reactor::{Heap, SocketRecord};
+use swoole_rs_corebase::tls::socket_pair::{self, SocketPair};
 
 use crate::reactor_handle::Reactor;
 use crate::view;
@@ -47,6 +48,9 @@ pub(crate) struct ThreadRecord {
     pub(crate) waiting_close: Cell<Vec<c_long>>,
     pub(crate) close_timer: Cell<Option<swoole_rs_corebase::timer_key::Held>>,
     pub(crate) last_worker_exit: Cell<Option<u64>>,
+    /// The owner registers the reader before crossing the reactor barrier. Only the
+    /// heartbeat producer uses the writer, until the master joins it at shutdown.
+    pub(crate) heartbeat_pipe: OnceCell<SocketPair>,
     pub(crate) heartbeat_timer: Cell<Option<swoole_rs_corebase::timer_key::Held>>,
     /// `message_bus`: its Rust bus, then the allocator of its packets.
     pub(crate) bus: PoolBus,
@@ -103,7 +107,20 @@ pub fn pool_bus_set_allocator(
     PoolBus::with_pool(pool, |bus| bus.set_allocator(allocator));
 }
 
+impl Drop for ThreadRecord {
+    fn drop(&mut self) {
+        if let Some(pipe) = self.heartbeat_pipe.get_mut() {
+            socket_pair::drop(pipe);
+        }
+    }
+}
+
 impl ThreadRecord {
+    /// The private sender after the owner registers its reader.
+    pub(crate) fn heartbeat_writer(&self) -> Option<Heap<'_>> {
+        self.heartbeat_pipe.get()?.master_end()
+    }
+
     /// `message_bus`.
     pub(crate) fn message_bus(&self) -> crate::objects::Bus<'_> {
         crate::objects::Bus::over(&self.bus)
@@ -123,6 +140,7 @@ impl ThreadRecord {
                 waiting_close: Cell::default(),
                 close_timer: Cell::new(None),
                 last_worker_exit: Cell::new(None),
+                heartbeat_pipe: OnceCell::new(),
                 heartbeat_timer: Cell::new(None),
                 bus: PoolBus {
                     bus: swoole_rs_bus::MessageBus::create(size),

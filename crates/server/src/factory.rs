@@ -138,6 +138,22 @@ fn lifecycle_step(serv: crate::view::Server<'_>, step: crate::hybrid::Step) -> b
             let manager = step == Step::ManagerBarrier;
             swoole_rs_corebase::locks::barrier_wait(crate::server_object::barrier(serv, manager));
         }
+        Step::StartHeartbeat => {
+            // Owners publish their pipes before crossing the reactor barrier.
+            let tables = state.tables_ref();
+            if !(0..serv.config().reactor_num.get()).all(|id| {
+                tables
+                    .reactor_thread(usize::from(id))
+                    .and_then(crate::reactor_ops::ThreadRecord::heartbeat_writer)
+                    .is_some()
+            }) {
+                return false;
+            }
+            let share = crate::SharedServer::of(serv);
+            ServerState::start_heartbeat(serv, move || {
+                crate::thread_ops::heartbeat_main(share.view());
+            });
+        }
         Step::JoinReactorThreads => crate::reactor_thread::join_reactor_threads(serv),
         Step::FactoryShutdown => _ = shutdown(serv),
         Step::ReleasePipeBuffers => state.message_bus().free_buffer(),

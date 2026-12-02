@@ -240,6 +240,11 @@ The close-command retry regression also checks that `getClientInfo()` retains th
 
 ### Send cleanup and heartbeat delivery
 
+- `heartbeat_pipe.rs` ports v6.3.0
+  `ConnectionHandoff.heartbeat_pipe_yields_after_a_bounded_batch_and_keeps_the_remaining_request`,
+  `ConnectionState.background_heartbeat_recent_activity_filter_does_not_acquire_the_slot_lock`
+  and `ConnectionState.background_heartbeat_can_stop_between_close_requests` under the same names.
+  It also checks that the scanner yields only expired, unprotected sessions with the slot lock released.
 - `heartbeat_close.rs` ports v6.3.0 `ConnectionState.delayed_heartbeat_close_rechecks_activity_and_protection`:
   a one-second idle limit, activity refreshed after the candidate, protection toggled before delivery,
   and exactly one notification after unprotect. It also checks owner mismatch, reactor shutdown and retired sessions.
