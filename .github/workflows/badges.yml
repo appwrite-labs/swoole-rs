@@ -34,7 +34,7 @@ jobs:
           ref: main
       # ast-grep's Python API, which tools/budget.py counts with, at the version install.sh pins.
       # The runner's Python has no pip, so uv puts it in the user's site directory.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: uv
       - name: Install ast-grep
