@@ -117,6 +117,7 @@ fn file_header_lengths_must_match() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri cannot open task files with O_NONBLOCK")]
 fn file_paths_must_have_a_terminator() {
     let dir = directory("termination");
     let mut task = TaskBuffer::default();
@@ -146,6 +147,7 @@ fn file_paths_must_have_a_terminator() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri cannot open task files with O_NONBLOCK")]
 fn truncated_spill_is_rejected_before_growing_the_buffer() {
     let dir = directory("short-spill");
     let task = file_packet(&dir, &vec![b'x'; LARGE]);
@@ -161,6 +163,7 @@ fn truncated_spill_is_rejected_before_growing_the_buffer() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri cannot open task files with O_NONBLOCK")]
 fn valid_file_packets_can_be_peeked_then_consumed() {
     let dir = directory("peek");
     let data = vec![b'x'; LARGE];
