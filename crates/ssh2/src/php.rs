@@ -805,7 +805,10 @@ fn auth_password(call: &Call<'_>) {
     }
     let (name, name_len) = text(username);
     let Some(methods) = lease.open(|| libssh2_userauth_list(session, name, name_len)) else {
-        call.set_bool(!swr_ssh2_forward_closed(session) && !bailout::pending());
+        // libssh2 returns NULL both on failure and when the initial auth already succeeded.
+        call.set_bool(
+            !swr_ssh2_forward_closed(session) && !bailout::pending() && authenticated(session),
+        );
         return;
     };
     let (secret, secret_len) = text(password);
