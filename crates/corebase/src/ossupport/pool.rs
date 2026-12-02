@@ -19,6 +19,8 @@ pub struct PoolHooks {
     pub thread_clean: extern "C" fn(),
     /// Runs a popped event's handler and sends it to its completion pipe.
     pub execute: extern "C" fn(event: usize),
+    /// Releases a queued task without running its handler during shutdown.
+    pub discard: extern "C" fn(event: usize),
     /// Whether the main thread was sent a notice to join idle worker `key`.
     pub retire: extern "C" fn(key: usize) -> bool,
     /// Thread creation failed (upstream's `std::system_error` notice).
@@ -52,25 +54,14 @@ fn config(cpu: usize, core: usize, workers: usize, wait: f64, idle: f64) -> Conf
     }
 }
 
-/// Threads to create (upstream d513884e0): queued tasks beyond the idle workers,
-/// or one once the oldest task waited past the threshold, capped at free slots.
-fn expand(
-    idle: usize,
-    queued: usize,
-    threads: usize,
-    workers: usize,
-    threshold: f64,
-    age: f64,
-) -> usize {
-    if threads >= workers || queued == 0 {
-        return 0;
-    }
-    let wanted = if queued > idle {
+/// Workers needed beyond the idle threads, or one if the oldest task waited
+/// past the threshold (upstream d513884e0).
+fn demand(idle: usize, queued: usize, threshold: f64, age: f64) -> usize {
+    if queued > idle {
         queued - idle
     } else {
-        usize::from(threshold > 0.0 && age > threshold)
-    };
-    wanted.min(workers - threads)
+        usize::from(queued != 0 && threshold > 0.0 && age > threshold)
+    }
 }
 
 /// Non-core workers wait at least one microsecond before retiring.
@@ -149,12 +140,16 @@ impl Pool {
     }
 
     fn shutdown(&self) {
-        {
+        let pending = {
             let mut state = lock(&self.state);
             if !state.running {
                 return;
             }
             state.running = false;
+            std::mem::take(&mut state.queue)
+        };
+        for (event, _) in pending {
+            (self.hooks.discard)(event);
         }
         self.ready.notify_all();
         let threads = std::mem::take(&mut lock(&self.threads).handles);
@@ -192,19 +187,21 @@ impl Pool {
     }
 
     fn schedule(&'static self, state: &State) {
-        let mut threads = lock(&self.threads);
         let age = state
             .queue
             .front()
             .map_or(0.0, |(_, queued)| queued.elapsed().as_secs_f64());
-        let n = expand(
+        let wanted = demand(
             self.waiting.load(Ordering::SeqCst),
             state.queue.len(),
-            threads.handles.len(),
-            self.config.workers,
             self.config.wait,
             age,
         );
+        if wanted == 0 {
+            return;
+        }
+        let mut threads = lock(&self.threads);
+        let n = wanted.min(self.config.workers.saturating_sub(threads.handles.len()));
         threads.activity.scale_ups += usize::from(n > 0);
         drop(threads);
         for _ in 0..n {
@@ -223,6 +220,19 @@ impl Pool {
             self.schedule(&state);
         }
         self.ready.notify_one();
+    }
+
+    /// Withdraw this reactor's queued tokens before waiting for its running jobs.
+    pub(crate) fn discard_pending(&self, tokens: &[usize]) {
+        let mut state = lock(&self.state);
+        state.queue.retain(|(token, _)| {
+            if tokens.contains(token) {
+                (self.hooks.discard)(*token);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn work(&self, core: bool, key: usize) {
@@ -259,10 +269,10 @@ impl Pool {
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
-                if !(self.hooks.retire)(key) {
-                    self.closing.store(0, Ordering::Release);
+                if (self.hooks.retire)(key) {
+                    break;
                 }
-                break;
+                self.closing.store(0, Ordering::Release);
             }
             self.waiting.fetch_add(1, Ordering::SeqCst);
         }
@@ -467,7 +477,8 @@ mod tests {
                                     }
                                 }
                                 assert_eq!(
-                                    expand(idle, queued, threads, workers, threshold, age),
+                                    demand(idle, queued, threshold, age)
+                                        .min(workers.saturating_sub(threads)),
                                     expected
                                 );
                             }
@@ -490,6 +501,7 @@ mod tests {
     static RETIRED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn nothing() {}
+    extern "C" fn discard_test(_event: usize) {}
     extern "C" fn execute(_event: usize) {
         if SLOW.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
@@ -500,10 +512,11 @@ mod tests {
         lock(&RETIRED).push(key);
         true
     }
-    const HOOKS: PoolHooks = PoolHooks {
+    pub(super) const HOOKS: PoolHooks = PoolHooks {
         thread_init: nothing,
         thread_clean: nothing,
         execute,
+        discard: discard_test,
         retire,
         spawn_failed: nothing,
     };
@@ -762,3 +775,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/modules/ossupport/pool_shutdown.rs"]
+mod shutdown_tests;

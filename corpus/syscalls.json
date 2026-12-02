@@ -4,5 +4,13 @@
   {"engine": "cargo", "project": "11-buffer-lifecycle", "signature": "sendto(0) = ECONNRESET",
    "reason": "#2744: the Cargo build drops EPOLLIN while output is queued and finds the peer's reset on send"},
   {"engine": "cargo", "project": "11-buffer-lifecycle", "signature": "sendfile() = ECONNRESET",
-   "reason": "#2744: the Cargo build drops EPOLLIN while output is queued and finds the peer's reset on sendfile"}
+   "reason": "#2744: the Cargo build drops EPOLLIN while output is queued and finds the peer's reset on sendfile"},
+  {"engine": "cargo", "project": "12-hyperf-skeleton", "signature": "dup() = ok",
+   "reason": "#5975: each AIO completion endpoint owns a duplicate of the reactor's write descriptor while its workers are active"},
+  {"engine": "cargo", "project": "12-hyperf-skeleton", "signature": "ioctl(FIONBIO, [[]0]) = ok",
+   "reason": "#5975: the AIO endpoint sets its UnixStream writer to blocking mode so a full completion pipe waits for its reader"},
+  {"engine": "cargo", "project": "12-hyperf-skeleton", "signature": "sendto(MSG_NOSIGNAL) = ok",
+   "reason": "#5975: UnixStream writes completion tokens with MSG_NOSIGNAL so a closed reader reports EPIPE to the worker"},
+  {"engine": "cargo", "project": "12-hyperf-skeleton", "signature": "shutdown(SHUT_RDWR) = ok",
+   "reason": "#5975: reactor teardown shuts down its AIO endpoint to wake blocked writers before joining outstanding work"}
 ]

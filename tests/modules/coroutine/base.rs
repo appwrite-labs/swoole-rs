@@ -685,7 +685,7 @@ fn undefined_behavior() {
 
         _ = swoole_event_init(0);
         let ret = dispatch(&event);
-        assert!(!ret.is_null());
+        assert!(ret.is_some());
         let _ = swoole_fork(0);
     });
     assert_eq!(1, wexitstatus(status));
