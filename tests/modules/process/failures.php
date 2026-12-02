@@ -62,6 +62,34 @@ case 'listen':
     }
     break;
 
+case 'worker-stop':
+case 'message-worker-stop':
+    $starts = new Swoole\Atomic();
+    $firstPid = new Swoole\Atomic();
+    $stoppedPid = new Swoole\Atomic();
+    $pool = new Swoole\Process\Pool(1, SWOOLE_IPC_UNIXSOCK);
+    $pool->set(['enable_message_bus' => $argv[1] === 'message-worker-stop']);
+    $pool->on('WorkerStart', static function ($pool) use ($starts, $firstPid) {
+        if ($starts->add() === 1) {
+            $firstPid->set(getmypid());
+            putenv('SWR_TEST_STOP_BEFORE_POLL=1');
+        } else {
+            check(getmypid() !== $firstPid->get(), 'worker must restart with a new pid');
+            $pool->shutdown();
+        }
+    });
+    $pool->on('WorkerStop', static function () use ($stoppedPid, $firstPid) {
+        if (getmypid() === $firstPid->get()) {
+            $stoppedPid->set(getmypid());
+        }
+    });
+    $pool->on('Message', static function () { throw new RuntimeException('unexpected message'); });
+    $pool->start();
+    check($starts->get() === 2, 'pool must reap and restart the stopped worker once');
+    check($stoppedPid->get() === $firstPid->get(), 'first worker must finish its stop callback');
+    check(!posix_kill($firstPid->get(), 0), 'first worker must have been reaped');
+    break;
+
 case 'flags':
     $path = tempnam(sys_get_temp_dir(), 'swr-flags-');
     unlink($path);

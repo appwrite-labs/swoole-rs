@@ -11,6 +11,8 @@ use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_long};
 use process::worker_record::Worker as Record;
 use process::worker_record::WorkerType;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::process;
@@ -27,8 +29,8 @@ use process::methods::{
 };
 use process::pool::{PoolCall, Warning};
 use process::process_pool::{
-    Callback, CallbackError, CallbackResult, Hooks, MainLoopFn, Op, PipeError, PoolNative, PoolRef,
-    Protocol, RecvData, pool_run_main,
+    Callback, CallbackError, CallbackResult, Hooks, IpcMode, MainLoopFn, Op, PipeError, PoolNative,
+    PoolRef, Protocol, RecvData, pool_run_main,
 };
 use process::task_file::Packed;
 use process::worker_record::{WorkerRecord, swr_v1_worker_init, swr_v1_worker_shutdown};
@@ -40,7 +42,7 @@ use swoole_rs_corebase::memory::members::pool as mem_pool;
 use swoole_rs_corebase::reactor::event_api::{
     event_write, set_handlers, swoole_event_is_available,
 };
-use swoole_rs_corebase::reactor::{Event, Heap, Running, Socket, SocketFields};
+use swoole_rs_corebase::reactor::{Event, Heap, IoError, Running, Socket, SocketFields};
 use swoole_rs_corebase::timer::{
     swoole_timer_create, swoole_timer_free, swoole_timer_get_next_msec, swoole_timer_is_available,
     swoole_timer_select,
@@ -65,7 +67,7 @@ fn fd(socket: Option<Heap<'_>>) -> c_int {
     socket.map_or(-1, |socket| socket.fd())
 }
 
-use swoole_rs_corebase::sys::errno;
+use swoole_rs_corebase::sys::{self, errno};
 
 fn exit_status(exited: u64) -> ExitStatus {
     ExitStatus::new((exited & 0xffff_ffff) as c_int, (exited >> 32) as c_int)
@@ -287,7 +289,30 @@ fn recv_message(_: Running<'_>, event: &mut Event) -> bool {
 
 /// `ProcessPool::run_with_*_protocol` and `run_async`: the worker loop.
 fn run_loop(pool: PoolRef<'_>, worker: Record<'_>, protocol: Option<Protocol>) -> CallbackResult {
-    match pool_run_main(&NATIVE, pool, worker, protocol) {
+    // A stop between the running check and poll must leave a readable event.
+    // Only standalone synchronous pipe workers use this shutdown notification.
+    let result = if protocol.is_some()
+        && pool.ipc_mode() == IpcMode::UnixSock
+        && crate::shared::pool_server(pool).is_none()
+    {
+        let (reader, writer) = UnixStream::pair().map_err(|_| {
+            log::sys_warning(
+                c"ProcessPool::run",
+                format_args!("failed to create worker wakeup pair"),
+            );
+            CallbackError::Failed
+        })?;
+        let native = Native {
+            stop_reader: reader.as_raw_fd(),
+        };
+        let previous = STOP_WRITER.replace(Some((std::process::id(), writer.as_raw_fd())));
+        let result = pool_run_main(&native, pool, worker, protocol);
+        STOP_WRITER.set(previous);
+        result
+    } else {
+        pool_run_main(&NATIVE, pool, worker, protocol)
+    };
+    match result {
         Ok(false) => Err(CallbackError::Failed),
         Ok(true) => Ok(()),
         Err(_) => {
@@ -369,6 +394,11 @@ fn worker_ops(pool: Pool<'_>, worker: Record<'_>, op: Op, arg: u64) -> bool {
         }
         Op::WorkerShutdown => {
             swr_v1_worker_shutdown(worker);
+            if let Some((pid, fd)) = STOP_WRITER.get()
+                && pid == std::process::id()
+            {
+                _ = sys::shutdown(fd, libc::SHUT_WR);
+            }
         }
         Op::RemovePipe => {
             // arg: only when the pipe is still in the reactor.
@@ -462,9 +492,39 @@ fn loop_origin(pool: Pool<'_>) -> &'static CStr {
 }
 
 /// The objects and callbacks every `ProcessPool` method `corebase::process` defines runs over.
-struct Native;
+struct Native {
+    stop_reader: c_int,
+}
 
-static NATIVE: Native = Native;
+thread_local! {
+    // A child forked by a PHP callback must not wake its parent’s loop.
+    static STOP_WRITER: Cell<Option<(u32, c_int)>> = const { Cell::new(None) };
+}
+
+static NATIVE: Native = Native { stop_reader: -1 };
+
+impl Native {
+    fn wait_pipe(&self, pipe: Socket<'_>) -> bool {
+        let timeout = swoole_timer_get_next_msec().c_cast::<c_int>();
+        if self.stop_reader < 0 {
+            return pipe.wait_event(timeout, Events::READ);
+        }
+        let mut fds = [pipe.fd(), self.stop_reader].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let error = match sys::poll(&mut fds, timeout) {
+            Ok(0) => IoError::TimedOut,
+            Ok(_) if fds[1].revents != 0 => IoError::Failed(libc::EINTR),
+            Ok(_) => return true,
+            Err(error) => IoError::Failed(error.raw_os_error().unwrap_or(libc::EIO)),
+        };
+        log::set_last_error(error.last_error());
+        sys::set_errno(error.errno());
+        false
+    }
+}
 
 impl PoolNative for Native {
     fn alloc_workers(&self, count: u32) -> *mut WorkerRecord {
@@ -640,22 +700,41 @@ impl PoolNative for Native {
             let Some(pipe) = c.worker().and_then(|worker| worker_pipe(worker, false)) else {
                 return -1;
             };
-            let next = swoole_timer_get_next_msec();
-            let timeout = next.c_cast::<f64>() / 1000.0;
-            pipe.edit(|pipe| {
-                pipe.set_timeout(timeout, swoole_rs_corebase::reactor::TimeoutKind::READ);
-            });
-            upstream::read_sync(*pipe, c.connection_buffer().1).map_or(-1, usize::cast_signed)
+            let buffer = c.connection_buffer().1;
+            if self.stop_reader < 0 {
+                let timeout = swoole_timer_get_next_msec().c_cast::<f64>() / 1000.0;
+                pipe.edit(|pipe| {
+                    pipe.set_timeout(timeout, swoole_rs_corebase::reactor::TimeoutKind::READ);
+                });
+                return upstream::read_sync(*pipe, buffer).map_or(-1, usize::cast_signed);
+            }
+            let fd = pipe.fd();
+            let recv = |buffer: &mut [u8]| sys::recv(fd, buffer, libc::MSG_DONTWAIT);
+            match recv(buffer) {
+                None if errno() == libc::EAGAIN => {
+                    if !self.wait_pipe(*pipe) {
+                        return -1;
+                    }
+                    recv(buffer)
+                }
+                received => received,
+            }
+            .map_or_else(
+                || {
+                    log::set_last_error(errno());
+                    -1
+                },
+                usize::cast_signed,
+            )
         });
     }
 
     fn pipe_wait(&self, c: &mut PoolCall) {
         io(c, |c| {
-            let next = swoole_timer_get_next_msec();
             let ready = c
                 .worker()
                 .and_then(|worker| worker_pipe(worker, false))
-                .is_some_and(|pipe| pipe.wait_event(next.c_cast::<c_int>(), Events::READ));
+                .is_some_and(|pipe| self.wait_pipe(*pipe));
             if ready { 0 } else { -1 }
         });
     }

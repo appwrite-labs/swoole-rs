@@ -51,6 +51,7 @@ fn query_and_feedback_require_ready_current_sessions() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "descriptor reuse requires an isolated subprocess")]
 fn copied_info_and_stale_queries_survive_descriptor_reuse() {
     // Isolate the fd table from other test threads so an unrelated accept cannot
     // take the descriptor between its deferred close and this test's accept.
@@ -187,12 +188,15 @@ fn concurrent_close_and_reuse_never_mix_client_info_generations() {
             scope.spawn(move || {
                 start.wait();
                 for _ in 0..10_000 {
+                    if let Some((id, listener)) = reader.view().iterated(2) {
+                        assert_eq!(id, i64::from(listener));
+                    }
                     for id in [1, 2] {
                         if let Some(info) = reader.view().client_info(id) {
                             assert_eq!(i64::from(info.uid), id);
                             assert_eq!(info.connect_time, f64::from(u32::try_from(id).unwrap()));
                             assert_eq!(info.socket_fd, 2);
-                            assert_eq!(info.server_fd, 0);
+                            assert_eq!(i64::from(info.server_fd), id);
                         }
                     }
                 }
@@ -211,6 +215,7 @@ fn concurrent_close_and_reuse_never_mix_client_info_generations() {
             conn.clear();
             conn.set_session_id(i64::from(id));
             conn.set_uid(id);
+            conn.set_server_fd(i32::try_from(id).unwrap());
             conn.set_fd(2);
             conn.set_connect_time(f64::from(id));
             conn.active().store(true, Release);

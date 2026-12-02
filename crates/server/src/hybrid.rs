@@ -424,7 +424,8 @@ pub(crate) mod tests {
             if REAL_PROCESS_SEND.get() {
                 return crate::process_factory::native::send(serv, to, send);
             }
-            hear(Call::Process(to, send.info().fd, send.info().kind)) && !FAIL_PROCESS_SEND.get()
+            hear(Call::Process(to, send.info().fd, send.info().kind))
+                && !FAIL_PROCESS_SEND.replace(false)
         }
 
         fn step(&self, serv: Server<'_>, step: Step) -> bool {

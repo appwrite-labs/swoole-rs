@@ -487,10 +487,8 @@ impl<'a> Server<'a> {
     #[must_use]
     pub fn heartbeat(self, now: f64, close: bool) -> Vec<c_long> {
         let mut expired = Vec::new();
-        let bounds = self.fd_bounds();
-        let mut fd = bounds.min_fd();
-        while fd <= bounds.max_fd() {
-            if let Some(conn) = self.iterated(fd) {
+        for fd in self.state().connection_fds().into_iter().flatten() {
+            if let Some(conn) = self.state().connection(c_long::from(fd), Lookup::Iterated) {
                 let guard = conn.hold_slot();
                 let session_id = conn.session_id();
                 let idle = conn.current_session(session_id)
@@ -505,7 +503,6 @@ impl<'a> Server<'a> {
                     expired.push(session_id);
                 }
             }
-            fd += 1;
         }
         expired
     }
@@ -544,10 +541,46 @@ impl<'a> Server<'a> {
         self.state().session(id)
     }
 
-    /// `Server::get_connection_for_iterator(fd)`.
+    /// Copy the session and listener from the same active, ready generation.
     #[must_use]
-    pub fn iterated(self, fd: c_int) -> Option<Connection<'a>> {
-        self.state().connection(c_long::from(fd), Lookup::Iterated)
+    pub fn iterated(self, fd: c_int) -> Option<(c_long, c_int)> {
+        let conn = self
+            .state()
+            .connection(c_long::from(fd), Lookup::Iterated)?;
+        let _guard = conn.hold_slot();
+        let id = conn.session_id();
+        (id > 0
+            && conn.current_session(id)
+            && !conn.close_requested()
+            && (!conn.ssl() || conn.ssl_ready()))
+        .then(|| (id, conn.server_fd()))
+    }
+
+    /// Sessions following the requested cursor within one descriptor bounds snapshot.
+    #[must_use]
+    pub fn client_list(self, cursor: c_long, mut count: c_long) -> Option<Vec<c_long>> {
+        let bounds = self.state().connection_fds()?;
+        let start = if cursor == 0 {
+            *bounds.start()
+        } else {
+            let conn = self.verified(cursor)?;
+            let _guard = conn.hold_slot();
+            if !conn.current_session(cursor) || (conn.ssl() && !conn.ssl_ready()) {
+                return None;
+            }
+            conn.fd()
+        };
+        let mut sessions = Vec::new();
+        for fd in (start..=*bounds.end()).skip(1) {
+            if let Some((id, _)) = self.iterated(fd) {
+                sessions.push(id);
+                count = count.saturating_sub(1);
+            }
+            if count <= 0 {
+                break;
+            }
+        }
+        Some(sessions)
     }
 
     /// `Server::get_connection(fd)`.

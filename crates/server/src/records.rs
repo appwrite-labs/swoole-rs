@@ -82,13 +82,14 @@ pub struct ConnectionRecord {
     connect_callback: AtomicI64,
     /// One-based index in the owning reactor's pending close list.
     close_wait_index: Cell<usize>,
+    close_worker_claimed: Cell<bool>,
     pub session_id: AtomicI64,
     pub ssl: AtomicBool,
     pub ssl_ready: AtomicBool,
     pub overflow: Cell<bool>,
     pub high_watermark: Cell<bool>,
     pub http_upgrade: Cell<bool>,
-    pub http2_stream: Cell<bool>,
+    pub http2_stream: AtomicBool,
     pub websocket_compression: Cell<bool>,
     pub close_actively: AtomicBool,
     pub close_queued: Cell<bool>,
@@ -102,6 +103,7 @@ pub struct ConnectionRecord {
     pub close_errno: AtomicU16,
     /// Explicit receive pause, independent of the queued-byte throttle timer.
     recv_paused: Cell<bool>,
+    recv_shutdown: Cell<bool>,
     pub recv_queued_bytes: AtomicU32,
     /// What the connection's workers hold for it (its HTTP/2 streams, their header
     /// and body state), charged by the worker that holds them and refunded as they
@@ -251,16 +253,18 @@ impl ConnectionRecord {
             &self.overflow,
             &self.high_watermark,
             &self.http_upgrade,
-            &self.http2_stream,
             &self.websocket_compression,
             &self.close_queued,
             &self.close_reset,
             &self.recv_paused,
+            &self.recv_shutdown,
+            &self.close_worker_claimed,
             &self.close_notify,
         ] {
             flag.set(false);
         }
         for flag in [
+            &self.http2_stream,
             &self.ssl,
             &self.ssl_ready,
             &self.closing,
@@ -566,13 +570,18 @@ impl Drop for SlotGuard<'_> {
 
 impl<'a> Connection<'a> {
     /// Hold only across native metadata access, never across callbacks, IPC or transport cleanup.
+    #[inline]
     pub(crate) fn hold_slot(self) -> SlotGuard<'a> {
         let lock = self.lock();
-        swoole_rs_corebase::utilities::swr_v1_utils_spinlock(
-            Some(lock),
-            u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()),
-            1024,
-        );
+        // Most owner operations find no concurrent query. Only contention needs
+        // the CPU-dependent spin/backoff policy; both paths acquire the same lock.
+        if lock.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+            swoole_rs_corebase::utilities::swr_v1_utils_spinlock(
+                Some(lock),
+                u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()),
+                1024,
+            );
+        }
         SlotGuard(lock)
     }
 
@@ -625,7 +634,7 @@ impl<'a> Connection<'a> {
     field!(overflow, set_overflow: bool);
     field!(high_watermark, set_high_watermark: bool);
     field!(http_upgrade, set_http_upgrade: bool);
-    field!(http2_stream, set_http2_stream: bool);
+    field!(atomic http2_stream, set_http2_stream: bool, Relaxed, Relaxed);
     field!(websocket_compression, set_websocket_compression: bool);
     field!(atomic close_actively, set_close_actively: bool, Relaxed, Relaxed);
     field!(close_queued, set_close_queued: bool);
@@ -633,6 +642,8 @@ impl<'a> Connection<'a> {
     field!(close_reset, set_close_reset: bool);
     field!(atomic peer_closed, set_peer_closed: bool, Relaxed, Relaxed);
     field!(recv_paused, set_recv_paused: bool);
+    field!(recv_shutdown, set_recv_shutdown: bool);
+    field!(@[pub(crate)] close_worker_claimed = close_worker_claimed, set_close_worker_claimed: bool);
     field!(atomic protect, set_protect: bool, Relaxed, Relaxed);
     field!(close_notify, set_close_notify: bool);
     field!(atomic close_force, set_close_force: bool, Relaxed, Relaxed);
@@ -763,6 +774,20 @@ impl<'a> Connection<'a> {
     /// connection, if any.
     pub fn free_client_cert(self) {
         self.client_cert(Option::take);
+    }
+
+    /// A late CLOSE has only its retired session id; never remove a replacement's certificate.
+    pub(crate) fn free_retired_client_cert(session_id: libc::c_long) {
+        CLIENT_CERTS.with(|cell| {
+            cell.with_taken(|held| {
+                for slot in held {
+                    if slot.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                        *slot = None;
+                        break;
+                    }
+                }
+            });
+        });
     }
 
     /// `f` over the certificate slot this worker keeps for the connection's fd, which

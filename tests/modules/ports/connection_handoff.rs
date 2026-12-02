@@ -648,7 +648,8 @@ fn close_command_retry_cannot_reenable_connect_delivery() {
         conn.session_id(),
         crate::factory::CLOSE_ACTIVELY
     ));
-    assert_eq!(conn.closed().load(Relaxed), 0);
+    assert!(!conn.close_worker_claimed());
+    assert!(conn.close_requested());
     assert!(
         conn.connect_callback_claimed(),
         "close permanently stopped connect delivery"

@@ -653,7 +653,8 @@ mod tests {
                     websocket_status.code(),
                     core::sync::atomic::Ordering::Relaxed,
                 );
-                conn.http2_stream.set(http2_stream);
+                conn.http2_stream
+                    .store(http2_stream, core::sync::atomic::Ordering::Relaxed);
                 conn.info.get_mut().kind = 1;
                 let expected = pinned(websocket_status, http2_stream);
                 let mut calls = (0, 0);

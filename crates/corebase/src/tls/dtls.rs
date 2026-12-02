@@ -555,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "the empty datagram requires a UDP socket")]
     fn empty_and_would_block_reads_queue_no_datagram() {
         use std::os::fd::AsRawFd;
         let owner = Owner::new();

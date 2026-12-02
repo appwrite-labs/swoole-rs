@@ -23,6 +23,10 @@ use swoole_rs_corebase::reactor::{
 use swoole_rs_corebase::timer::Held;
 use swoole_rs_corebase::{CellExt, DataHead, ServerEvent, log, sys};
 
+#[cfg(test)]
+#[path = "../../../tests/modules/ports/task_result_close.rs"]
+mod close_tests;
+
 /// `SW_FD_TASK_RESULT`.
 const FD_TASK_RESULT: c_int = FdType::SW_FD_TASK_RESULT as c_int;
 /// `sizeof(EventData)`.
@@ -299,7 +303,13 @@ impl Channel {
             self.queued_bytes -= discard_queue(forwarder.unsent());
         }
         if let Some((socket, path, _)) = self.receiver.take() {
-            socket.into_box().close_and_free();
+            if socket.socket().read(SocketFields::is_registered) {
+                _ = swoole_rs_corebase::reactor::event_api::event_del(socket.socket());
+            }
+            socket.socket().edit(SocketFields::close_descriptor);
+            if let Err(socket) = swoole_rs_corebase::reactor::defer_free(socket) {
+                socket.into_box().close_and_free();
+            }
             _ = std::fs::remove_file(path);
         }
     }

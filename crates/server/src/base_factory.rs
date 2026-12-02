@@ -4,7 +4,6 @@
 use crate::callbacks::{CallbackKind, EventSlot, ReceiveSlot};
 use crate::factory::{CLOSE_ACTIVELY, CLOSE_RESET};
 use crate::hybrid::hybrid;
-use crate::reactor_handle::Reactor;
 use crate::records::Lookup;
 use crate::table::Table;
 use crate::view;
@@ -13,11 +12,10 @@ use core::sync::atomic::Ordering;
 use swoole_rs_corebase::DataHead;
 use swoole_rs_corebase::ServerEvent;
 use swoole_rs_corebase::constants::EventDataFlag;
-use swoole_rs_corebase::log::LogLevel::{SW_LOG_NOTICE as LOG_NOTICE, SW_LOG_TRACE as LOG_TRACE};
+use swoole_rs_corebase::log::LogLevel::SW_LOG_TRACE as LOG_TRACE;
 use swoole_rs_corebase::process::methods::swoole_get_worker_id;
 use swoole_rs_corebase::process::worker_globals::{with_current, with_globals};
 use swoole_rs_corebase::process::worker_record::{Worker, WorkerStatus};
-use swoole_rs_corebase::reactor::SocketFields;
 use swoole_rs_corebase::{CCast, log};
 
 /// `swoole::SendData`, and the `swoole::RecvData` a receive callback reads (the same
@@ -167,23 +165,6 @@ fn close_event(c: crate::Connection<'_>, fd: c_long) -> DataHead {
         server_fd: low16(c.server_fd()),
         ..DataHead::default()
     }
-}
-
-/// `ProcessFactory`'s onClose for session `fd`: `call` runs with the close event
-/// while the connection `conn` gives is marked closing. onClose reaches the same
-/// record by session (`exist()`, `getClientInfo()`, `close()`), so `conn` is asked
-/// again after it rather than a reference held across it.
-pub(crate) fn on_close<'a>(
-    conn: impl Fn() -> Option<crate::Connection<'a>>,
-    fd: c_long,
-    call: impl FnOnce(&mut DataHead),
-) -> Option<()> {
-    let c = conn()?;
-    let mut info = close_event(c, fd);
-    c.set_closing(true);
-    call(&mut info);
-    conn()?.set_closing(false);
-    Some(())
 }
 
 /// `Server::create_base_factory`: one reactor per worker, this process's connection
@@ -434,10 +415,11 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
         );
         return false;
     };
-    if owner != worker {
+    if serv.config().mode_ != crate::Mode::Process && owner != worker {
         let send = SendData::empty(DataHead {
             fd: id,
             kind: ServerEvent::CloseForward.code(),
+            ext_flags: low16(flags),
             // `int16_t` from `swoole_get_worker_id()`.
             reactor_id: i16::from_ne_bytes(
                 u16::try_from(worker & 0xffff)
@@ -448,64 +430,83 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
         });
         return forward(serv, &send);
     }
-    // The handle reads and writes one field at a time through the table's own
-    // pointer, so onClose, which reaches the record by session, leaves it valid.
-    let Some(c) = state.connection(id, Lookup::Verified) else {
+    let Some(conn) = serv.verified(id) else {
         log::set_last_error(SESSION_NOT_EXIST);
         return false;
     };
-    if flags & CLOSE_RESET != 0 {
-        c.set_close_reset(true);
-    }
-    if flags & CLOSE_ACTIVELY != 0 {
-        c.set_close_actively(true);
-    }
-    if c.closing() {
-        log::error_log(
-            LOG_NOTICE,
-            SESSION_CLOSING,
-            c"BaseFactory::end",
-            format_args!("session#{id} is closing"),
-        );
+    let mut close = SendData::empty(DataHead {
+        fd: id,
+        kind: ServerEvent::Close.code(),
+        ext_flags: low16(flags & (CLOSE_RESET | crate::factory::CLOSE_ABORT)),
+        ..DataHead::default()
+    });
+    let guard = conn.hold_slot();
+    if !conn.current_session(id) {
+        log::set_last_error(SESSION_NOT_EXIST);
         return false;
     }
-    if !c.close_force() && !c.close_reset() && c.closed().load(Ordering::Relaxed) != 0 {
-        log::error_log(
-            LOG_TRACE,
-            SESSION_CLOSED,
-            c"BaseFactory::end",
-            format_args!("session#{id} is closed"),
-        );
-        return false;
-    }
-    c.set_closing(true);
-    c.prevent_connect(id);
-    // `if_do_close_callback`: once, by whoever sets `closed`.
-    let on_close = state.callbacks.slot(CallbackKind::Close);
-    if on_close.is_set()
-        && c.closed()
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    {
-        let info = close_event(c, id);
-        state.callbacks.event(EventSlot::Close, serv, &info);
-    }
-    c.set_closing(false);
-    c.set_close_errno(0);
-    let Some(socket) = c.socket() else {
-        log::warning(
-            c"BaseFactory::end",
-            format_args!("session#{id}->socket is nullptr"),
-        );
-        return false;
+    conn.prevent_connect(id);
+    let claimed = !conn.close_worker_claimed();
+    let call_close = claimed
+        && conn.closed().load(Ordering::Relaxed) == 0
+        && state.callbacks.slot(CallbackKind::Close).is_set();
+    let duplicate_error = if conn.closing() {
+        SESSION_CLOSING
+    } else {
+        SESSION_CLOSED
     };
-    let now = c.close_reset() || c.peer_closed() || c.close_force();
-    let empty = socket.read(SocketFields::output_drained);
-    let reactor = Reactor::thread();
-    if empty || now {
-        return crate::conn_io::close_connection(serv, reactor, Some(socket));
+    let info = if claimed {
+        conn.set_close_worker_claimed(true);
+        conn.close_callback_pid()
+            .store(std::process::id().cast_signed(), Ordering::Release);
+        if flags & CLOSE_ACTIVELY != 0 {
+            conn.set_close_actively(true);
+        }
+        conn.closed().store(1, Ordering::Release);
+        conn.set_closing(call_close);
+        conn.free_client_cert();
+        Some(close_event(conn, id))
+    } else {
+        None
+    };
+    drop(guard);
+    if !claimed && flags & (CLOSE_RESET | crate::factory::CLOSE_ABORT) == 0 {
+        log::set_last_error(duplicate_error);
+        return false;
     }
-    crate::send::queue_close(reactor, c, socket)
+    if call_close && let Some(info) = info {
+        state.callbacks.event(EventSlot::Close, serv, &info);
+        if swoole_rs_corebase::process::pool::bailout_pending() {
+            close.info.ext_flags |= low16(crate::factory::CLOSE_ABORT);
+        }
+    }
+    let Some(conn) = serv.verified(id) else {
+        return true;
+    };
+    if call_close {
+        let _guard_slot = conn.hold_slot();
+        if !conn.current_session(id) {
+            return true;
+        }
+        conn.set_closing(false);
+    }
+    let sent = if serv.config().mode_ == crate::Mode::Process {
+        crate::process_factory::finish(serv, &close)
+    } else {
+        conn.socket()
+            .is_some_and(|sock| crate::send::close_on_owner(serv, conn, sock, close.info.ext_flags))
+    };
+    if !sent
+        && claimed
+        && let Some(conn) = serv.verified(id)
+    {
+        let _guard_slot = conn.hold_slot();
+        if conn.current_session(id) {
+            conn.set_close_worker_claimed(false);
+            conn.close_callback_pid().store(0, Ordering::Release);
+        }
+    }
+    sent
 }
 
 /// `BaseFactory::finish`: send here, or forward data and files to the session's worker.
@@ -754,7 +755,8 @@ mod tests {
 
     #[test]
     fn end_forwards_foreign_sessions() {
-        let (live, _clients) = accepted();
+        let (mut live, _clients) = accepted();
+        live.config_mut().mode_ = crate::Mode::Base;
         let (serv, conn) = (live.server(), session(&live, 1));
         live.state().session(1).unwrap().set_reactor_bits(1);
         assert!(end(serv, 1, CLOSE_ACTIVELY), "forwarded");
@@ -768,7 +770,8 @@ mod tests {
 
     #[test]
     fn end_closes_once_with_the_callback() {
-        let (live, _clients) = accepted();
+        let (mut live, _clients) = accepted();
+        live.config_mut().mode_ = crate::Mode::Base;
         let serv = live.server();
         live.state().callbacks.set(Callback::Close(closing));
         let one = session(&live, 1);
@@ -780,6 +783,7 @@ mod tests {
         // Closed but not yet released: a second close stops unless forced or reset.
         let two = session(&live, 2);
         two.closed().store(1, Ordering::Relaxed);
+        two.set_close_worker_claimed(true);
         assert!(!end(serv, 2, 0), "already closed");
         assert!(end(serv, 2, CLOSE_RESET), "reset closes now");
         assert!(closed(two));
@@ -789,7 +793,8 @@ mod tests {
 
     #[test]
     fn end_queues_the_close_behind_output() {
-        let (live, _clients) = accepted();
+        let (mut live, _clients) = accepted();
+        live.config_mut().mode_ = crate::Mode::Base;
         let (serv, conn) = (live.server(), session(&live, 1));
         queue(conn, b"kept");
         assert!(end(serv, 1, 0));
@@ -832,16 +837,18 @@ mod tests {
     #[test]
     fn on_close_reaches_the_record_by_session() {
         let (live, _clients) = accepted();
-        let (state, conn) = (live.state(), session(&live, 1));
-        conn.set_close_actively(true);
-        let mut seen = None;
-        let call = |info: &mut DataHead| {
-            let c = state.connection(1, Lookup::BySession).unwrap();
-            seen = Some((info.fd, info.reactor_id, c.closing()));
-            c.set_close_errno(104);
-        };
-        on_close(|| state.connection(1, Lookup::Verified), 1, call).unwrap();
-        assert_eq!(seen, Some((1, -1, true)), "closing during onClose");
+        let conn = session(&live, 1);
+        thread_local! {
+            static SEEN: core::cell::Cell<Option<(i64, i16, bool)>> = const { core::cell::Cell::new(None) };
+        }
+        live.server()
+            .set_callback(crate::callbacks::Callback::Close(|serv, info| {
+                let conn = serv.by_session(1).unwrap();
+                SEEN.set(Some((info.fd, info.reactor_id, conn.closing())));
+                conn.set_close_errno(104);
+            }));
+        assert!(end(live.server(), 1, CLOSE_ACTIVELY));
+        assert_eq!(SEEN.get(), Some((1, -1, true)), "closing during onClose");
         assert_eq!((conn.closing(), conn.close_errno()), (false, 104));
     }
 }

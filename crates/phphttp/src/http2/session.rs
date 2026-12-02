@@ -80,20 +80,44 @@ fn nested_arrays(pair: &[u8], max: usize) -> usize {
 /// credit counts as held: the budget sees at most this much more than allocated.
 const CHARGE_BLOCK: usize = 4096;
 
-/// A server connection's memory budget, which its worker charges for the HTTP/2
-/// state it holds (#5704): the server, the session the connection was, and its
-/// port's budget. A coroutine socket's session has none. The connection is looked
-/// up for each charge and refund, and only while the server is running: a stream or
-/// session that goes after the server's end touches nothing.
-#[derive(Clone, Copy)]
+/// A connection's memory budget, which the HTTP/2 state it holds is charged to
+/// (#5704): a server connection's, or a standalone coroutine socket's (#6022).
+#[derive(Clone)]
 pub(crate) struct Budgeted {
-    server: swoole_rs_server::view::Server<'static>,
-    fd: core::ffi::c_int,
-    session: i64,
+    account: Account,
     budget: swoole_rs_corebase::buffer::Budget,
 }
 
+/// Where a [`Budgeted`] connection's charges are held.
+#[derive(Clone)]
+enum Account {
+    /// A server connection, which its worker charges: the server, the connection's fd
+    /// and the session it was. The connection is looked up for each charge and
+    /// refund, and only while the server is running: a stream or session that goes
+    /// after the server's end touches nothing.
+    Server {
+        server: swoole_rs_server::view::Server<'static>,
+        fd: core::ffi::c_int,
+        session: i64,
+    },
+    /// A `Swoole\Coroutine\Http\Server` connection, socket `fd`: no server record
+    /// holds its charges, so its session and streams share this count.
+    Socket { fd: i64, held: Rc<Cell<usize>> },
+}
+
 impl Budgeted {
+    /// A standalone coroutine connection's budget of `limit` bytes, which its
+    /// session and streams share (`connection_max_memory`).
+    pub(crate) fn socket(fd: i64, budget: swoole_rs_corebase::buffer::Budget) -> Self {
+        Self {
+            account: Account::Socket {
+                fd,
+                held: Rc::default(),
+            },
+            budget,
+        }
+    }
+
     /// The budget of the connection a server context answers, from its own port.
     pub(crate) fn of(mut ctx: Ctx<'_>) -> Option<Self> {
         let state = ctx.state();
@@ -104,51 +128,83 @@ impl Budgeted {
         let conn = server.verified(state.fd)?;
         let budget = server.port_of_server_fd(conn.server_fd())?.budget();
         Some(Self {
-            server,
-            fd: conn.fd(),
-            session: state.fd,
+            account: Account::Server {
+                server,
+                fd: conn.fd(),
+                session: state.fd,
+            },
             budget,
         })
     }
 
-    /// The connection, while the server runs and its slot is still the session's:
-    /// one a close freed, or an accept reused for another session, answers none.
-    fn conn(self) -> Option<swoole_rs_server::Connection<'static>> {
-        self.server.session_at_while_running(self.fd, self.session)
+    /// A server connection, while the server runs and its slot is still the
+    /// session's: one a close freed, or an accept reused for another session,
+    /// answers none.
+    fn conn(&self) -> Option<swoole_rs_server::Connection<'static>> {
+        match &self.account {
+            Account::Server {
+                server,
+                fd,
+                session,
+            } => server.session_at_while_running(*fd, *session),
+            Account::Socket { .. } => None,
+        }
     }
 
-    /// Whether the budget admits `more` bytes of `what` the worker is about to
-    /// hold; charged if so, else logged with the connection.
-    pub(crate) fn charge(self, more: usize, what: &str) -> bool {
+    /// Whether the budget admits `more` bytes of `what` about to be held; charged if
+    /// so, else logged with the connection.
+    pub(crate) fn charge(&self, more: usize, what: &str) -> bool {
         if self.try_charge(more) {
             return true;
         }
-        self.refused(self.conn(), more, what);
+        self.refused(more, what);
         false
     }
 
     /// [`Self::charge`] without the log: a charge ahead of need may be refused
     /// where the need itself is not.
-    fn try_charge(self, more: usize) -> bool {
-        self.conn()
-            .is_some_and(|conn| conn.charge_worker(self.session, self.budget, more))
+    fn try_charge(&self, more: usize) -> bool {
+        match &self.account {
+            Account::Server { session, .. } => self
+                .conn()
+                .is_some_and(|conn| conn.charge_worker(*session, self.budget, more)),
+            Account::Socket { held, .. } => {
+                let fits = self.budget.admits(held.get(), more);
+                if fits {
+                    held.set(held.get() + more);
+                }
+                fits
+            }
+        }
     }
 
-    /// The worker lets `less` bytes it charged go, unless the connection is gone
-    /// (its record reset counts from zero again).
-    fn refund(self, less: usize) {
-        if less > 0
-            && let Some(conn) = self.conn()
-        {
-            conn.refund_worker(self.session, less);
+    /// `less` bytes charged go, unless the server connection is gone (its record
+    /// reset counts from zero again).
+    fn refund(&self, less: usize) {
+        if less == 0 {
+            return;
+        }
+        match &self.account {
+            Account::Server { session, .. } => {
+                if let Some(conn) = self.conn() {
+                    conn.refund_worker(*session, less);
+                }
+            }
+            Account::Socket { held, .. } => held.set(held.get().saturating_sub(less)),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn refused(self, conn: Option<swoole_rs_server::Connection<'_>>, more: usize, what: &str) {
-        let fd = conn.map_or(-1, swoole_rs_server::Connection::fd);
-        let (session, limit) = (self.session, self.budget.limit());
+    fn refused(&self, more: usize, what: &str) {
+        let (fd, session) = match &self.account {
+            Account::Server { session, .. } => (
+                self.conn().map_or(-1, swoole_rs_server::Connection::fd),
+                *session,
+            ),
+            Account::Socket { fd, .. } => (core::ffi::c_int::try_from(*fd).unwrap_or(-1), *fd),
+        };
+        let limit = self.budget.limit();
         swoole_rs_corebase::log::error_log(
             swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
             swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as core::ffi::c_int,
@@ -190,7 +246,7 @@ impl Pool {
     }
 
     /// [`Self::take`], logging a refusal as `what`.
-    fn charge(&self, more: usize, what: &str) -> bool {
+    pub(super) fn charge(&self, more: usize, what: &str) -> bool {
         self.spare.take(more, |more| self.budget.charge(more, what))
     }
 
@@ -203,7 +259,7 @@ impl Pool {
     }
 
     /// The session's own charge goes with it.
-    fn refund(&self, less: usize) {
+    pub(super) fn refund(&self, less: usize) {
         self.budget.refund(less);
     }
 }
@@ -473,7 +529,7 @@ impl SessionState {
         Self {
             fd,
             writer: (default_ctx.ctx().get(super::Field::CoSocket) != 0)
-                .then(super::writer::Writer::new),
+                .then(|| super::writer::Writer::new(budget.clone())),
             streams: Cell::default(),
             inflater: Decoder::new(MAX_DECODED_STRING),
             field: Cell::default(),
@@ -681,7 +737,7 @@ impl StreamState {
 }
 
 /// Create a connection's session once, retaining its context and request handler.
-/// A server connection's budget is charged [`SESSION_FOOTPRINT`] first.
+/// A connection with a `budget` is charged [`SESSION_FOOTPRINT`] first.
 ///
 /// # Errors
 /// `default_ctx` back, to refuse the connection on, when its budget can't admit it.
@@ -690,12 +746,12 @@ pub(crate) fn session_new(
     default_ctx: Hold,
     max_body_size: u32,
     handle: Handler,
+    budget: Option<Budgeted>,
 ) -> Result<Session, Hold> {
     if let Some(session) = SessionState::find(fd) {
         return Ok(session);
     }
-    let budget = Budgeted::of(default_ctx.ctx());
-    if let Some(budget) = budget
+    if let Some(budget) = &budget
         && !budget.charge(SESSION_FOOTPRINT, "HTTP/2 session")
     {
         return Err(default_ctx);

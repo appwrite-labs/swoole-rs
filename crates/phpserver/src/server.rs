@@ -647,7 +647,7 @@ fn stats(call: &Call) {
         let idle = server_methods::get_idle_task_worker_num(serv);
         call.add_assoc_long(c"task_idle_worker_num", i64::from(idle));
         let tasking = server_methods::get_tasking_num(serv);
-        call.add_assoc_long(c"tasking_num", i64::from(tasking));
+        call.add_assoc_long(c"tasking_num", i64::from(tasking.cast_signed()));
         call.add_assoc_long(c"task_count", load(&gs.task_count));
     }
     let (num, peak) = swoole_rs_phpcoroutines::counts();
@@ -780,7 +780,7 @@ fn get_client_list(call: &Call) {
     let parsed = call
         .arity(0, 2)
         .and_then(|()| Ok((call.long(1, 0)?, call.long(2, 10)?)));
-    let Ok((start_session_id, mut find_count)) = parsed else {
+    let Ok((start_session_id, find_count)) = parsed else {
         return call.set_bool(false);
     };
     if find_count > MAX_FIND_COUNT {
@@ -789,27 +789,12 @@ fn get_client_list(call: &Call) {
         fatal(E_WARNING, warning.as_cstr());
         return call.set_bool(false);
     }
-    let bounds = serv.fd_bounds();
-    let start_fd = if start_session_id == 0 {
-        bounds.min_fd()
-    } else {
-        match serv.verified(start_session_id) {
-            None => return call.set_bool(false),
-            Some(conn) => conn.fd(),
-        }
+    let Some(sessions) = serv.client_list(start_session_id, find_count) else {
+        return call.set_bool(false);
     };
-    // No session past the last descriptor: an empty list, not a failure.
     call.set_array();
-    for fd in start_fd.saturating_add(1)..=bounds.max_fd() {
-        if let Some(conn) = serv.iterated(fd)
-            && conn.session_id() > 0
-        {
-            call.add_next_index_long(conn.session_id());
-            find_count -= 1;
-        }
-        if find_count <= 0 {
-            break;
-        }
+    for id in sessions {
+        call.add_next_index_long(id);
     }
 }
 
@@ -961,13 +946,9 @@ fn valid(call: &Call) {
     let max_fd = server.fd_bounds().max_fd();
     let port = iterator.port();
     for fd in iterator.current_fd.get()..=max_fd {
-        let Some(conn) = server.iterated(fd) else {
+        let Some((session_id, server_fd)) = server.iterated(fd) else {
             continue;
         };
-        let (session_id, server_fd) = (conn.session_id(), conn.server_fd());
-        if session_id <= 0 {
-            continue;
-        }
         if let Some(port) = port {
             let port_fd = port.fd();
             if port_fd < 0 || server_fd != port_fd {

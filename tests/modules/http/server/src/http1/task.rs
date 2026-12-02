@@ -453,8 +453,6 @@ fn task_worker() {
                 .unwrap();
         }
         check(serv.get_tasking_num() == 0, "serv.get_tasking_num() == 0");
-        serv.tasking_num().fetch_sub(1, Ordering::SeqCst);
-        check(serv.get_tasking_num() == 0, "serv.get_tasking_num() == 0");
         check(
             serv.get_idle_task_worker_num() == serv.config().task_worker_num.get(),
             "serv.get_idle_task_worker_num() == serv.task_worker_num",

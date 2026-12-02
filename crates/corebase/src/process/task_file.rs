@@ -8,7 +8,7 @@ use std::ffi::{CStr, c_int, c_void};
 use std::mem::{MaybeUninit, offset_of};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use crate::constants::TaskFlag;
 use crate::{DataHead, datahead_dump, log, microtime, task_tmpfile};
@@ -34,10 +34,48 @@ pub(crate) use crate::sys::errno;
 
 /// Fills `buffer` from the start of the file at `path`, and unlinks the file once
 /// it is read whole, unless `peek`.
-fn read_file(path: &CStr, buffer: &mut [u8], peek: bool) -> Result<(), TaskFileError> {
+fn read_file(
+    path: &CStr,
+    buffer: &mut StringBuffer,
+    length: usize,
+    peek: bool,
+) -> Result<(), TaskFileError> {
     let path = std::ffi::OsStr::from_bytes(path.to_bytes());
-    let file = std::fs::File::open(path)
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
         .map_err(|error| TaskFileError::Open(error.raw_os_error().unwrap_or(0)))?;
+    // Check the same opened file that pread will use before growing the scratch buffer.
+    let metadata = file
+        .metadata()
+        .map_err(|error| TaskFileError::Open(error.raw_os_error().unwrap_or(0)))?;
+    if !metadata.is_file() {
+        return Err(TaskFileError::Open(libc::EINVAL));
+    }
+    if metadata.len() < length as u64 {
+        return Err(TaskFileError::Short {
+            read: usize::try_from(metadata.len()).unwrap_or_default(),
+        });
+    }
+    if buffer.size() < length {
+        buffer.extend(length);
+    }
+    let kept = buffer.len();
+    let mut read = Ok(());
+    buffer.read_zeroed(length, |target| {
+        read = read_payload(&file, target);
+        if read.is_ok() { target.len() } else { kept }
+    });
+    read?;
+    drop(file);
+    if !peek {
+        std::fs::remove_file(path).unwrap_or_default();
+    }
+    Ok(())
+}
+
+fn read_payload(file: &std::fs::File, buffer: &mut [u8]) -> Result<(), TaskFileError> {
     let mut read = 0;
     while let Some(rest) = buffer.get_mut(read..).filter(|rest| !rest.is_empty()) {
         match file.read_at(rest, read as u64) {
@@ -56,10 +94,6 @@ fn read_file(path: &CStr, buffer: &mut [u8], peek: bool) -> Result<(), TaskFileE
                 });
             }
         }
-    }
-    drop(file);
-    if !peek {
-        std::fs::remove_file(path).unwrap_or_default();
     }
     Ok(())
 }
@@ -300,11 +334,11 @@ impl TaskBuffer {
     }
 }
 
-/// A packed task lent for `'a`: its `DataHead`, at any alignment, then the `len`
-/// bytes it counts (the payload, or a temporary file's `PacketTask`).
+/// A packed task lent for `'a`: its `DataHead`, at any alignment, then its inline
+/// payload or temporary file's `PacketTask`.
 #[derive(Clone, Copy)]
 pub struct Packed<'a> {
-    /// The head and exactly the `len` bytes it counts.
+    /// The head and the validated payload bytes.
     bytes: &'a [u8],
 }
 
@@ -346,6 +380,28 @@ impl<'a> Packed<'a> {
         Self::split(bytes).map(|(record, _)| record)
     }
 
+    /// PHP's task package: a bounded inline payload or one complete file descriptor.
+    /// Extra bytes are ignored, including a file packet's declared excess length.
+    #[must_use]
+    pub fn from_package(bytes: &'a [u8]) -> Option<Self> {
+        let head = DataHead::from_bytes(bytes.first_chunk()?);
+        let len = head.len as usize;
+        if len > IPC_PAYLOAD {
+            return None;
+        }
+        let payload = if TaskFlag::from_bits(head.ext_flags).contains(TaskFlag::SW_TASK_TMPFILE) {
+            if len < size_of::<PacketTask>() {
+                return None;
+            }
+            size_of::<PacketTask>()
+        } else {
+            len
+        };
+        Some(Self {
+            bytes: bytes.get(..size_of::<DataHead>() + payload)?,
+        })
+    }
+
     pub(super) fn split(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let len = bytes
             .get(offset_of!(DataHead, len)..)
@@ -369,12 +425,12 @@ impl<'a> Packed<'a> {
     pub fn head(self) -> DataHead {
         #[expect(
             clippy::expect_used,
-            reason = "both Packed constructors include the entire DataHead"
+            reason = "Packed constructors include the entire DataHead"
         )]
         DataHead::from_bytes(self.bytes.first_chunk().expect("validated task header"))
     }
 
-    /// The task's head and the `len` bytes after it.
+    /// The task's head and stored payload bytes.
     #[must_use]
     pub fn bytes(self) -> &'a [u8] {
         self.bytes
@@ -412,24 +468,8 @@ impl<'a> Packed<'a> {
             Ok(fields) => fields,
             Err(message) => return malformed(message),
         };
-        if buffer.size() < length {
-            buffer.extend(length);
-        }
-        let str = buffer.as_mut_ptr();
-        // Zeroed first: past the String's content, its allocation is uninitialized. It
-        // holds `length` bytes by now, which become the content once read; a
-        // failed read keeps the content's length.
-        let kept = buffer.len();
-        let mut read = Ok(());
-        buffer.read_zeroed(length, |target| {
-            read = read_file(
-                path,
-                target,
-                TaskFlag::from_bits(flags).contains(TaskFlag::SW_TASK_PEEK),
-            );
-            if read.is_ok() { target.len() } else { kept }
-        });
-        match read {
+        let peek = TaskFlag::from_bits(flags).contains(TaskFlag::SW_TASK_PEEK);
+        match read_file(path, buffer, length, peek) {
             Ok(()) => {}
             Err(TaskFileError::Short { .. }) => return None,
             Err(TaskFileError::Open(error)) => {
@@ -440,6 +480,7 @@ impl<'a> Packed<'a> {
             }
             Err(TaskFileError::Pread { error, fd, read }) => {
                 crate::sys::set_errno(error);
+                let str = buffer.as_mut_ptr();
                 log::sys_warning(
                     c"Server::task_unpack",
                     format_args!("pread({fd}, {str:p}, {}, {read}) failed", length - read),
@@ -461,9 +502,9 @@ mod tests {
     use std::ffi::CString;
 
     fn read(path: &CString, length: usize, peek: bool) -> (Result<(), TaskFileError>, Vec<u8>) {
-        let mut buffer = vec![0; length];
-        let outcome = read_file(path, &mut buffer, peek);
-        (outcome, buffer)
+        let mut buffer = crate::buffer::string::OwnedString::default();
+        let outcome = read_file(path, &mut buffer, length, peek);
+        (outcome, buffer.view().to_vec())
     }
 
     /// Upstream's `file.tmp_file`, second half: `make_tmpfile` with `task_tmpfile`
@@ -496,6 +537,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open task files with O_NONBLOCK")]
     fn reads_then_unlinks_unless_peeking() {
         let file = std::env::temp_dir().join(format!("swr-task-{}", std::process::id()));
         std::fs::write(&file, b"payload").unwrap();

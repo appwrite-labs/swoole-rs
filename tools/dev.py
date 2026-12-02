@@ -240,6 +240,9 @@ def plan(args, reports):
             script('process-listener-rollback', 'tests/modules/process/failures.py',
                    *php_for('posix'), '--engine', f'cargo={cargo}', '--case', 'flags',
                    *report('process-listener-rollback'))
+            script('process-worker-stop', 'tests/modules/process/failures.py',
+                   *php_for('posix'), '--engine', f'cargo={cargo}', '--case', 'worker-stop', '--case', 'message-worker-stop',
+                   *report('process-worker-stop'))
     if 'error' in modules and integrate:
         script('error-php', 'tests/modules/error/php.py', '--source', ROOT / 'target/upstream/src',
                *php, *engines, *report('error-php'))

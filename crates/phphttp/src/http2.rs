@@ -9,10 +9,10 @@ use crate::{context, header, parse};
 pub(crate) use files::{send_file, static_file};
 pub use server::{entries, server_on_close};
 pub(crate) use server::{
-    goaway, of, on_receive, ping, reset, respond, schedule, session_receive, write,
+    goaway, of, on_receive, ping, refuse_session, reset, respond, schedule, session_receive, write,
 };
 pub use session::IdMap;
-pub(crate) use session::{flush_pending, release_sessions, session_free, session_new};
+pub(crate) use session::{Budgeted, flush_pending, release_sessions, session_free, session_new};
 use std::{cell::Cell, ffi::CStr};
 use swoole_rs_corebase::{CCast, buffer::BoundedBytes};
 use swoole_rs_server::view;

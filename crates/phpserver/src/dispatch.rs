@@ -777,6 +777,17 @@ fn send_wake(session_id: i64, cancel: bool) {
     stop_if_bailed();
 }
 
+/// Release this worker's session resources for a late CLOSE, without another user callback.
+pub(crate) fn cleanup_connection(server: view::Server<'_>, info: &DataHead) {
+    if server.config().enable_coroutine.get() && server.config().send_yield.get() {
+        send_wake(info.fd, true);
+    }
+    if let Some(families) = swoole_rs_phpswoole::families() {
+        (families.http.cleanup_connection)(info.fd);
+        (families.http.http2_on_close)(info.fd);
+    }
+}
+
 /// `php_swoole_server_onClose` (crates/phphttp's fallback).
 pub fn php_swoole_server_on_close(server: view::Server<'_>, info: &DataHead) {
     if info.ext_flags & swoole_rs_server::callbacks::CLOSE_CALLBACK_ACTIVELY != 0 {

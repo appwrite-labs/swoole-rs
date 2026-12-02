@@ -1,0 +1,15 @@
+empty:warning:2:Swoole\Server\Task::unpack(): invalid task package
+false
+short:warning:2:Swoole\Server\Task::unpack(): invalid task package
+false
+array:TypeError:Swoole\Server\Task::unpack(): Argument #1 ($data) must be of type string, array given
+number:warning:2:Swoole\Server\Task::unpack(): invalid task package
+false
+stringable:"value"
+valid:"value"
+trailing:"value"
+truncated:warning:2:Swoole\Server\Task::unpack(): invalid task package
+false
+roundtrip:same
+roundtrip:same
+package warning
