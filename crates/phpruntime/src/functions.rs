@@ -10,6 +10,7 @@ use crate::{
     transition,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::CStr,
     io::IoSlice,
@@ -20,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use swoole_rs_corebase::{Switch, built_with};
+use swoole_rs_corebase::{CellExt, Switch, built_with};
 use swoole_rs_zend::{
     Call, E_WARNING, Owned, ZStr, ZString,
     arginfo::raw,
@@ -111,9 +112,8 @@ struct Hooked {
     ori_fn_flags: u32,
     /// The arginfo copy installed with the handler, freed at RSHUTDOWN.
     arg_info_copy: Option<ArgInfoCopy>,
-    /// The library replacement's callable (`sw_callable_create`), released
-    /// (`sw_callable_free`) with the record. Never cloned: only its cache is lent.
-    callable: Option<Rc<Callable>>,
+    /// Whether the installed handler uses a per-request library callable.
+    library: bool,
 }
 
 /// A guard changes only a handler and its flags, with no allocated hook metadata.
@@ -145,15 +145,28 @@ impl Table {
 
 #[expect(
     clippy::non_send_fields_in_send_ty,
-    reason = "the callables are only touched under the table's mutex, by their one record"
+    reason = "the persistent Zend function and class pointers are touched under the table's mutex"
 )]
 // SAFETY: the pointers are Zend's function and class entries, which live for the
-// request, and each callable's only owner is its record (the `Rc` is never cloned,
-// so its count is touched only as the record is made and dropped); the mutex
-// orders every access.
+// request, and the mutex orders every access. Request-owned callables are kept in
+// `CALLABLES`, which is thread-local and is not part of this table.
 unsafe impl Send for Table {}
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Mutex::default);
+
+/// This PHP request's library replacements, resolved, invoked and released only
+/// on its own thread.
+type Callables = HashMap<Box<[u8]>, Rc<Callable>>;
+
+thread_local! {
+    static CALLABLES: Cell<Callables> = Cell::new(HashMap::new());
+}
+
+/// `f` over this request's callables, taken out and put back without lending the
+/// cell across PHP code.
+fn with_callables<R>(f: impl FnOnce(&mut Callables) -> R) -> R {
+    CALLABLES.with(|callables| callables.with_taken(f))
+}
 
 /// The table, locked. Nothing that can run PHP code (and so bail out) runs
 /// while it is held.
@@ -179,7 +192,8 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
     let Some(hooked) = hooked.as_mut() else {
         return;
     };
-    if let Some(existing) = hooked.get(key) {
+    if let Some(existing) = hooked.get_mut(key) {
+        existing.library = library;
         let arg_info = from.map_or(ptr::null_mut(), |from| from.handler().1);
         existing.function.with(|function| {
             function.handler = handler;
@@ -212,7 +226,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
                 ori_arg_info,
                 ori_fn_flags: entry.fn_flags,
                 arg_info_copy,
-                callable: None,
+                library,
             }
         });
         hooked.insert(key.into(), record);
@@ -223,38 +237,36 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
     }
 }
 
-/// `init_php_func_cache`: the `swoole_<name>` callable the trampoline runs,
-/// made outside the lock (resolving it can warn). None is made once an
-/// earlier warning's handler bailed out: upstream never got this far.
+/// `init_php_func_cache`: the current request's `swoole_<name>` callable the
+/// trampoline runs, made outside the lock (resolving it can warn). None is made
+/// once an earlier warning's handler bailed out: upstream never got this far.
 fn library_callable(key: &[u8]) {
-    let has = table()
-        .hooked
-        .as_ref()
-        .and_then(|hooked| hooked.get(key))
-        .is_none_or(|record| record.callable.is_some());
+    let has = with_callables(|callables| callables.contains_key(key));
     if has || bailout::pending() {
         return;
     }
     let name = Owned::from(ZString::new(&[b"swoole_".as_slice(), key].concat()));
     // The callable keeps its own copy of the name. None after a warning, or with a
     // bailout pending (the warning's handler bailed out), which the caller stops on.
-    let callable = Callable::new(&name).map_err(Bailout::defer).ok().flatten();
-    let mut table = table();
-    if let Some(record) = table.hooked.as_mut().and_then(|hooked| hooked.get_mut(key)) {
-        record.callable = callable;
-    }
+    let Some(callable) = Callable::new(&name).map_err(Bailout::defer).ok().flatten() else {
+        return;
+    };
+    with_callables(|callables| {
+        callables.entry(key.into()).or_insert(callable);
+    });
 }
 
 /// `unhook_func(name)`: the original handler and arginfo back.
 fn unhook(name: &CStr) {
-    let table = table();
+    let mut table = table();
     let Some(record) = table
         .hooked
-        .as_ref()
-        .and_then(|hooked| hooked.get(name.to_bytes()))
+        .as_mut()
+        .and_then(|hooked| hooked.get_mut(name.to_bytes()))
     else {
         return;
     };
+    record.library = false;
     record.function.with(|function| {
         function.handler = record.ori_handler;
         function.arg_info = record.ori_arg_info;
@@ -282,7 +294,7 @@ fn disable(name: &CStr, handler: zif_handler) {
             ori_arg_info: entry.arg_info,
             ori_fn_flags: entry.fn_flags,
             arg_info_copy: None,
-            callable: None,
+            library: false,
         };
         entry.handler = handler;
         entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
@@ -402,10 +414,11 @@ pub(crate) fn start() {
     }
 }
 
-/// RINIT on another thread before PHP 8.3: functions were copied per thread,
-/// so set the main thread's hooked handlers and arginfo again.
+/// RINIT on another thread: before PHP 8.3, copy the main thread's handlers and
+/// arginfo; on every version, resolve this request's library callables locally.
 pub(crate) fn copy_to_thread() {
     if PHP_VERSION_ID >= 80300 {
+        local_library_callables();
         return;
     }
     let table = table();
@@ -445,9 +458,35 @@ pub(crate) fn copy_to_thread() {
             }
         });
     }
+    drop(table);
+    local_library_callables();
 }
 
-/// RSHUTDOWN: every hooked function restored, its copies and callable freed,
+/// Resolve every installed PHP-library replacement into the current request.
+fn local_library_callables() {
+    let libraries = {
+        let table = table();
+        table.hooked.as_ref().map_or_else(Vec::new, |hooked| {
+            hooked
+                .iter()
+                .filter(|(_, record)| record.library)
+                .map(|(key, _)| key.to_vec().into_boxed_slice())
+                .collect::<Vec<_>>()
+        })
+    };
+    for key in libraries {
+        library_callable(&key);
+    }
+}
+
+/// RSHUTDOWN on the current thread: release only this request's callables while
+/// its Zend state is still live.
+pub(crate) fn finish_callables() {
+    let callables = CALLABLES.with(Cell::take);
+    drop(callables);
+}
+
+/// RSHUTDOWN: every hooked function restored, its copies and callables freed,
 /// and every grafted class detached; a destructor's bailout stays pending for
 /// `rshutdown` to raise last.
 pub(crate) fn finish() {
@@ -477,8 +516,8 @@ pub(crate) fn finish() {
             function.fn_flags = guard.flags;
         });
     }
+    finish_callables();
     for record in hooked.into_values() {
-        drop(record.callable);
         if let Some(copy) = record.arg_info_copy {
             free_arginfo(copy);
         }
@@ -519,10 +558,7 @@ pub(crate) fn user_func(call: &Call) -> Result<(), Bailout> {
         }
         return call.forward(original);
     }
-    let callable = table()
-        .hooked
-        .as_ref()
-        .and_then(|hooked| hooked.get(name)?.callable.clone());
+    let callable = with_callables(|callables| callables.get(name).cloned());
     let Some(callable) = callable else {
         let message = message!("{} func not exists", String::from_utf8_lossy(name));
         throw(&message, SW_ERROR_UNDEFINED_BEHAVIOR);
