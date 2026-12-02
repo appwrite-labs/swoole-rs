@@ -202,6 +202,12 @@ impl Connection for Read<'_> {
         self.event.set(event);
     }
 
+    fn reject(&mut self, reply: Reply) {
+        self.conn
+            .begin_close(swoole_rs_server::CloseReason::ProtocolError);
+        self.send(reply);
+    }
+
     fn send(&mut self, reply: Reply) {
         let packet = match reply {
             Reply::BadRequest => SW_HTTP_BAD_REQUEST_PACKET,

@@ -445,6 +445,9 @@ pub(crate) fn end(serv: view::Server<'_>, id: c_long, flags: c_int) -> bool {
         log::set_last_error(SESSION_NOT_EXIST);
         return false;
     }
+    if flags & CLOSE_ACTIVELY != 0 {
+        conn.begin_close(crate::CloseReason::Application);
+    }
     conn.prevent_connect(id);
     let claimed = !conn.close_worker_claimed();
     let call_close = claimed

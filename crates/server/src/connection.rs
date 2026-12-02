@@ -513,6 +513,7 @@ pub(crate) fn begin_idle_close(
         || (conn.ssl() && !conn.ssl_ready())
         || socket.read(SocketFields::tls_handshaking)
     {
+        conn.begin_close(crate::CloseReason::IdleTimeout);
         // Publish the close before releasing the lock shared with protect().
         conn.set_close_force(true);
         // Physical cleanup can call back into the server and reacquire this slot.
@@ -527,6 +528,7 @@ pub(crate) fn begin_idle_close(
     if !conn.close_reset() {
         socket.read(|s| s.finish_stream(true));
     }
+    conn.begin_close(crate::CloseReason::IdleTimeout);
     conn.set_close_force(true);
     true
 }

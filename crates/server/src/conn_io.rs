@@ -443,18 +443,42 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
 
 /// `ReactorThread_onClose`: the peer closed. Close now when nobody is told or a
 /// close is already queued, else mark the connection and notify the worker once.
-pub(crate) fn peer_close(serv: view::Server<'_>, reactor: Reactor, event: &Event) -> bool {
-    let state = serv.state();
-    let fd = event.fd();
-    let conn = state.connection(c_long::from(fd), Lookup::ByFd);
-    let (Some(conn), Some(sock)) = (conn.filter(|conn| conn.is_active()), event.socket()) else {
+pub(crate) fn peer_close(
+    serv: view::Server<'_>,
+    reactor: Reactor,
+    event: &Event,
+    reset: bool,
+) -> bool {
+    let (Some(conn), Some(sock)) = (
+        serv.state().connection(event.fd().into(), Lookup::ByFd),
+        event.socket(),
+    ) else {
         return false;
     };
-    if state.config_ref().disable_notify.get() {
-        return close_connection(serv, reactor, Some(sock));
+    if !conn.is_active()
+        || conn
+            .socket()
+            .is_none_or(|own| own.as_ptr() != sock.as_ptr())
+    {
+        return false;
     }
+    let reason = if sock.read(SocketFields::received_eof) {
+        crate::CloseReason::PeerEof
+    } else if conn.close_errno() != 0 {
+        crate::CloseReason::IoError
+    } else {
+        crate::CloseReason::SocketEvent
+    };
     if !sock.read(SocketFields::has_left_reactor) && !reactor.del(*sock) {
         return false;
+    }
+    conn.begin_close(reason);
+    if reset {
+        conn.set_close_force(true);
+        conn.set_close_reset(true);
+    }
+    if serv.config().disable_notify.get() {
+        return close_connection(serv, reactor, Some(sock));
     }
     if conn.close_queued() {
         return close_connection(serv, reactor, Some(sock));
@@ -463,7 +487,7 @@ pub(crate) fn peer_close(serv: view::Server<'_>, reactor: Reactor, event: &Event
         return true;
     }
     // The connection is no longer available.
-    conn.set_peer_closed(fin_ends(BUILT_PREQUEUE, state, conn));
+    conn.set_peer_closed(fin_ends(BUILT_PREQUEUE, serv.state(), conn));
     if conn.peer_closed() && !conn.close_reset() {
         sock.read(|s| s.finish_stream(false));
     }
@@ -508,6 +532,7 @@ pub(crate) fn forward_close(serv: view::Server<'_>, reactor: Reactor, head: &Dat
     if usize::from(conn.reactor_id()) != usize::from(reactor.handle().id()) {
         return false;
     }
+    conn.begin_close(crate::CloseReason::Application);
     let worker = u16::try_from(head.reserved)
         .ok()
         .and_then(|id| serv.worker_record(id).map(|worker| (id, worker.pid())));
@@ -531,12 +556,7 @@ pub(crate) fn forward_close(serv: view::Server<'_>, reactor: Reactor, head: &Dat
     }
     conn.set_close_actively(true);
     conn.prevent_connect(head.fd);
-    if c_int::from(head.ext_flags) & crate::factory::CLOSE_RESET != 0 {
-        conn.set_close_reset(true);
-    }
-    if c_int::from(head.ext_flags) & crate::factory::CLOSE_ABORT != 0 {
-        conn.set_close_force(true);
-    }
+    conn.apply_close_flags(head.ext_flags);
     // The owner has applied the flags. Deliver to this logical worker directly,
     // including on retries, without running active-close dispatch again.
     let mut close = SendData::empty(DataHead {
@@ -789,6 +809,11 @@ pub(crate) fn close_owned_connection(
     }
     {
         let _guard_slot = conn.hold_slot();
+        conn.begin_close(if conn.recv_shutdown() {
+            crate::CloseReason::WorkerShutdown
+        } else {
+            crate::CloseReason::ServerError
+        });
         if let Some(session) = state.session(conn.session_id()) {
             session.set_fd(0);
         }
@@ -935,6 +960,7 @@ pub(crate) mod tests {
         let session_id = two.session_id();
         assert!(close_connection(serv, reactor, two.socket()));
         assert!(closed(two));
+        assert!(two.first_close_is(crate::CloseReason::ServerError));
         assert_eq!(bounds.max_fd(), one.fd(), "down to the open session");
         let session = live.state().session(session_id).unwrap();
         assert_eq!(session.fd(), 0, "the session is clear");
@@ -951,6 +977,44 @@ pub(crate) mod tests {
         );
         assert!(!close_connection(serv, reactor, None));
         assert_eq!(calls(), [], "nobody is told");
+    }
+
+    // core-tests/src/server/connection_state.cpp
+    #[test]
+    fn abort_escalation_preserves_first_close_reason() {
+        thread_local! { static CALLBACKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) }; }
+        CALLBACKS.set(0);
+        let (live, _clients) = accepted();
+        let (serv, conn) = (live.server(), session(&live, 1));
+        let id = conn.session_id();
+        serv.set_callback(crate::callbacks::Callback::Close(|_, _| {
+            CALLBACKS.set(CALLBACKS.get() + 1);
+        }));
+        // The process worker runs the callback and sends CLOSE to the fixture's
+        // reactor pipe. The transport stays live until its owner consumes CLOSE.
+        assert!(crate::base_factory::end(
+            serv,
+            id,
+            crate::factory::CLOSE_ACTIVELY
+        ));
+        assert!(!conn.close_force());
+        conn.set_close_errno(u16::try_from(libc::EIO).unwrap());
+        assert!(peer_close(serv, live.reactor(), &conn.event(0, 0), true));
+        assert!(conn.close_force());
+        assert!(conn.close_reset());
+        assert!(conn.first_close_is(crate::CloseReason::Application));
+        assert_eq!(CALLBACKS.get(), 1);
+        assert!(crate::send::send_event_to_connection(
+            serv,
+            &DataHead {
+                fd: id,
+                kind: ServerEvent::Close.code(),
+                ..DataHead::default()
+            },
+            &[]
+        ));
+        assert!(closed(conn));
+        assert_eq!(CALLBACKS.get(), 1);
     }
 
     #[test]
@@ -971,7 +1035,8 @@ pub(crate) mod tests {
             Some(0)
         );
         let event = conn.event(0, 0);
-        assert!(peer_close(serv, reactor, &event));
+        assert!(peer_close(serv, reactor, &event, false));
+        assert!(conn.first_close_is(crate::CloseReason::PeerEof));
         let close = Call::Notify(
             c_long::from(fd),
             0,
@@ -992,10 +1057,10 @@ pub(crate) mod tests {
 
         let conn = session(&live, 2);
         conn.set_close_queued(true);
-        assert!(peer_close(serv, reactor, &conn.event(0, 0)));
+        assert!(peer_close(serv, reactor, &conn.event(0, 0), false));
         assert_eq!(calls(), [], "a queued close closes now");
         assert!(closed(conn));
-        assert!(!peer_close(serv, reactor, &conn.event(0, 0)), "gone");
+        assert!(!peer_close(serv, reactor, &conn.event(0, 0), false), "gone");
     }
 
     #[test]
@@ -1003,7 +1068,12 @@ pub(crate) mod tests {
         let (mut live, _clients) = accepted();
         drop(live.tables_mut().take_reactor_threads());
         let conn = session(&live, 1);
-        assert!(peer_close(live.server(), live.reactor(), &conn.event(0, 0)));
+        assert!(peer_close(
+            live.server(),
+            live.reactor(),
+            &conn.event(0, 0),
+            false
+        ));
         assert!(closed(conn));
         assert_eq!(calls(), []);
     }
@@ -1014,7 +1084,7 @@ pub(crate) mod tests {
         live.server().config().disable_notify.set(true);
         let conn = session(&live, 1);
         let event = conn.event(0, 0);
-        assert!(peer_close(live.server(), live.reactor(), &event));
+        assert!(peer_close(live.server(), live.reactor(), &event, false));
         assert!(closed(conn));
         assert_eq!(calls(), []);
     }

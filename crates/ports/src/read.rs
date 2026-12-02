@@ -79,6 +79,10 @@ pub(crate) trait Connection {
     /// `reactor->trigger_close_event(event)`.
     fn close(&mut self);
     fn send(&mut self, reply: Reply);
+    /// Reject this HTTP request before closing its transport.
+    fn reject(&mut self, reply: Reply) {
+        self.send(reply);
+    }
     /// Frees the socket's receive buffer when larger than twice `SW_BUFFER_SIZE_BIG`
     /// (`if_empty`: and empty). Whether it did.
     fn release(&mut self, if_empty: bool) -> bool;
@@ -254,7 +258,7 @@ fn http(n: &mut impl Connection) -> bool {
             Step::Receive => receive(n),
             Step::Parse => parse(n),
             Step::Reply(reply) => {
-                n.send(reply);
+                n.reject(reply);
                 Step::Close
             }
             Step::Close => {

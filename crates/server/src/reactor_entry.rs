@@ -134,7 +134,7 @@ pub fn on_packet_received(reactor: Running<'_>, event: &mut Event) -> bool {
 /// `ReactorThread_onClose`: the peer closed.
 pub fn on_close(reactor: Running<'_>, event: &mut Event) -> bool {
     handler(reactor, |serv, reactor| {
-        crate::conn_io::peer_close(serv, reactor, event)
+        crate::conn_io::peer_close(serv, reactor, event, false)
     })
 }
 
