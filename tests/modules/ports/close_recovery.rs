@@ -93,6 +93,7 @@ fn dead_worker() -> c_int {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn active_close_consumed_before_claim_is_recovered_by_the_owner() {
     let dead = dead_worker();
     let pending = Pending::untracked(dead);
@@ -163,6 +164,7 @@ fn active_close_consumed_before_claim_is_recovered_by_the_owner() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn active_close_after_an_exit_scan_checks_the_unpublished_replacement() {
     let pending = Pending::new(std::process::id().cast_signed());
     let serv = pending.live.server();
@@ -194,6 +196,7 @@ fn active_close_after_an_exit_scan_checks_the_unpublished_replacement() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn invalid_active_close_worker_releases_the_transport() {
     for worker in [1, u32::from(u16::MAX) + 1, u32::MAX] {
         let pending = Pending::untracked(std::process::id().cast_signed());
@@ -218,6 +221,7 @@ fn invalid_active_close_worker_releases_the_transport() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn failed_active_close_handoff_releases_the_registered_transport() {
     let pending = Pending::untracked(std::process::id().cast_signed());
     let serv = pending.live.server();
@@ -240,6 +244,7 @@ fn failed_active_close_handoff_releases_the_registered_transport() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn consumed_unclaimed_close_is_resent_after_replacement_publication() {
     let dead = dead_worker();
     let pending = Pending::new(dead);
@@ -263,6 +268,7 @@ fn consumed_unclaimed_close_is_resent_after_replacement_publication() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn unclaimed_close_is_resent_even_while_the_old_reload_worker_is_alive() {
     let own = std::process::id().cast_signed();
     let pending = Pending::new(own);
@@ -282,6 +288,7 @@ fn unclaimed_close_is_resent_even_while_the_old_reload_worker_is_alive() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn unpublished_worker_pid_preserves_close_and_retries_after_publication() {
     let pending = Pending::new(0);
     pending.check();
@@ -300,6 +307,7 @@ fn unpublished_worker_pid_preserves_close_and_retries_after_publication() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn old_callback_owner_exit_is_detected_even_when_the_dispatch_target_is_alive() {
     let pending = Pending::new(std::process::id().cast_signed());
     let conn = session(&pending.live, 1);
@@ -317,6 +325,7 @@ fn old_callback_owner_exit_is_detected_even_when_the_dispatch_target_is_alive() 
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn replacement_claim_preserves_a_live_callback_when_the_original_target_exits() {
     let pending = Pending::new(dead_worker());
     session(&pending.live, 1)
@@ -328,6 +337,7 @@ fn replacement_claim_preserves_a_live_callback_when_the_original_target_exits() 
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning() {
     let pending = Pending::new(std::process::id().cast_signed());
     pending.check();
@@ -354,6 +364,7 @@ fn ordinary_additions_to_a_nonempty_waiting_map_do_not_restart_scanning() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn late_claimed_registration_is_checked_even_when_the_map_is_nonempty() {
     let pending = Pending::new(std::process::id().cast_signed());
     pending.check();
@@ -375,6 +386,7 @@ fn late_claimed_registration_is_checked_even_when_the_map_is_nonempty() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the worker pipe requires a datagram socketpair")]
 fn retired_waiting_entries_cannot_close_a_different_generation() {
     let pending = Pending::new(dead_worker());
     let conn = session(&pending.live, 1);
