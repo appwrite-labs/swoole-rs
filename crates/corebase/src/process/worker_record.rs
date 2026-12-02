@@ -622,7 +622,7 @@ impl<'a> Worker<'a> {
     }
 
     /// `Worker::init()`: starts the current worker's clock, request count and
-    /// running state.
+    /// running state, with no exit budget running.
     pub fn init(self) {
         self.set_start_time(crate::time_now());
         self.set_request_count(0);
@@ -630,14 +630,20 @@ impl<'a> Worker<'a> {
         crate::process::worker_globals::with_globals(|globals| {
             globals.running.store(true, Ordering::Relaxed);
             globals.shutdown.store(false, Ordering::Relaxed);
+            globals.exit_time.store(0, Ordering::Relaxed);
         });
     }
 
-    /// `Worker::shutdown()`: marks the current worker exited.
+    /// `Worker::shutdown()`: marks the current worker exited. The first call starts the
+    /// `max_wait_time` budget (`exit_time_msec`) on the steady clock, whichever path stops
+    /// the worker.
     pub fn shutdown(self) {
         self.set_status(WorkerStatus::Exit);
         crate::process::worker_globals::with_globals(|globals| {
-            globals.shutdown.store(true, Ordering::Relaxed);
+            if !globals.shutdown.swap(true, Ordering::Relaxed) {
+                let now = crate::c_cast::CCast::c_cast::<i64>(crate::reactor::steady_ms());
+                globals.exit_time.store(now, Ordering::Relaxed);
+            }
         });
     }
 
