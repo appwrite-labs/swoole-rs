@@ -255,7 +255,11 @@ fn library_callable(key: &[u8], slot: usize) {
     let Some(callable) = Callable::new(&name).map_err(Bailout::defer).ok().flatten() else {
         return;
     };
-    CALLABLES.with(|owners| owners[slot].set(Some(callable)));
+    CALLABLES.with(|owners| {
+        if let Some(owner) = owners.get(slot) {
+            owner.set(Some(callable));
+        }
+    });
 }
 
 /// `unhook_func(name)`: the original handler and arginfo back.
