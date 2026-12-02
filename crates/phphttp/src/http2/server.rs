@@ -697,13 +697,7 @@ fn send_limit(mut ctx: Ctx) -> usize {
 }
 
 /// `Stream::send_body`: DATA frames within the peer's flow-control window.
-pub(crate) fn send_body(
-    ctx: Ctx,
-    session: &Session,
-    stream: &Stream,
-    data: &[u8],
-    end_stream: bool,
-) -> bool {
+fn send_body(ctx: Ctx, session: &Session, stream: &Stream, data: &[u8], end_stream: bool) -> bool {
     send_body_until(ctx, session, stream, data, end_stream, &mut None)
 }
 
