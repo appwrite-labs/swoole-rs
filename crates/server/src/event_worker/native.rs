@@ -520,8 +520,6 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
         swoole_rs_corebase::reactor::Priority::TryExit,
         try_to_exit,
     );
-    let now = swoole_rs_corebase::reactor::steady_ms().c_cast::<i64>();
-    with_globals(|globals| globals.exit_time.store(now, Relaxed));
     try_exit(serv, reactor);
 }
 
@@ -533,8 +531,9 @@ fn try_to_exit() {
     }
 }
 
-/// Time left since the worker started stopping. A request which exited directly
-/// starts its budget on the first drain.
+/// Time left since the worker started stopping (`Worker::shutdown`). A fatal exit or a
+/// synchronous task's return that reaches here without a shutdown starts its budget on
+/// the first drain.
 pub(crate) fn exit_timeout(max_wait: u32) -> i32 {
     let now = swoole_rs_corebase::reactor::steady_ms().c_cast::<i64>();
     let start = with_globals(|globals| {
