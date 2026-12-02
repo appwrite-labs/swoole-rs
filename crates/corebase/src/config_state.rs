@@ -204,7 +204,7 @@ fn set_task_path(
 /// `swoole_mkdir_recursive`'s warning for a `dir` too long to create: `PATH_MAX` holds the
 /// trailing NUL and the separator it appends when `dir` doesn't end in one (v6.3.0
 /// `src/core/base.cc`).
-pub(crate) fn warn_too_long(dir: &[u8]) {
+fn warn_too_long(dir: &[u8]) {
     let limit = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX)
         - if dir.last() == Some(&b'/') { 1 } else { 2 };
     crate::log::error_log(

@@ -669,9 +669,13 @@ mod tests {
     #[test]
     fn a_too_long_task_dir_warns_with_upstreams_limit() {
         install();
-        crate::config_state::warn_too_long(b"/tmp/a");
-        crate::config_state::warn_too_long(b"/tmp/a/");
         let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
+        // Without a trailing slash mkdir appends one, so PATH_MAX - 1 bytes are too many;
+        // with one, PATH_MAX bytes are.
+        let name = "a".repeat(path_max - 2);
+        for dir in [format!("/{name}"), format!("/{name}/")] {
+            assert!(!crate::set_task_tmpdir(&CString::new(dir).unwrap()));
+        }
         let expected = [path_max - 2, path_max - 1].map(|limit| {
             (
                 swoole_rs_error::ErrorCode::SW_ERROR_NAME_TOO_LONG as i32,
