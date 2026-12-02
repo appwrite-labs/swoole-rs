@@ -391,18 +391,17 @@ QUEUE_BUDGET = 256 * KIB  # the session's own charge (about 214 KiB) and a few d
 
 
 def h2_unread_pings(conn, port):
-    """PINGs from a peer that never reads, until the server stops taking them: its PING ACKs
-    queue in the writer once the socket buffers are full. 'closed' or 'open' after."""
+    """5,000 PINGs from a peer that never reads, behind 4 KiB socket buffers (TEST_SOCKET_BUFFER
+    on the server): past the 12 KiB or so the kernel holds, their 85 KiB of ACKs queue in the
+    writer. 'closed' or 'open' after."""
     conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # before connecting: a small window
     conn.connect(('127.0.0.1', port))
-    conn.sendall(PREFACE + frame(4, 0, 0))
-    pings = b''.join(frame(6, 0, 0, struct.pack('!Q', at)) for at in range(256))
     try:
-        for _ in range(64 * MIB // len(pings)):
-            conn.sendall(pings)
+        conn.sendall(PREFACE + frame(4, 0, 0) + b''.join(frame(6, 0, 0, struct.pack('!Q', at)) for at in range(5000)))
     except OSError:
         pass
-    return 'closed' if ending(conn, 5)[1] else 'open'
+    time.sleep(1)  # the server reads them all and queues what it can't send
+    return 'closed' if ending(conn, 2)[1] else 'open'
 
 
 def h2_read_pings(conn, count):
@@ -417,23 +416,35 @@ def h2_read_pings(conn, count):
     return 'acked'
 
 
-@pytest.mark.parametrize('peer', ['unread', 'read'])
+QUEUE_CASES = {
+    # peer: (connection_max_memory, outcome)
+    'unread': (QUEUE_BUDGET, 'closed'),
+    'unread-unbudgeted': (None, 'open'),  # the control: under the writer's own 64 KiB bound
+    'read': (QUEUE_BUDGET, 'acked'),
+}
+
+
+@pytest.mark.parametrize('peer', list(QUEUE_CASES))
 def test_coroutine_queued_frames_budget(engine, peer):
     """#6022: frames a coroutine connection's writer queues for its peer are charged to the
-    connection's budget. One that never reads is closed once they pass it, and one that
-    reads has each refunded as it drains: 5,000 PING ACKs, twice the budget's room past
-    the session, are all answered. Either way the server goes on serving."""
-    env = {**(SERVER_ENV or {}), 'TEST_MODE': 'coroutine', 'TEST_MEMORY': str(QUEUE_BUDGET)}
+    connection's budget. One that never reads is closed once they pass it, where the default
+    budget leaves it open, and one that reads has each refunded as it drains: 5,000 PING
+    ACKs, twice the budget's room past the session, are all answered. Either way the server
+    goes on serving."""
+    budget, expected = QUEUE_CASES[peer]
+    env = {**(SERVER_ENV or {}), 'TEST_MODE': 'coroutine', 'TEST_SOCKET_BUFFER': str(4096)}
+    if budget:
+        env['TEST_MEMORY'] = str(budget)
     with server(engine, Path(__file__).with_name('abuse.php'), env) as (port, _):
         with socket.socket() as conn:
-            if peer == 'unread':
-                outcome = h2_unread_pings(conn, port)
-            else:
+            if peer == 'read':
                 conn.connect(('127.0.0.1', port))
                 outcome = h2_read_pings(conn, 5000)
+            else:
+                outcome = h2_unread_pings(conn, port)
         print(f'queued frames {peer} {engine.name}: {outcome}')
         assert request(port)[0] == 200, 'the server stops serving after the peer'
-    assert outcome == ('closed' if peer == 'unread' else 'acked')
+    assert outcome == expected
 
 
 def test_coroutine_refused_sessions_are_released(engine):
