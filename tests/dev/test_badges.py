@@ -67,6 +67,11 @@ class Badges(unittest.TestCase):
         """badges.yml takes the callgrind shards with tools/download.sh: a 502 partway through is
         retried from an empty directory, and failures that outlast the retries exit 1 with no
         directory, so no partial set reaches a badge (#6047)."""
+        workflow = (ROOT / '.github/workflows/badges.yml').read_text()
+        runs = workflow[workflow.index('- name: Find merge-tier runs'):workflow.index('- name: File callgrind ratchet')]
+        self.assertNotIn('gh run download', runs)
+        self.assertIn('tools/download.sh "$run" gate "${wanted[@]}"', runs)
+        self.assertIn('tools/download.sh "$run" "$dir" -p \'callgrind-*\'', runs)
         for failures, code, shards in [(1, 0, ['callgrind-1', 'callgrind-2']), (5, 1, None)]:
             with self.subTest(failures=failures), tempfile.TemporaryDirectory() as temp:
                 gh, counter, target = Path(temp) / 'gh', Path(temp) / 'failures', Path(temp) / 'cg'
