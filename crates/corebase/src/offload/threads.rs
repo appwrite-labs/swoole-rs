@@ -586,6 +586,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no socket options on a socketpair")]
     fn failed_startup_unregisters_and_closes_both_pipe_ends() {
+        // Its closed-descriptor checks need a private FD table: a parallel test may reopen
+        // a closed number before fcntl sees it (#6078).
+        if crate::utilities::isolated_process::run_in_child(
+            "offload::threads::tests::failed_startup_unregisters_and_closes_both_pipe_ends",
+        ) {
+            return;
+        }
         crate::register_upper_layer();
         for registration_fails in [true, false] {
             assert_eq!(crate::reactor::swoole_event_init(0), Ok(()));

@@ -36,11 +36,20 @@ fn long(value: &Value) -> i64 {
     value.long()
 }
 
-/// `timeout_format`: non-positive or oversized timeouts mean `INT_MAX` seconds;
-/// `None` after a bailout, as [`Value::applied_double`].
+/// Read a numeric setting only if its PHP conversion completed.
+pub fn setting_long(value: &Value) -> Option<i64> {
+    let number = value.long();
+    setting_ok().then_some(number)
+}
+
+pub(crate) fn setting_double(value: &Value) -> Option<f64> {
+    let number = value.double();
+    setting_ok().then_some(number)
+}
+
+/// `timeout_format`: non-positive or oversized timeouts mean `INT_MAX` seconds.
 fn timeout(value: &Value) -> Option<f64> {
-    let seconds = value.applied_double()?;
-    setting_ok().then(|| clamp(seconds))
+    setting_double(value).map(clamp)
 }
 
 fn clamp(timeout: f64) -> f64 {
@@ -105,8 +114,7 @@ pub fn php_swoole_parse_to_size(value: &Value) -> Option<i64> {
             })
             .ok();
     }
-    let size = long(value);
-    setting_ok().then_some(size)
+    setting_long(value)
 }
 
 /// The option under `key`, if set, as `convert` reads it, passed to `set`.
