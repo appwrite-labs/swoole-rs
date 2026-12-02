@@ -92,17 +92,22 @@ impl HttpStaticContext {
     fn effect_path(&self) -> Option<&[u8]> {
         Some(self.filename()).filter(|path| path.len() < PATH_MAX)
     }
-    /// Open the selected regular file and refresh validators from its descriptor.
+    /// Open the selected regular file beneath `root` and refresh validators from
+    /// its descriptor.
     pub fn open_file(
         &mut self,
+        root: &[u8],
     ) -> Option<std::sync::Arc<swoole_rs_corebase::ossupport::FileRecord>> {
-        use std::os::unix::fs::OpenOptionsExt;
         let path = self.effect_path()?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(OsStr::from_bytes(path))
-            .ok()?;
+        let mut relative = if root == b"/" {
+            path.strip_prefix(b"/")?
+        } else {
+            path.strip_prefix(root)?.strip_prefix(b"/")?
+        };
+        while let Some(rest) = relative.strip_prefix(b"/") {
+            relative = rest;
+        }
+        let file = swoole_rs_corebase::ossupport::open_beneath(root, relative).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
@@ -218,14 +223,16 @@ mod tests {
         use swoole_rs_corebase::reactor::{Socket, SocketFileRequest, SocketRecord};
         use swoole_rs_corebase::tls::upstream::socket_sendfile_opened;
 
-        let path =
-            std::env::temp_dir().join(format!("swoole-static-snapshot-{}", std::process::id()));
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = root.join(format!("swoole-static-snapshot-{}", std::process::id()));
         std::fs::write(&path, b"original").unwrap();
         let mut handler = HttpStaticContext::new(b"/asset.txt", PATH_MAX).unwrap();
         handler
             .publish(Filename, path.as_os_str().as_bytes())
             .unwrap();
-        let file = handler.open_file().unwrap();
+        let file = handler
+            .open_file(root.as_os_str().as_bytes())
+            .unwrap();
         assert_eq!(handler.observe().filesize, 8);
         let moved = path.with_extension("old");
         std::fs::rename(&path, &moved).unwrap();
@@ -249,6 +256,58 @@ mod tests {
         drop(socket.take_output_queue());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(moved).unwrap();
+    }
+
+    #[test]
+    fn open_file_confines_symlinks_to_the_document_root() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("http-static-beneath-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
+        let root = base.join("root");
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let inside = root.join("inside.txt");
+        std::fs::write(&inside, b"inside").unwrap();
+        std::os::unix::fs::symlink("inside.txt", root.join("inside-link.txt")).unwrap();
+        std::os::unix::fs::symlink(&inside, root.join("inside-absolute.txt")).unwrap();
+        std::os::unix::fs::symlink("../outside.txt", root.join("outside-link.txt")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("outside-directory")).unwrap();
+        std::os::unix::fs::symlink("../outside.txt", root.join("index.html")).unwrap();
+
+        let mut selected = HttpStaticContext::new(b"/", PATH_MAX).unwrap();
+        let mut open = |path: &std::path::Path| {
+            selected.publish(Filename, path.as_os_str().as_bytes()).unwrap();
+            selected.open_file(root.as_os_str().as_bytes())
+        };
+        assert!(open(&inside).is_some());
+        assert!(open(&root.join("inside-link.txt")).is_some());
+        assert!(open(&root.join("inside-absolute.txt")).is_some());
+        assert!(open(&outside).is_none());
+        assert!(open(&root.join("outside-link.txt")).is_none());
+        assert!(open(&root.join("outside-directory/outside.txt")).is_none());
+        let repeated_separator = [root.as_os_str().as_bytes(), b"//inside.txt"].concat();
+        selected.publish(Filename, &repeated_separator).unwrap();
+        assert!(
+            selected
+                .open_file(root.as_os_str().as_bytes())
+                .is_some()
+        );
+
+        let mut index = HttpStaticContext::new(b"/", PATH_MAX).unwrap();
+        index
+            .publish(Filename, root.as_os_str().as_bytes())
+            .unwrap();
+        index.observed(&HttpStaticObservation {
+            kind: StaticFileKind::Directory,
+            ..Default::default()
+        });
+        assert!(index.try_serve_index_file(&[b"index.html"], false, &Native));
+        assert!(index.open_file(root.as_os_str().as_bytes()).is_none());
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

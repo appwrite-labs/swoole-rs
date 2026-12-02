@@ -218,7 +218,7 @@ impl<'a, E: Effects> StaticHandler<'a, E> {
         if self.context.observe().kind == StaticFileKind::Directory {
             return true;
         }
-        self.opened = self.context.open_file();
+        self.opened = self.context.open_file(&self.server.document_root());
         self.opened.is_some()
     }
 

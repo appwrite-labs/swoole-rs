@@ -867,6 +867,60 @@ pub fn open(path: &CStr, flags: c_int, mode: libc::mode_t) -> std::io::Result<c_
     nonnegative_result(libc_open(path.into(), flags, libc::c_uint::from(mode)))
 }
 
+/// `openat(2)` of `path` relative to `directory`: the new descriptor. `mode`
+/// applies when `flags` has `O_CREAT`.
+///
+/// # Errors
+/// The syscall's errno.
+pub fn openat(
+    directory: c_int,
+    path: &CStr,
+    flags: c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<c_int> {
+    // `openat(2)` reads only the path, and its one optional argument as a mode.
+    #[expect(
+        suspicious_runtime_symbol_definitions,
+        reason = "`Text` is a transparent `const char *` that is never null"
+    )]
+    unsafe extern "C" {
+        #[link_name = "openat"]
+        safe fn libc_openat(directory: c_int, path: Text<'_>, flags: c_int, ...) -> c_int;
+    }
+    // The mode is promoted as C does.
+    nonnegative_result(libc_openat(
+        directory,
+        path.into(),
+        flags,
+        libc::c_uint::from(mode),
+    ))
+}
+
+/// `readlinkat(2)` of `path` relative to `directory`, without a trailing NUL.
+///
+/// # Errors
+/// The syscall's errno.
+pub fn readlinkat(directory: c_int, path: &CStr, output: &mut [u8]) -> std::io::Result<usize> {
+    // `readlinkat(2)` reads the path and writes at most the lent count into output.
+    #[expect(
+        suspicious_runtime_symbol_definitions,
+        reason = "`Text` and the branded output are transparent path and buffer pointers"
+    )]
+    unsafe extern "C" {
+        #[link_name = "readlinkat"]
+        safe fn libc_readlinkat<'id>(
+            directory: c_int,
+            path: Text<'_>,
+            output: crate::lent::Out<'id, libc::c_char>,
+            count: crate::lent::Count<'id>,
+        ) -> isize;
+    }
+    let count = lent::lend_out(output, |output, count| {
+        libc_readlinkat(directory, path.into(), output.chars(), count)
+    });
+    usize::try_from(count).map_err(|_| std::io::Error::last_os_error())
+}
+
 /// `execv(3)`: runs `path` in place of this process, with `argv` as its arguments,
 /// which end with `None` (C's null). Returns only on failure, with errno set by
 /// `execv`, or as it was when `argv` doesn't end with `None`. Allocates nothing,

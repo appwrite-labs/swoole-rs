@@ -4,8 +4,10 @@
 use crate::CCast;
 use crate::sys::{self, ReadSlot, errno};
 use libc::{c_int, off_t};
-use std::ffi::CStr;
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
 
 /// Bytes moved by a `File::read_all`/`write_all` loop, and whether it stopped on
 /// an error native must warn about (errno is still the failing call's).
@@ -62,6 +64,164 @@ pub fn file_open(fd: c_int, path: &CStr, flags: c_int, mode: c_int) -> io::Resul
 )]
 pub fn file_close(fd: c_int) -> bool {
     fd != -1 && sys::close(fd).is_ok()
+}
+
+const MAX_SYMLINKS: usize = 40;
+
+fn path_error(code: c_int) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+
+fn component(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| path_error(libc::EINVAL))
+}
+
+fn open_component(
+    directory: &std::fs::File,
+    name: &[u8],
+    is_directory: bool,
+) -> io::Result<std::fs::File> {
+    let name = component(name)?;
+    let flags = libc::O_RDONLY
+        | libc::O_CLOEXEC
+        | libc::O_NOFOLLOW
+        | if is_directory {
+            libc::O_DIRECTORY
+        } else {
+            libc::O_NONBLOCK
+        };
+    let fd = sys::openat(directory.as_raw_fd(), &name, flags, 0)?;
+    // SAFETY: `openat` returned a fresh descriptor, whose ownership moves into `File`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn read_link(directory: &std::fs::File, name: &[u8]) -> io::Result<Vec<u8>> {
+    let name = component(name)?;
+    let limit = usize::try_from(libc::PATH_MAX).unwrap_or(4096);
+    let mut target = vec![0; 256.min(limit)];
+    loop {
+        let length = sys::readlinkat(directory.as_raw_fd(), &name, &mut target)?;
+        if length < target.len() {
+            target.truncate(length);
+            return Ok(target);
+        }
+        if target.len() == limit {
+            return Err(path_error(libc::ENAMETOOLONG));
+        }
+        target.resize((target.len() * 2).min(limit), 0);
+    }
+}
+
+fn prepend(path: &[u8], pending: &mut VecDeque<Vec<u8>>) {
+    for part in path
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty())
+        .rev()
+    {
+        pending.push_front(part.to_vec());
+    }
+}
+
+fn root_relative<'a>(root: &[u8], target: &'a [u8]) -> Option<&'a [u8]> {
+    if root == b"/" {
+        return target.strip_prefix(b"/");
+    }
+    let suffix = target.strip_prefix(root)?;
+    if suffix.is_empty() {
+        Some(suffix)
+    } else {
+        suffix.strip_prefix(b"/")
+    }
+}
+
+fn open_root(root: &[u8]) -> io::Result<std::fs::File> {
+    if !root.starts_with(b"/") {
+        return Err(path_error(libc::EINVAL));
+    }
+    let mut directory = std::fs::File::open("/")?;
+    for part in root
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty())
+    {
+        if part == b"." {
+            continue;
+        }
+        if part == b".." {
+            return Err(path_error(libc::EXDEV));
+        }
+        directory = open_component(&directory, part, true)?;
+    }
+    Ok(directory)
+}
+
+/// Open a read-only file beneath the canonical absolute `root`, resolving `path`
+/// from retained directory descriptors. Symlinks may stay within `root`; absolute
+/// targets and `..` components cannot escape it.
+///
+/// # Errors
+/// `EINVAL` for a non-absolute root or absolute/empty path, `EXDEV` for an escape,
+/// `ELOOP` after too many symlinks, or the failing filesystem operation's errno.
+pub fn open_beneath(root: &[u8], path: &[u8]) -> io::Result<std::fs::File> {
+    if path.is_empty() || path.starts_with(b"/") {
+        return Err(path_error(libc::EINVAL));
+    }
+    let mut directories = vec![open_root(root)?];
+    let mut pending = VecDeque::new();
+    prepend(path, &mut pending);
+    let mut symlinks = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == b"." {
+            if pending.is_empty() {
+                return directories
+                    .last()
+                    .ok_or_else(|| path_error(libc::EXDEV))?
+                    .try_clone();
+            }
+            continue;
+        }
+        if part == b".." {
+            if directories.len() == 1 {
+                return Err(path_error(libc::EXDEV));
+            }
+            directories.pop();
+            if pending.is_empty() {
+                return directories
+                    .last()
+                    .ok_or_else(|| path_error(libc::EXDEV))?
+                    .try_clone();
+            }
+            continue;
+        }
+        let directory = directories
+            .last()
+            .ok_or_else(|| path_error(libc::EXDEV))?;
+        match open_component(directory, &part, !pending.is_empty()) {
+            Ok(file) if pending.is_empty() => return Ok(file),
+            Ok(directory) => directories.push(directory),
+            Err(open_error) => {
+                let target = read_link(directory, &part).map_err(|_| open_error)?;
+                symlinks += 1;
+                if symlinks > MAX_SYMLINKS {
+                    return Err(path_error(libc::ELOOP));
+                }
+                if target.starts_with(b"/") {
+                    let target = root_relative(root, &target)
+                        .ok_or_else(|| path_error(libc::EXDEV))?;
+                    directories.truncate(1);
+                    prepend(target, &mut pending);
+                } else {
+                    prepend(&target, &mut pending);
+                }
+                if pending.is_empty() {
+                    return directories
+                        .last()
+                        .ok_or_else(|| path_error(libc::EXDEV))?
+                        .try_clone();
+                }
+            }
+        }
+    }
+    Err(path_error(libc::EINVAL))
 }
 
 /// `File::write_all`: `write` in append mode, otherwise `pwrite` at the progress.
