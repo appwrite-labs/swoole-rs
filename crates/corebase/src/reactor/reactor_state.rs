@@ -672,7 +672,9 @@ fn backend_wait(
 /// The wait loop's initial state transition, over the actual borrowed slots.
 pub(crate) const fn before_wait(fields: &mut ReactorFields) {
     fields.start = true;
-    fields.running = true;
+    // Startup callbacks (or an earlier UnwindExit) may already have terminated the VM's loop;
+    // upstream doesn't restart it (`running = !terminated`).
+    fields.running = !fields.bailout;
     if fields.timeout_msec == 0 {
         fields.timeout_msec = -1;
     }
