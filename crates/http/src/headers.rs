@@ -99,8 +99,7 @@ pub fn header_info(
                 None
             };
             if let Some((skip, kind)) = kind {
-                if (kind == 1 && state.flags & 9 != 0) || (kind == 3 && state.flags & 1 != 0)
-                {
+                if (kind == 1 && state.flags & 9 != 0) || (kind == 3 && state.flags & 1 != 0) {
                     return Err(MalformedHead);
                 }
                 at += skip;

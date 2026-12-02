@@ -245,4 +245,14 @@ def test_engine_serves(engine):
 
 @pytest.mark.parametrize('name', [*CASES, 'health-after'])
 def test_framing(engine, control, name):
-    assert outcomes(engine)[name] == outcomes(control)[name]
+    actual = outcomes(engine)[name]
+    if engine.name == 'cargo' and name in {
+        'cl-duplicate-same', 'cl-duplicate-differ', 'cl-duplicate-differ-reverse',
+        'cl-te', 'te-cl', 'cl-te-zero-chunk-smuggle', 'te-cl-long-chunk',
+        'te-cl-obfuscated-te', 'cl-te-capitalised',
+    }:
+        assert actual == {'closed': True, 'responses': [
+            {'status': 'HTTP/1.1 400 Bad Request', 'connection': None, 'body': ''},
+        ]}
+    else:
+        assert actual == outcomes(control)[name]

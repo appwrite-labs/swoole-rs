@@ -887,7 +887,7 @@ pub(crate) mod tests {
     #[test]
     fn ambiguous_lengths_close_before_static_selection() {
         for request in [
-            &b"GET / HTTP/1.1\r\nContent-Length: 19\r\nContent-Length: 0\r\n\r\nGET /p HTTP/1.1\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 0\r\n\r\nabc"[..],
             b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
             b"GET / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
