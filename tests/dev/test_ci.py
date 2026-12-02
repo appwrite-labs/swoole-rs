@@ -301,9 +301,14 @@ class Ci(unittest.TestCase):
         issues = [issue(1, '2026-10-01T00:00:00Z', 'p2'), issue(2, '2026-10-05T00:00:00Z', 'p1'),
                   issue(3, '2026-10-02T00:00:00Z', 'p1'), issue(4, '2026-10-09T00:00:00Z', 'p0'),
                   issue(5, '2026-09-01T00:00:00Z'), issue(6, '2026-09-01T00:00:00Z', 'p0', blocked_by=1),
-                  issue(7, '2026-09-01T00:00:00Z', 'p0', 'needs:decision')]
+                  issue(7, '2026-09-01T00:00:00Z', 'p0', 'needs:decision'),
+                  # A tracking goal or Renovate's dashboard labelled ready by mistake is still no task,
+                  # and a scheduled run's failure filed by another bot still is (#5962).
+                  issue(8, '2026-09-01T00:00:00Z', 'p0', 'kind:goal'),
+                  issue(9, '2026-09-01T00:00:00Z', 'p0', author={'login': 'renovate-appwrite'}),
+                  issue(10, '2026-10-10T00:00:00Z', 'p2', 'kind:bug', author={'login': 'github-actions'})]
         code, result, _ = self.ci('next', runs={}, flags=('--json',), issues=issues)
-        self.assertEqual((code, [row['number'] for row in result]), (0, [4, 3, 2, 1, 5]))
+        self.assertEqual((code, [row['number'] for row in result]), (0, [4, 3, 2, 1, 10, 5]))
         # One GraphQL query, which also carries the token's scopes: no REST call (#2508).
         self.assertEqual([call.split(' -F')[0] for call in self.gh_calls if call.startswith(('api', 'run'))], ['api -i graphql'])
         code, result, _ = self.ci('next', runs={}, flags=('--json',), issues=[])
