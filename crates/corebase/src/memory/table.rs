@@ -193,6 +193,7 @@ impl Live {
                     .compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
         };
+        let mut yields = 0;
         loop {
             if acquire() || multicore() && spin(acquire) {
                 break;
@@ -215,7 +216,14 @@ impl Live {
                 warn(warning, message.as_bytes());
                 break;
             }
-            std::thread::yield_now();
+            // A suspended owner can stay alive indefinitely. After brief contention,
+            // park between probes so a waiter does not consume a core until it resumes.
+            if yields < 8 {
+                yields += 1;
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
     }
 
