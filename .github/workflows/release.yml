@@ -113,7 +113,12 @@ jobs:
           case $GITHUB_REF_NAME in v0.*|*-*) prerelease=true;; *) prerelease=false;; esac
           # No generated notes: GitHub refuses a release body over
           # 125,000 characters, which v0.1.0's list of every merged PR passed. The notes link the history.
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease=$prerelease --notes "$(cat <<'NOTES'
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease=$prerelease --notes "$(
+          upstream=$(python3 -c 'from tools.build_upstream import VERSION; print(VERSION.removeprefix("v"))')
+          printf 'swoole-rs %s targets Swoole %s compatibility.\n' "$GITHUB_REF_NAME" "$upstream"
+          if [ "$prerelease" = true ]; then printf 'This is an experimental pre-release.\n'; fi
+          printf '\n'
+          cat <<'NOTES'
           Prebuilt `swoole.so` for PHP 8.2 to 8.5 on Linux, x86-64 and arm64. Pick the file for your PHP series, `nts` or `zts`, and `gnu` (glibc 2.36 or newer; built on Debian 12) or `musl` (Alpine), check it against `SHA256SUMS`, and load it with `extension=`.
 
           Built in: OpenSSL (TLS and DTLS), HTTP/2, Brotli, zstd, zlib and the native cURL hook, which needs PHP's curl extension (the official images build it in). The `zts` builds add `Swoole\Thread`.
