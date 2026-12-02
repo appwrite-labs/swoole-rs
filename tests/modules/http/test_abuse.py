@@ -387,17 +387,18 @@ def test_coroutine_budget(engine, name):
     assert outcome in base
 
 
-QUEUE_BUDGET = 256 * KIB  # the session's own charge (about 214 KiB) and a few dozen KiB of queued frames
+QUEUE_BUDGET = 232 * KIB  # the session's own charge (about 214 KiB), and about 19 KiB of queued frames
 
 
 def h2_unread_pings(conn, port):
-    """5,000 PINGs from a peer that never reads, behind 4 KiB socket buffers (TEST_SOCKET_BUFFER
-    on the server): past the 12 KiB or so the kernel holds, their 85 KiB of ACKs queue in the
-    writer. 'closed' or 'open' after."""
+    """3,000 PINGs from a peer that never reads, behind 4 KiB socket buffers (TEST_SOCKET_BUFFER
+    on the server): past the 12 to 20 KiB the kernel holds, their 51 KiB of ACKs queue in the
+    writer, well past QUEUE_BUDGET's room and well under the writer's own 64 KiB bound.
+    'closed' or 'open' after."""
     conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # before connecting: a small window
     conn.connect(('127.0.0.1', port))
     try:
-        conn.sendall(PREFACE + frame(4, 0, 0) + b''.join(frame(6, 0, 0, struct.pack('!Q', at)) for at in range(5000)))
+        conn.sendall(PREFACE + frame(4, 0, 0) + b''.join(frame(6, 0, 0, struct.pack('!Q', at)) for at in range(3000)))
     except OSError:
         pass
     time.sleep(1)  # the server reads them all and queues what it can't send
@@ -429,7 +430,7 @@ def test_coroutine_queued_frames_budget(engine, peer):
     """#6022: frames a coroutine connection's writer queues for its peer are charged to the
     connection's budget. One that never reads is closed once they pass it, where the default
     budget leaves it open, and one that reads has each refunded as it drains: 5,000 PING
-    ACKs, twice the budget's room past the session, are all answered. Either way the server
+    ACKs, over four times the budget's room past the session, are all answered. Either way the server
     goes on serving."""
     budget, expected = QUEUE_CASES[peer]
     env = {**(SERVER_ENV or {}), 'TEST_MODE': 'coroutine', 'TEST_SOCKET_BUFFER': str(4096)}
