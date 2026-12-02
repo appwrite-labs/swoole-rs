@@ -123,8 +123,8 @@ struct Guard {
     flags: u32,
 }
 
-/// Zend hook metadata and request callables are both keyed by the PHP symbol name.
-type Symbols<T> = HashMap<Box<[u8]>, T>;
+/// Hook and class names come from the built-in hook lists and outlive every request.
+type Symbols<T> = HashMap<&'static [u8], T>;
 
 #[derive(Default)]
 struct Table {
@@ -184,7 +184,7 @@ fn same(a: zif_handler, b: zif_handler) -> bool {
 /// `hook_func(name, handler, arg_info)`, with the arginfo of `from` when given:
 /// a `handler` of `None` runs the PHP library's `swoole_<name>` through the
 /// trampoline.
-fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
+fn hook(name: &'static CStr, handler: zif_handler, from: Option<Entry>) {
     let library = handler.is_none();
     let handler = handler.or(raw(crate::zif_swoole_user_func_handler));
     let key = name.to_bytes();
@@ -217,7 +217,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
         let arg_info_copy = from.and_then(|from| copy_arginfo(function, from));
         let record = function.with(|entry| {
             let (ori_handler, ori_arg_info) = *originals
-                .entry(key.into())
+                .entry(key)
                 .or_insert((entry.handler, entry.arg_info));
             entry.handler = handler;
             if let Some(copy) = &arg_info_copy {
@@ -232,7 +232,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
                 library,
             }
         });
-        hooked.insert(key.into(), record);
+        hooked.insert(key, record);
     }
     drop(table);
     if library {
@@ -243,7 +243,7 @@ fn hook(name: &CStr, handler: zif_handler, from: Option<Entry>) {
 /// `init_php_func_cache`: the current request's `swoole_<name>` callable the
 /// trampoline runs, made outside the lock (resolving it can warn). None is made
 /// once an earlier warning's handler bailed out: upstream never got this far.
-fn library_callable(key: &[u8]) {
+fn library_callable(key: &'static [u8]) {
     let has = with_callables(|callables| callables.contains_key(key));
     if has || bailout::pending() {
         return;
@@ -255,7 +255,7 @@ fn library_callable(key: &[u8]) {
         return;
     };
     with_callables(|callables| {
-        callables.entry(key.into()).or_insert(callable);
+        callables.entry(key).or_insert(callable);
     });
 }
 
@@ -278,7 +278,7 @@ fn unhook(name: &CStr) {
 
 /// `disable_func` on builds without Swoole threads. No other PHP compiler can
 /// read these entries while the main request switches its runtime.
-fn disable(name: &CStr, handler: zif_handler) {
+fn disable(name: &'static CStr, handler: zif_handler) {
     let mut table = table();
     let Some(hooked) = table.hooked.as_mut() else {
         return;
@@ -303,7 +303,7 @@ fn disable(name: &CStr, handler: zif_handler) {
         entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
         record
     });
-    hooked.insert(name.to_bytes().into(), record);
+    hooked.insert(name.to_bytes(), record);
 }
 
 /// `enable_func(name)`.
@@ -473,12 +473,12 @@ fn local_library_callables() {
             hooked
                 .iter()
                 .filter(|(_, record)| record.library)
-                .map(|(key, _)| key.clone())
+                .map(|(&key, _)| key)
                 .collect::<Vec<_>>()
         })
     };
     for key in libraries {
-        library_callable(&key);
+        library_callable(key);
     }
 }
 
@@ -601,7 +601,7 @@ impl ClassRef {
 }
 
 /// `inherit_class(child, parent)`: make `parent` the root of `child`'s chain.
-fn inherit_class(child_name: &CStr, parent_name: &CStr) -> Result<(), Bailout> {
+fn inherit_class(child_name: &'static CStr, parent_name: &CStr) -> Result<(), Bailout> {
     let child = ClassRef::lookup(child_name)?;
     let (Some(child), Some(parent_ce)) = (child, ClassRef::lookup(parent_name)?) else {
         return Ok(());
@@ -617,7 +617,7 @@ fn inherit_class(child_name: &CStr, parent_name: &CStr) -> Result<(), Bailout> {
     // Under the name `detach_parent` is given, which names the class as it is declared.
     table()
         .children
-        .entry(child_name.to_bytes().into())
+        .entry(child_name.to_bytes())
         .or_insert(child);
     Ok(())
 }
@@ -733,7 +733,7 @@ fn family(
     requested: u32,
     installed: u32,
     bit: u32,
-    hooks: &[(&CStr, zif_handler)],
+    hooks: &[(&'static CStr, zif_handler)],
 ) -> Option<bool> {
     let change = transition(requested, installed, bit);
     for &(name, handler) in hooks {
