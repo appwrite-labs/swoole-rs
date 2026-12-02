@@ -63,9 +63,7 @@ def main():
             env = dict(os.environ)
             if case in ('flags', 'worker-stop', 'message-worker-stop'):
                 env['SWR_TEST_FAULT_EXTENSION'] = str(engine.extension)
-                original = env.get('LD_PRELOAD', '')
-                env['SWR_TEST_ORIGINAL_PRELOAD'] = original
-                env['LD_PRELOAD'] = str(fault) + (':' + original if original else '')
+                env['LD_PRELOAD'] = str(fault) + (':' + env['LD_PRELOAD'] if env.get('LD_PRELOAD') else '')
             snapshot = []
             try:
                 result = run_isolated(engine.command(Path(__file__).with_suffix('.php'), case), timeout=20, env=env,
