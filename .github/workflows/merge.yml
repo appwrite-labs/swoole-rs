@@ -299,7 +299,7 @@ jobs:
         run: |
           extensions=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' /etc/php/*/cli/conf.d/*.ini | sed 's/\.so$//' | tr '\n' ' ')
           status=0
-          for case in process_exec connect_twice; do
+          for case in process_exec connect_twice accept_reactor_owner; do
             # shellcheck disable=SC2086 # one argument per word
             python3 tests/modules/integration/companion.py --case $case --checkout "$PWD" --source target/upstream/src \
               --engine upstream=target/phpt/upstream.so --engine cargo=target/phpt/cargo.so $extensions \

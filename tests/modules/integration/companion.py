@@ -21,6 +21,9 @@ CASES = {
     # nghttp2.org's httpbin answers 502 (#1986), and the PHPT jobs' httpbin speaks only
     # HTTP/1.1; a Swoole HTTP/2 server on loopback serves the same path instead.
     'connect_twice': ('tests/swoole_http2_client_coro/connect_twice.phpt', 1986),
+    # Its client EOF doesn't order the deferred onClose it counts (#6012); the fixture waits
+    # for the last onClose before asserting the same exact counts.
+    'accept_reactor_owner': ('tests/swoole_server/accept_reactor_owner.phpt', 6012),
 }
 
 
