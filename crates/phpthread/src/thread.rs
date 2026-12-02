@@ -145,21 +145,12 @@ fn construct(call: &Call) {
     // so a failed start drops it and a successful start transfers it to run_entry.
     let active = run::ActiveThread::reserve();
     let started = thread.thread.start(move |fresh| {
-        let exit = |status| {
-            state.exit_status.store(status, Ordering::Release);
-            state.living.store(false, Ordering::Release);
-        };
-        run::run_entry(
-            fresh,
-            &file,
-            internal,
-            argv,
-            Some(&state.result),
-            active,
-            || main_request,
-            || {},
-            exit,
-        );
+        let status = run::run_entry(fresh, &file, internal, argv, Some(&state.result), || {
+            main_request
+        });
+        drop(active);
+        state.exit_status.store(status, Ordering::Release);
+        state.living.store(false, Ordering::Release);
     });
     if let Err(errno) = started {
         thread.state.living.store(false, Ordering::Release);

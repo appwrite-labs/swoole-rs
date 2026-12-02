@@ -71,17 +71,11 @@ pub fn run(
     entered: impl FnOnce(),
     left: impl FnOnce(c_int),
 ) {
-    run_entry(
-        fresh,
-        file,
-        false,
-        argv,
-        None,
-        ActiveThread::reserve(),
-        request::main_request,
-        entered,
-        left,
-    );
+    let active = ActiveThread::reserve();
+    entered();
+    let status = run_entry(fresh, file, false, argv, None, request::main_request);
+    drop(active);
+    left(status);
 }
 
 pub(crate) fn run_entry(
@@ -90,12 +84,8 @@ pub(crate) fn run_entry(
     internal: bool,
     argv: Option<Arguments>,
     result: Option<&std::sync::OnceLock<Box<[u8]>>>,
-    active: ActiveThread,
     main_request: impl FnOnce() -> (Option<CString>, c_int, Option<Box<[u8]>>),
-    entered: impl FnOnce(),
-    left: impl FnOnce(c_int),
-) {
-    entered();
+) -> c_int {
     // A C string, as Zend opens it.
     let text = file.split(|byte| *byte == 0).next().unwrap_or_default();
     let file = CString::new(text).unwrap_or_default();
@@ -113,10 +103,7 @@ pub(crate) fn run_entry(
     drop(file);
     swoole_rs_corebase::swoole_thread_clean(false);
     thread.leave();
-    drop(active);
-    // Published only after RSHUTDOWN and TSRM cleanup (v6.3.0): an owner that sees
-    // the thread gone may rely on its resources being released.
-    left(status.0);
+    status.0
 }
 
 impl Steps for Start<'_> {
