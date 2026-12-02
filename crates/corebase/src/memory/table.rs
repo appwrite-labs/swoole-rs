@@ -188,9 +188,10 @@ impl Live {
         let lock_owner = self.lock_owner();
         let pid = i64::from(crate::sys::getpid());
         let acquire = || {
-            lock_owner
-                .compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
+            lock_owner.load(Ordering::Relaxed) == 0
+                && lock_owner
+                    .compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
         };
         loop {
             if acquire() || multicore() && spin(acquire) {
@@ -204,7 +205,7 @@ impl Live {
             // Signal 0 only checks that `owner` exists.
             if owner != 0
                 && crate::sys::kill(owner_pid, 0)
-                .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+                    .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
                 && lock_owner
                     .compare_exchange(owner, pid, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
@@ -219,10 +220,8 @@ impl Live {
     }
 
     fn unlock(self) {
-        let pid = i64::from(crate::sys::getpid());
-        _ = self
-            .lock_owner()
-            .compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
+        // Recovery requires a dead owner, so a living holder still owns its lock.
+        self.lock_owner().store(0, Ordering::Release);
     }
 }
 

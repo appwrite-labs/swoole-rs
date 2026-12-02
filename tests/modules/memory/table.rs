@@ -362,7 +362,10 @@ fn exhaustion_keeps_the_root_locked_and_flags_untouched() {
     let (mut lock, mut flags) = (ptr::null_mut(), 717);
     assert!(t.set(b"exhausted", &mut lock, Some(&mut flags)).is_null());
     assert_eq!((flags, lock, t.available_slices()), (717, t.by_index(0), 0));
-    assert_eq!(unsafe { (*lock).lock.load(Ordering::Relaxed) }, 1);
+    assert_eq!(
+        unsafe { (*lock).lock_owner.load(Ordering::Relaxed) },
+        i64::from(crate::sys::getpid())
+    );
     assert_eq!(
         ERRORS.with(|e| e.borrow_mut().drain(..).collect::<Vec<_>>()),
         [501]
