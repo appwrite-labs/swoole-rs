@@ -664,6 +664,34 @@ mod tests {
         assert_eq!(logged("Server::task_pack"), []);
     }
 
+    /// A task directory mkdir refuses for length warns with v6.3.0's limit, which counts
+    /// the separator mkdir appends to a path without a trailing slash (#6058).
+    #[test]
+    fn a_too_long_task_dir_warns_with_upstreams_limit() {
+        install();
+        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
+        // Without a trailing slash mkdir appends one, so PATH_MAX - 1 bytes are too many;
+        // with one, PATH_MAX bytes are.
+        let name = "a".repeat(path_max - 2);
+        for dir in [format!("/{name}"), format!("/{name}/")] {
+            assert!(!crate::set_task_tmpdir(&CString::new(dir).unwrap()));
+        }
+        let expected = [path_max - 2, path_max - 1].map(|limit| {
+            (
+                swoole_rs_error::ErrorCode::SW_ERROR_NAME_TOO_LONG as i32,
+                format!("mkdir() failed. Path exceeds the limit of {limit} characters"),
+            )
+        });
+        let warned = logged("swoole_mkdir_recursive");
+        assert_eq!(
+            warned
+                .into_iter()
+                .map(|entry| (entry.2, entry.3))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no mkostemp")]
     fn an_over_long_template_is_cut_and_mkstemp_warns() {
