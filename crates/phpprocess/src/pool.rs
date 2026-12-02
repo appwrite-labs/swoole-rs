@@ -598,8 +598,19 @@ fn set(call: &Call) {
         return;
     }
     swoole_rs_phpswoole::php_swoole_set_aio_option(options);
-    if swoole_rs_zend::bailout::pending() {
+    if !swoole_rs_phpswoole::setting_ok() {
         return;
+    }
+    // Upstream reads these two before the conversions that may throw.
+    if let Some(this) = this {
+        if let Some(value) = options.get(b"enable_coroutine") {
+            let enable = value.truthy();
+            this.enable_coroutine.set(enable);
+            pool.set_is_async(enable);
+        }
+        if let Some(value) = options.get(b"enable_message_bus") {
+            this.enable_message_bus.set(value.truthy());
+        }
     }
     if let Some(value) = options.get(b"max_package_size") {
         let Some(size) = swoole_rs_phpswoole::php_swoole_parse_to_size(value)
@@ -613,23 +624,12 @@ fn set(call: &Call) {
         ));
     }
     if let Some(value) = options.get(b"max_wait_time") {
-        let Some(seconds) = value.applied_long() else {
+        let Some(seconds) = swoole_rs_phpswoole::setting_long(value) else {
             return;
         };
         pool.set_max_wait_time(
             u32::try_from(seconds.clamp(0, u32::MAX.into())).unwrap_or(u32::MAX),
         );
-    }
-    let Some(this) = this else {
-        return;
-    };
-    if let Some(value) = options.get(b"enable_coroutine") {
-        let enable = value.truthy();
-        this.enable_coroutine.set(enable);
-        pool.set_is_async(enable);
-    }
-    if let Some(value) = options.get(b"enable_message_bus") {
-        this.enable_message_bus.set(value.truthy());
     }
 }
 

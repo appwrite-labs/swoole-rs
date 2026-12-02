@@ -95,28 +95,28 @@ pub(crate) extern "C" fn rshutdown() {
 /// `php_swoole_set_aio_option(options)`, after MINIT: the AIO pool's sizes and
 /// timeouts, and `io_uring`'s when the build has it.
 pub fn php_swoole_set_aio_option(options: &Array) {
-    if let Some(value) = get(options, c"aio_core_worker_num").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"aio_core_worker_num").and_then(options::setting_long) {
         swr_v1_core_set_aio_core_worker_num(bounded(value, 1));
     }
-    if let Some(value) = get(options, c"aio_worker_num").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"aio_worker_num").and_then(options::setting_long) {
         swr_v1_core_set_aio_worker_num(bounded(value, 1));
     }
-    if let Some(value) = get(options, c"aio_max_wait_time").and_then(Value::applied_double) {
+    if let Some(value) = get(options, c"aio_max_wait_time").and_then(options::setting_double) {
         swr_v1_core_set_aio_max_wait_time(value);
     }
-    if let Some(value) = get(options, c"aio_max_idle_time").and_then(Value::applied_double) {
+    if let Some(value) = get(options, c"aio_max_idle_time").and_then(options::setting_double) {
         swr_v1_core_set_aio_max_idle_time(value);
     }
     if crate::FLAGS.load(Ordering::Relaxed) & IOURING == 0 {
         return;
     }
-    if let Some(value) = get(options, c"iouring_entries").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"iouring_entries").and_then(options::setting_long) {
         swr_v1_core_set_iouring_entries(bounded(value, 0));
     }
-    if let Some(value) = get(options, c"iouring_workers").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"iouring_workers").and_then(options::setting_long) {
         swr_v1_core_set_iouring_workers(bounded(value, 0));
     }
-    if let Some(value) = get(options, c"iouring_flag").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"iouring_flag").and_then(options::setting_long) {
         let flag = value.c_cast::<u32>();
         swr_v1_core_set_iouring_flag(flag);
     }
@@ -155,16 +155,16 @@ fn async_set(call: &Call) {
     if let Some(value) = get(options, c"wait_signal") {
         swr_v1_core_set_wait_signal(truthy(value));
     }
-    if let Some(value) = get(options, c"dns_cache_refresh_time").and_then(Value::applied_double) {
+    if let Some(value) = get(options, c"dns_cache_refresh_time").and_then(options::setting_double) {
         DNS_REFRESH_SECONDS.store(value.to_bits(), Ordering::Relaxed);
     }
     if let Some(value) = get(options, c"thread_num")
         .or_else(|| get(options, c"min_thread_num"))
-        .and_then(Value::applied_long)
+        .and_then(options::setting_long)
     {
         swr_v1_core_set_aio_core_worker_num(bounded(value, 1));
     }
-    if let Some(value) = get(options, c"max_thread_num").and_then(Value::applied_long) {
+    if let Some(value) = get(options, c"max_thread_num").and_then(options::setting_long) {
         swr_v1_core_set_aio_worker_num(bounded(value, 1));
     }
     if let Some(value) = get(options, c"dns_lookup_random") {

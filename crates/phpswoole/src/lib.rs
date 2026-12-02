@@ -56,7 +56,7 @@ pub use module::{
 pub use optional::{set_blocking, socket_cast, socket_create};
 pub use options::{
     invalid_setting, nonnegative_setting, php_swoole_parse_to_size, set_global, setting_callable,
-    setting_ok, sw_zval_is_serializable,
+    setting_double, setting_long, setting_ok, sw_zval_is_serializable,
 };
 pub use serialize::{serialize, unserialize, unserialize_from};
 pub use swoole_rs_corebase::{Switch, built_with};

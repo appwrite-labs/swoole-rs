@@ -57,6 +57,22 @@ pub fn setting_ok() -> bool {
     !bailout::pending() && swoole_rs_zend::host::exception().is_null()
 }
 
+/// `zend::setting::get_long(value)`: the integer, or `None` when converting it raised
+/// (a bailout, or an exception such as an error handler's) and the caller must stop
+/// before applying it.
+#[must_use]
+pub fn setting_long(value: &Value) -> Option<i64> {
+    let converted = value.applied_long()?;
+    setting_ok().then_some(converted)
+}
+
+/// `zend::setting::get_double(value)`, as [`setting_long`].
+#[must_use]
+pub fn setting_double(value: &Value) -> Option<f64> {
+    let converted = value.applied_double()?;
+    setting_ok().then_some(converted)
+}
+
 /// Raise a configuration exception unless PHP already has a pending failure.
 pub fn invalid_setting(message: &CStr) {
     if setting_ok() {
