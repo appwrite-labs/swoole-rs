@@ -509,17 +509,18 @@ mod tests {
             ServerState::start_thread(serv, id, joined(id));
         }
         let interval = std::time::Duration::from_secs(30);
-        let (ready, parked) = std::sync::mpsc::sync_channel(0);
+        // Sending readiness must not park the producer and consume shutdown's unpark token.
+        let (ready, started) = std::sync::mpsc::channel();
         let (elapsed, result) = std::sync::mpsc::channel();
         state.set_running(true);
         ServerState::start_heartbeat(serv, move || {
-            ready.send(()).unwrap();
             let start = std::time::Instant::now();
+            ready.send(()).unwrap();
             std::thread::park_timeout(interval);
             elapsed.send(start.elapsed()).unwrap();
             joined(crate::state::HEARTBEAT)();
         });
-        parked.recv().unwrap();
+        started.recv().unwrap();
         join_reactor_threads(serv);
         assert!(
             result.recv().unwrap() < interval,
