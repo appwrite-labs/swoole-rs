@@ -1226,8 +1226,14 @@ mod tests {
         ) -> Result<(), crate::process::process_pool::PipeError> {
             unreachable!("loop-only fixture")
         }
-        fn alloc_workers(&self, _: u32) -> *mut crate::process::worker_record::WorkerRecord {
-            core::ptr::null_mut()
+        fn alloc_workers(
+            &self,
+            _: u32,
+        ) -> Result<
+            *mut crate::process::worker_record::WorkerRecord,
+            crate::memory::members::AllocationError,
+        > {
+            Err(crate::memory::members::AllocationError::NoMemory)
         }
         fn new_message_bus(&self) -> Option<Box<dyn std::any::Any>> {
             None

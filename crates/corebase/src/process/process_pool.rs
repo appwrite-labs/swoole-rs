@@ -13,6 +13,7 @@
 use crate::BoxCellExt;
 use crate::CCast;
 use crate::DataHead;
+use crate::memory::members::AllocationError;
 use crate::memory::{ChannelInitError, SharedChannel};
 use crate::process::task_file::Packed;
 use crate::process::worker_record::{Worker, WorkerType};
@@ -965,8 +966,10 @@ pub trait PoolNative: Sync {
     /// # Errors
     /// The stop message could not be queued.
     fn push_stop(&self, call: &PoolCall) -> Result<(), PipeError>;
-    /// `count` workers from the global memory pool, or null.
-    fn alloc_workers(&self, count: u32) -> *mut WorkerRecord;
+    /// `count` workers from the global memory pool.
+    /// # Errors
+    /// Why the pool refused them.
+    fn alloc_workers(&self, count: u32) -> Result<*mut WorkerRecord, AllocationError>;
     /// A new native message bus, owned by the pool, or None on allocation failure.
     fn new_message_bus(&self) -> Option<Box<dyn std::any::Any>>;
     /// The pool's `callback`; it runs inside the trap.
@@ -1201,6 +1204,8 @@ pub enum Op {
 pub enum Log {
     NoSysvmsg,
     TooLarge,
+    /// The global pool refused the worker records as larger than half a page.
+    Oversized,
     Alloc,
     NeedsUnixsock,
     BusExists,
@@ -1262,8 +1267,10 @@ pub(crate) trait PoolHost {
     fn push_box(&mut self, message: &[u8]) -> bool;
     /// Frees the pool's message box, if it has one, and forgets it.
     fn free_box(&mut self);
-    /// `count` workers for `create`, or null.
-    fn alloc_workers(&mut self, count: u32) -> *mut WorkerRecord;
+    /// `count` workers for `create`.
+    /// # Errors
+    /// Why the pool refused them.
+    fn alloc_workers(&mut self, count: u32) -> Result<*mut WorkerRecord, AllocationError>;
     /// A new native message bus, owned by the pool, or None on allocation failure.
     fn new_message_bus(&mut self) -> Option<Box<dyn std::any::Any>>;
     /// `sw_worker()`: this process's worker.
@@ -1392,7 +1399,7 @@ impl PoolHost for Native<'_> {
         self.pool.take_message_box().free();
     }
 
-    fn alloc_workers(&mut self, count: u32) -> *mut WorkerRecord {
+    fn alloc_workers(&mut self, count: u32) -> Result<*mut WorkerRecord, AllocationError> {
         self.native.alloc_workers(count)
     }
 
@@ -1455,6 +1462,12 @@ fn log(kind: Log, arg: u64) {
         Log::TooLarge => warning(
             c"ProcessPool::create",
             format_args!("worker_num[{arg}] is too large"),
+        ),
+        Log::Oversized => warning(
+            c"ProcessPool::create",
+            format_args!(
+                "worker_num[{arg}] is too large: GlobalMemory allocation exceeds half the chunk size"
+            ),
         ),
         Log::Alloc => sys_warning(
             if arg == 0 {
@@ -1718,11 +1731,18 @@ impl<H: PoolHost> Pool<'_, H> {
             return false;
         }
         // The count goes with the records, so `worker_num` never counts past `workers`.
-        let workers = self.h.alloc_workers(worker_num);
-        if workers.is_null() {
-            self.op(Op::Log(Log::Alloc), 0);
-            return false;
-        }
+        let workers = match self.h.alloc_workers(worker_num) {
+            Ok(workers) if !workers.is_null() => workers,
+            // The global pool serves small blocks only and refuses larger ones.
+            Err(AllocationError::InvalidSize) => {
+                self.op(Op::Log(Log::Oversized), worker_num.into());
+                return false;
+            }
+            _ => {
+                self.op(Op::Log(Log::Alloc), 0);
+                return false;
+            }
+        };
         self.set_workers(workers);
         self.set_worker_num(worker_num);
         if !self.create_message_box(SW_MESSAGE_BOX_SIZE) {
@@ -2748,8 +2768,12 @@ mod tests {
                 unsafe { record.as_mut() }.message_box.free();
             }
         }
-        fn alloc_workers(&mut self, count: u32) -> *mut WorkerRecord {
-            pointer(self.ask(Op::AllocWorkers, count.into()))
+        /// An answer of -1 is the pool's half-page refusal.
+        fn alloc_workers(&mut self, count: u32) -> Result<*mut WorkerRecord, AllocationError> {
+            match self.ask(Op::AllocWorkers, count.into()) {
+                -1 => Err(AllocationError::InvalidSize),
+                address => Ok(pointer(address)),
+            }
         }
         fn new_message_bus(&mut self) -> Option<Box<dyn std::any::Any>> {
             (self.ask(Op::NewMessageBus, 0) != 0)
@@ -2888,6 +2912,31 @@ mod tests {
             assert!(!pool.create(worker_num, 0, IpcMode::UnixSock.code(), None));
         }
         assert_eq!(ops(&pool), [Op::Log(Log::TooLarge); 3]);
+    }
+
+    /// Records past half a global pool page are refused with v6.3.0's text, not as a
+    /// failed malloc (#6058).
+    #[test]
+    fn create_reports_records_the_global_pool_refuses_as_too_large() {
+        let mut fixture = Fixture::new(0);
+        let mut script = Script::default();
+        script.answers.insert(Op::AllocWorkers, -1);
+        let mut pool = fixture.pool(script);
+        assert!(!pool.create(5000, 0, IpcMode::UnixSock.code(), None));
+        assert_eq!(ops(&pool), [Op::AllocWorkers, Op::Log(Log::Oversized)]);
+        crate::process::methods::tests::install();
+        log(Log::Oversized, 5000);
+        let warned = crate::process::methods::tests::logged("ProcessPool::create");
+        assert_eq!(
+            warned
+                .iter()
+                .map(|entry| (entry.0, entry.3.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                1,
+                "worker_num[5000] is too large: GlobalMemory allocation exceeds half the chunk size"
+            )]
+        );
     }
 
     #[test]

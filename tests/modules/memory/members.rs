@@ -304,8 +304,8 @@ fn a_permanent_word_keeps_only_its_own_page() {
     pool::init();
     let word = &pool::words::<AtomicU32>(1).unwrap()[0];
     let size = crate::constants::SW_GLOBAL_MEMORY_PAGESIZE / 2;
-    assert!(!pool::alloc(size).is_null());
-    let block = pool::alloc(size);
+    assert!(!pool::alloc(size).unwrap().is_null());
+    let block = pool::alloc(size).unwrap();
     assert!(!block.is_null());
     // The second half-page block starts a fresh mapping after both headers.
     let base = block.wrapping_byte_sub(16);
