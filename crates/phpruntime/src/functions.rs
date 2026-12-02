@@ -123,15 +123,18 @@ struct Guard {
     flags: u32,
 }
 
+/// Zend hook metadata and request callables are both keyed by the PHP symbol name.
+type Symbols<T> = HashMap<Box<[u8]>, T>;
+
 #[derive(Default)]
 struct Table {
     /// `hook_function_table`, between RINIT and RSHUTDOWN.
-    hooked: Option<HashMap<Box<[u8]>, Hooked>>,
+    hooked: Option<Symbols<Hooked>>,
     /// `ori_func_handlers` and `ori_func_arg_infos`: each function's handler
     /// and arginfo before its first hook this request.
-    originals: HashMap<Box<[u8]>, (zif_handler, *mut zend_internal_arg_info)>,
+    originals: Symbols<(zif_handler, *mut zend_internal_arg_info)>,
     /// `child_class_entries`: classes given a parent, by name.
-    children: HashMap<Box<[u8]>, ClassRef>,
+    children: Symbols<ClassRef>,
     guards: [Option<Guard>; 7],
 }
 
@@ -156,10 +159,10 @@ static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Mutex::default);
 
 /// This PHP request's library replacements, resolved, invoked and released only
 /// on its own thread.
-type Callables = HashMap<Box<[u8]>, Rc<Callable>>;
+type Callables = Symbols<Rc<Callable>>;
 
 thread_local! {
-    static CALLABLES: Cell<Callables> = Cell::new(HashMap::new());
+    static CALLABLES: Cell<Callables> = Cell::default();
 }
 
 /// `f` over this request's callables, taken out and put back without lending the
@@ -470,7 +473,7 @@ fn local_library_callables() {
             hooked
                 .iter()
                 .filter(|(_, record)| record.library)
-                .map(|(key, _)| key.to_vec().into_boxed_slice())
+                .map(|(key, _)| key.clone())
                 .collect::<Vec<_>>()
         })
     };
