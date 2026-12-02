@@ -125,7 +125,7 @@ needs a decision becomes an issue, with `needs:decision`.
 
 ## Tickets
 
-GitHub issues. Exactly one status label per open issue:
+GitHub issues. Exactly one status label per open executable issue:
 
 | Label | Meaning |
 | --- | --- |
@@ -147,6 +147,16 @@ Use GitHub's own relationships, not comments or labels:
   blocker, or file one.
 - **Goals:** a `kind:goal` issue's children are its sub-issues (`gh api -X POST
   repos/{owner}/{repo}/issues/<goal>/sub_issues -F sub_issue_id=<id of the child>`).
+  A goal tracks work and is never claimed itself: it carries no status label, and
+  `ci.py next` skips it even if labelled `status:ready`. A goal on hold says what
+  ends the hold (#5368 waits for upstream to support PHP 8.6; parked #5240 for the
+  p0 and v6.3 work to finish). Don't label a parked goal `status:ready` or invent a
+  blocker for it; actionable work blocked by another ticket uses the *Blocked*
+  relationship above (#5962).
+- **Automated dashboards**, such as Renovate's Dependency Dashboard (#2498), carry
+  no status label and are never claimed; `ci.py next` skips Renovate's issues even
+  if labelled. A ticket another bot files, such as a scheduled run's failure, is
+  executable like any other.
 
 Closed means done. Priority: `p0` (breaks agents or `main`), `p1` (next up),
 `p2` (when convenient). Kind: `kind:bug`, `kind:ci`, `kind:migration`,
