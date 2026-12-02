@@ -12,6 +12,7 @@ inputs and expected values (`cargo test -p swoole-rs-ports --all-features server
 | Upstream TEST | Rust test |
 | --- | --- |
 | `server_port.import` | `methods::tests::server_port_import` (Linux: macOS answers `SO_ACCEPTCONN` with `ENOPROTOOPT`) |
+| `server_port.create_socket_failure_can_retry` | `methods::tests::server_port_create_socket_failure_can_retry` |
 | `server_port.create` | `methods::tests::server_port_create` |
 | `server_port.dgram` | `methods::tests::server_port_dgram` |
 
