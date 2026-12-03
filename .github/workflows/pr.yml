@@ -60,8 +60,7 @@ jobs:
       - name: Check dependencies
         run: cargo deny check
       # Module structure: no module cycle, tangle, leaked field or shallow module beyond those
-      # .deslop-please.allow records. It parses the sources with Tree-sitter, whatever their cfg;
-      # --lang rust keeps it to Rust (#6032).
+      # .deslop-please.allow records for Rust on the Linux runner with default features.
       - name: Check module structure
         run: deslop-please --lang rust --allow .deslop-please.allow
 
