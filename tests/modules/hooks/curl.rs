@@ -90,11 +90,8 @@ mod recording {
     }
     pub(crate) fn wake(_waker: swoole_rs_corebase::coroutine::Waker) {}
     /// Holds a reference for the wake-up, as the real one does; the test's
-    /// `free` plays the wake-up's release of it.
+    /// `deliver` plays the wake-up's run with it.
     pub(crate) fn defer(multi: &Multi) {
-        if multi.defer_callback.replace(true) {
-            return;
-        }
         log("defer".into());
         unsafe { std::rc::Rc::increment_strong_count(multi) };
     }
@@ -124,6 +121,11 @@ fn new_multi() -> &'static Multi {
 
 fn free(multi: &Multi) {
     swr_v1_curl_multi_free(Some(Released(ptr::NonNull::from(multi))));
+}
+
+/// Runs the wake-up the recording host queued, with the reference it holds.
+fn deliver(multi: &Multi) {
+    unsafe { Rc::from_raw(multi) }.deliver_wake_up();
 }
 
 fn raw(multi: &Multi) -> *mut Multi {
@@ -293,8 +295,9 @@ fn a_waiterless_socket_event_leaves_the_reactor() {
         "both events"
     );
     multi.co.set(None);
-    assert!(!multi_deferred(multi), "not released");
+    deliver(multi);
     assert!(!multi.defer_callback.get(), "wake-up done");
+    assert!(take().is_empty(), "not released: nothing closed");
     transfer.finish();
 }
 
@@ -318,10 +321,8 @@ fn a_multi_freed_with_a_queued_wake_up_is_freed_by_the_wake_up() {
         "a released multi ignores events"
     );
     assert!(take().is_empty(), "the timer stays until the wake-up");
-    assert!(multi_deferred(multi), "the wake-up frees it");
-    assert!(!multi.defer_callback.get(), "no wake-up queued");
-    free(multi);
-    assert_eq!(take(), ["timer del"], "freed");
+    deliver(multi);
+    assert_eq!(take(), ["timer del"], "the wake-up frees it");
 }
 
 #[test]
