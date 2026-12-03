@@ -221,7 +221,7 @@ pub struct Client {
 }
 
 /// The input and protocol settings a framed receive keeps through callbacks.
-pub(crate) struct ClientFraming {
+struct ClientFraming {
     record: Cell<ClientRecord>,
     input: Cell<StringBuffer>,
     length_owner: Cell<Option<Rc<dyn std::any::Any>>>,

@@ -95,7 +95,6 @@ long-file crates/clients/src/client.rs
 long-file crates/corebase/src/process/process_pool.rs
 long-file tests/modules/hooks/system/src/process_pool.rs
 long-file tests/modules/hooks/system/src/socket.rs
-module-cycle swoole_rs_clients::client,swoole_rs_clients::framing_recv
 module-cycle swoole_rs_corebase::buffer,swoole_rs_corebase::config_state,swoole_rs_corebase::constants,swoole_rs_corebase::global,swoole_rs_corebase::host,swoole_rs_corebase::lent,swoole_rs_corebase::locks,swoole_rs_corebase::log,swoole_rs_corebase::memory,swoole_rs_corebase::net_types,swoole_rs_corebase::random,swoole_rs_corebase::resolver,swoole_rs_corebase::sys,swoole_rs_corebase::utilities
 module-cycle swoole_rs_corebase::coroutine,swoole_rs_corebase::lifecycle,swoole_rs_corebase::offload,swoole_rs_corebase::process,swoole_rs_corebase::timer,swoole_rs_corebase::tls
 module-cycle swoole_rs_corebase::coroutine::context,swoole_rs_corebase::coroutine::facade,swoole_rs_corebase::coroutine::fcontext,swoole_rs_corebase::coroutine::live,swoole_rs_corebase::coroutine::scheduler,swoole_rs_corebase::coroutine::state

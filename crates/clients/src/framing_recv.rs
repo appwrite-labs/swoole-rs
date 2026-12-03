@@ -6,7 +6,6 @@
 //! upstream function that wrote them.
 use core::ffi::{CStr, c_int};
 
-use crate::client::ClientFraming;
 use crate::protocol::{GetPackageLength, Package, Protocol};
 use swoole_rs_corebase::buffer::string::StringBuffer;
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_ERROR as LOG_ERROR, SW_LOG_WARNING as LOG_WARNING};
@@ -415,13 +414,13 @@ pub fn receive<'a, S: Source, K: Packages>(
 }
 
 pub(crate) fn client_receive(
-    client: &ClientFraming,
+    source: impl Source,
     socket: Socket<'_>,
     buffer: &mut StringBuffer,
     eof: bool,
 ) -> bool {
     let mode = if eof { Mode::Eof } else { Mode::Length };
-    receive(socket, client, buffer, mode, Callbacks, None) != Status::Err
+    receive(socket, source, buffer, mode, Callbacks, None) != Status::Err
 }
 
 /// `static ssize_t Protocol::default_length_func(const Protocol *, Socket *, PacketLength *)`.

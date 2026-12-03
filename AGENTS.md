@@ -40,9 +40,10 @@ shallow module or a field no other module read before, or that adds a member to 
 file records. It does not count: a field, shallow module, long file or wide directory already
 in the file passes however much worse it gets. Fix the structure, not the report: decide which
 module sits at which layer, and put a struct's fields behind the operations that use them.
-Lines only leave `.deslop-please.allow`; adding one needs `needs:decision`. deslop-please parses
-every source file whatever its `cfg`, so macOS and Linux report the same; still, never rewrite
-the file with `--update-allow`, which would add whatever is new.
+Lines only leave `.deslop-please.allow`; adding one needs `needs:decision`. The CI baseline covers
+Rust on the Linux runner with default features. The analyzer respects target and feature
+configuration, so other targets or `--all-features` can report different findings.
+Never rewrite the file with `--update-allow`, which would add whatever is new.
 
 Benchmarks use optimized builds and run without concurrent build or test load.
 Build, profile and benchmark output goes under the worktree's `target/` (a second
