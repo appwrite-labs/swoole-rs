@@ -6,6 +6,7 @@
 //! callbacks own their captures and operations use issued timer IDs.
 use super::{MIN_MS, MIN_SEC};
 use crate::CCast;
+use crate::reactor::{event_api, swr_v1_event_set_end_callback, swr_v1_event_set_exit_condition};
 use crate::sys::Deadline;
 use crate::timer::owner::{Owner as Timer, TimerNode};
 pub use crate::timer_key::Held;
@@ -45,14 +46,53 @@ pub fn swoole_timer_is_available() -> bool {
 
 /// `Timer *swoole_timer_create(bool manually_trigger)`: a new timer, published
 /// as this thread's.
-#[expect(
-    clippy::must_use_candidate,
-    reason = "a caller that only wants the thread's timer created ignores it"
-)]
 pub extern "C-unwind" fn swoole_timer_create(manually_trigger: bool) -> *mut c_void {
     let timer = Timer::create(manually_trigger);
     publish(timer);
+    if current().is_some_and(Timer::driven) {
+        attach();
+    }
     timer.cast()
+}
+
+/// Hooks this thread's timer to the thread's reactor: select after each loop
+/// round, keep the loop while a timer is pending, and free the timer with it.
+fn attach() {
+    swr_v1_event_set_end_callback(crate::reactor::Priority::Timer, swoole_timer_select);
+    swr_v1_event_set_exit_condition(crate::reactor::ExitCondition::Timer, idle);
+    event_api::on_destroy(destroyed);
+}
+
+/// The exit condition: no timer is pending.
+fn idle(_event_num: &mut usize) -> bool {
+    current().is_none_or(|timer| timer.count() == 0)
+}
+
+/// The reactor's destroy callback: frees this thread's timer, closing a
+/// selection a bailout of `reactor` left.
+fn destroyed(reactor: crate::reactor::Running<'_>) {
+    let Some(timer) = current() else {
+        return;
+    };
+    if reactor.with(|state| state.fields.bailout) {
+        timer.abandon();
+    }
+    swoole_timer_free();
+}
+
+/// The issued handle of the callback running on this thread, if any.
+#[must_use]
+pub fn firing() -> Option<Held> {
+    current()?.firing()
+}
+
+/// `Timer::reinit(manually_trigger)` of `timer`, hooked again to the thread's
+/// reactor when one drives it.
+pub fn owner_reinit(timer: &Timer, manually_trigger: bool) {
+    timer.reinit(manually_trigger);
+    if timer.driven() {
+        attach();
+    }
 }
 
 /// `SwooleTG.timer->count()`, or 0 without a timer.
@@ -64,13 +104,13 @@ pub fn thread_timer_count() -> usize {
 /// Whether this thread has a timer that no reactor drives (`!timer->get_reactor()`).
 #[must_use]
 pub fn thread_timer_detached() -> bool {
-    current().is_some_and(|timer| crate::timer::owner::owner_reactor(timer).is_null())
+    current().is_some_and(|timer| !timer.driven())
 }
 
 /// `SwooleTG.timer->reinit(manually_trigger)`, when this thread has a timer.
 pub fn thread_timer_reinit(manually_trigger: bool) {
     if let Some(timer) = current() {
-        crate::timer::owner::owner_reinit(timer, manually_trigger);
+        owner_reinit(timer, manually_trigger);
     }
 }
 
@@ -328,13 +368,7 @@ pub mod php {
         current().is_some()
     }
 
-    /// A retained callback of at most two words, aligned no more than a word.
-    /// The timer owns it inline. Release runs after detaching the node
-    /// and before deleting it, so a caller can defer a bailout until deletion.
-    pub trait Callback: 'static {
-        fn run(&self);
-        fn release(self);
-    }
+    pub use crate::timer::owner::Callback;
 
     /// A reserved PHP timer, confined to this thread. Dropping it cancels the
     /// empty node. No borrow of a timer spans the caller's retention operation.
