@@ -3,9 +3,7 @@
 //! `swoole::Timer` (upstream `src/core/timer.cc`, which the timer patch deletes): a
 //! Rust-owned record over the queue and its nodes, accessed by typed Rust paths.
 use crate::CCast;
-use crate::reactor::{
-    event_api, swr_v1_event_set_end_callback, swr_v1_event_set_exit_condition, thread_reactor,
-};
+use crate::reactor::{event_api, thread_reactor};
 use crate::timer::{
     Status, Timer as Queue, TimerView, absolute_msec, swr_v1_timer_backend,
     swr_v1_timer_delay_deadline, swr_v1_timer_rearm_after_add, swr_v1_timer_relative_msec,
@@ -32,11 +30,12 @@ pub struct Info {
     pub removed: bool,
 }
 
-/// The issued handle of the callback running on this thread, if any.
-#[must_use]
-pub fn firing() -> Option<crate::timer_key::Held> {
-    let timer = crate::timer::wrapper::current()?;
-    crate::timer_key::Held::new(timer.generation(), timer.lend(|queue| queue.active_id))
+/// A retained callback of at most two words, aligned no more than a word.
+/// The timer owns it inline. Release runs after detaching the node
+/// and before deleting it, so a caller can defer a bailout until deletion.
+pub trait Callback: 'static {
+    fn run(&self);
+    fn release(self);
 }
 
 /// A Rust-owned timer node; callers retain issued IDs instead of its layout. Its
@@ -60,10 +59,10 @@ impl<F: Fn() + 'static> Small<()> for Inline<F> {
     fn consume(self) {}
 }
 
-/// A [`crate::timer::php::Callback`], released when its node goes.
+/// A [`Callback`], released when its node goes.
 struct Retain<C>(C);
 
-impl<C: crate::timer::php::Callback> Small<()> for Retain<C> {
+impl<C: Callback> Small<()> for Retain<C> {
     fn run(&self) {
         self.0.run();
     }
@@ -87,7 +86,7 @@ impl TimerNode {
     }
 
     /// Install into an empty reservation; a full one aborts.
-    pub(crate) fn install<C: crate::timer::php::Callback>(&self, callback: C) {
+    pub(crate) fn install<C: Callback>(&self, callback: C) {
         self.retained.put(Retain(callback));
     }
 }
@@ -166,6 +165,11 @@ impl Owner {
 
     pub(crate) fn identity(&self) -> u64 {
         self.generation
+    }
+
+    /// The issued handle of this timer's running callback, if any.
+    pub(crate) fn firing(&self) -> Option<crate::timer_key::Held> {
+        crate::timer_key::Held::new(self.generation(), self.lend(|queue| queue.active_id))
     }
 
     /// `f` over the queue, taken out for the call and put back after it. `f` is a
@@ -250,7 +254,8 @@ impl Owner {
         (status, view, node)
     }
 
-    /// Picks the manual, reactor or system backend.
+    /// Picks the manual, reactor or system backend. The thread's timer slot hooks a
+    /// reactor-driven timer to its reactor ([`Owner::driven`]).
     fn init(&self, manually_trigger: bool) {
         let reactor = thread_reactor();
         let backend =
@@ -258,7 +263,6 @@ impl Owner {
         self.backend.set(backend);
         if backend == REACTOR {
             self.reactor.set(reactor);
-            attach();
         } else if backend != MANUAL {
             let alarm = crate::process::signal_upstream::Handler::new(alarm);
             _ = crate::process::signal_upstream::set(libc::SIGALRM, alarm, false);
@@ -279,7 +283,13 @@ impl Owner {
         }
     }
 
-    fn reinit(&self, manually_trigger: bool) {
+    /// Whether a reactor drives this timer: its backend is the reactor's.
+    pub(crate) fn driven(&self) -> bool {
+        !self.reactor.get().is_null()
+    }
+
+    /// `Timer::reinit(manually_trigger)`.
+    pub(crate) fn reinit(&self, manually_trigger: bool) {
         self.set(-1);
         self.reactor.set(std::ptr::null_mut());
         self.init(manually_trigger);
@@ -527,44 +537,6 @@ fn next_generation() -> u64 {
     }
 }
 
-/// Hooks this thread's timer to the thread's reactor: select after each loop
-/// round, keep the loop while a timer is pending, and free the timer with it.
-fn attach() {
-    swr_v1_event_set_end_callback(
-        crate::reactor::Priority::Timer,
-        crate::timer::wrapper::swoole_timer_select,
-    );
-    swr_v1_event_set_exit_condition(crate::reactor::ExitCondition::Timer, idle);
-    event_api::on_destroy(destroyed);
-}
-
-/// The exit condition: no timer is pending.
-fn idle(_event_num: &mut usize) -> bool {
-    crate::timer::wrapper::current().is_none_or(|timer| timer.count() == 0)
-}
-
-/// The reactor's destroy callback: frees this thread's timer, closing a
-/// selection a bailout of `reactor` left.
-fn destroyed(reactor: crate::reactor::Running<'_>) {
-    let Some(timer) = crate::timer::wrapper::current() else {
-        return;
-    };
-    if reactor.with(|state| state.fields.bailout) {
-        timer.abandon();
-    }
-    crate::timer::wrapper::swoole_timer_free();
-}
-
-/// `Timer::get_reactor()`.
-pub(crate) fn owner_reactor(timer: &Owner) -> *mut c_void {
-    timer.reactor.get()
-}
-
-/// `Timer::reinit(manually_trigger)`.
-pub fn owner_reinit(timer: &Owner, manually_trigger: bool) {
-    timer.reinit(manually_trigger);
-}
-
 /// `tests/modules/timer/probe.cc`'s scenarios, with `test_adapter.py`'s expected values:
 /// a manual timer whose nodes log their callback (the label) and destructor (the
 /// label in lower case).
@@ -601,7 +573,7 @@ mod tests {
         hooks: Rc<Hooks>,
     }
 
-    impl crate::timer::php::Callback for Hook {
+    impl Callback for Hook {
         fn run(&self) {
             (self.hooks.call.borrow_mut())(self.timer, self.hooks.id.get());
         }
