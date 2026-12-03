@@ -106,6 +106,14 @@ impl<T> TempFile<T> {
         }
     }
 
+    /// Finish the file with `close`, which consumes it and reports whether it
+    /// succeeded: then the guard that keeps owning the name, else none, the name
+    /// removed.
+    pub fn finish(self, close: impl FnOnce(T) -> bool) -> Option<TempFile<()>> {
+        close(DropGuard::dismiss(self.file))
+            .then(|| TempFile::from_parts(DropGuard::dismiss(self.path), ()))
+    }
+
     /// Transfer the name and file to their next owner.
     #[must_use]
     pub fn persist(self) -> (CString, T) {

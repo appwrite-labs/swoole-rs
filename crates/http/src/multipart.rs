@@ -94,6 +94,44 @@ mod tests {
         assert!(!close_upload_file(upload, None));
     }
 
+    /// An upload finished with a failed flush leaves no file behind; a finished one
+    /// keeps its file until its guard goes.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires /dev/full")]
+    #[cfg_attr(miri, ignore = "requires /dev/full and mkstemp")]
+    fn finishing_an_upload_keeps_its_file_only_on_success() {
+        use swoole_rs_corebase::ossupport::TempFile;
+        let exists = |path: &std::ffi::CStr| std::path::Path::new(path.to_str().unwrap()).exists();
+
+        let mut template = *b"/tmp/swoole.upload.XXXXXX\0";
+        let upload = TempFile::create(&mut template).unwrap();
+        let path = upload.path().to_owned();
+        let mut upload = upload.map_file(|_| {
+            BufWriter::with_capacity(1024, File::options().write(true).open("/dev/full").unwrap())
+        });
+        assert_eq!(upload.file.write(b"x").unwrap(), 1);
+        assert!(
+            upload
+                .finish(|file| close_upload_file(file, None))
+                .is_none(),
+            "flush failed"
+        );
+        assert!(!exists(&path), "the abandoned file is removed");
+
+        let mut template = *b"/tmp/swoole.upload.XXXXXX\0";
+        let mut upload = TempFile::create(&mut template)
+            .unwrap()
+            .map_file(BufWriter::new);
+        upload.file.write_all(b"x").unwrap();
+        let finished = upload
+            .finish(|file| close_upload_file(file, None))
+            .expect("closed");
+        assert!(exists(finished.path()), "kept until handed off");
+        let path = finished.path().to_owned();
+        drop(finished);
+        assert!(!exists(&path), "removed with its guard");
+    }
+
     #[test]
     fn filename_stops_with_identical_destructive_cookie_state() {
         for input in [
