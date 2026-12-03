@@ -219,7 +219,7 @@ struct Wake(Rc<Multi>);
 
 impl event_api::Deferred for Wake {
     fn run(self) {
-        crate::deliver_wake_up(self.0);
+        self.0.deliver_wake_up();
     }
 
     /// A reactor freed first runs no wake-up, as `swoole_event_defer`'s queue,

@@ -125,7 +125,7 @@ fn free(multi: &Multi) {
 
 /// Runs the wake-up the recording host queued, with the reference it holds.
 fn deliver(multi: &Multi) {
-    deliver_wake_up(unsafe { Rc::from_raw(multi) });
+    unsafe { Rc::from_raw(multi) }.deliver_wake_up();
 }
 
 fn raw(multi: &Multi) -> *mut Multi {
