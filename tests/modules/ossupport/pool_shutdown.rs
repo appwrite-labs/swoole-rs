@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::{Arc, Barrier, mpsc};
+use std::ptr;
+use std::sync::{Arc, Barrier, atomic::AtomicPtr, mpsc};
 
 struct Task {
     id: usize,
@@ -118,4 +119,48 @@ fn withdrawing_one_origins_queue_keeps_other_work() {
     );
     pool.shutdown();
     assert!(outcomes.try_recv().is_err(), "every token consumed once");
+}
+
+/// The pool [`discard_probing`] checks the queue lock of.
+static PROBED: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
+
+/// Reports, for the task, whether the probed pool's queue lock is free.
+extern "C" fn discard_probing(token: usize) {
+    let task = unsafe { Box::from_raw(token as *mut Task) };
+    let pool = unsafe { &*PROBED.load(Ordering::Acquire) };
+    let free = pool.state.try_lock().is_ok();
+    task.started.send((task.id, free)).unwrap();
+}
+
+#[test]
+fn selective_discard_runs_hooks_outside_the_queue_lock() {
+    let pool = Box::into_raw(Box::new(Pool::new(
+        config(1, 1, 1, 0.0, 0.0),
+        PoolHooks {
+            discard: discard_probing,
+            ..tests::HOOKS
+        },
+    )));
+    PROBED.store(pool, Ordering::Release);
+    let pool = unsafe { &*pool };
+    let (started, outcomes) = mpsc::channel();
+    let tokens: Vec<usize> = (0..4).map(|id| task(id, &started, None)).collect();
+    // Queued with no worker to take them.
+    lock(&pool.state)
+        .queue
+        .extend(tokens.iter().map(|&token| (token, Instant::now())));
+    pool.discard_pending(&[tokens[2], tokens[0]]);
+    assert_eq!(outcomes.try_recv(), Ok((0, true)), "queue order, lock free");
+    assert_eq!(outcomes.try_recv(), Ok((2, true)), "queue order, lock free");
+    let left: Vec<usize> = lock(&pool.state)
+        .queue
+        .iter()
+        .map(|&(token, _)| token)
+        .collect();
+    assert_eq!(left, [tokens[1], tokens[3]], "the rest stays, in order");
+    pool.discard_pending(&left);
+    assert_eq!(outcomes.try_recv(), Ok((1, true)), "each token once");
+    assert_eq!(outcomes.try_recv(), Ok((3, true)), "each token once");
+    assert!(outcomes.try_recv().is_err(), "every token consumed once");
+    unsafe { drop(Box::from_raw(ptr::from_ref(pool).cast_mut())) };
 }

@@ -223,16 +223,20 @@ impl Pool {
     }
 
     /// Withdraw this reactor's queued tokens before waiting for its running jobs.
+    /// As [`Pool::shutdown`], the tokens leave the queue under its lock and the discard
+    /// hook runs after it is released: other reactors' workers and dispatchers need it.
     pub(crate) fn discard_pending(&self, tokens: &[usize]) {
-        let mut state = lock(&self.state);
-        state.queue.retain(|(token, _)| {
-            if tokens.contains(token) {
-                (self.hooks.discard)(*token);
-                false
-            } else {
-                true
-            }
-        });
+        let withdrawn: Vec<usize> = {
+            let mut state = lock(&self.state);
+            let (withdrawn, kept) = std::mem::take(&mut state.queue)
+                .into_iter()
+                .partition(|(token, _)| tokens.contains(token));
+            state.queue = kept;
+            withdrawn.into_iter().map(|(token, _)| token).collect()
+        };
+        for token in withdrawn {
+            (self.hooks.discard)(token);
+        }
     }
 
     fn work(&self, core: bool, key: usize) {
