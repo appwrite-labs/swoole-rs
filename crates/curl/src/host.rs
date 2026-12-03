@@ -214,16 +214,12 @@ pub(crate) fn wake(waker: swoole_rs_corebase::coroutine::Waker) {
     waker.wake();
 }
 
-/// A multi's queued wake-up, which holds the multi. `defer` marks the multi before it
-/// queues one, and `swr_v1_curl_multi_free` leaves a marked multi to its wake-up.
+/// A multi's queued wake-up, which holds the multi until the engine delivers it.
 struct Wake(Rc<Multi>);
 
 impl event_api::Deferred for Wake {
     fn run(self) {
-        if crate::multi_deferred(&self.0) {
-            // Released while the wake-up was queued: this is its last reference.
-            self.0.close();
-        }
+        crate::deliver_wake_up(self.0);
     }
 
     /// A reactor freed first runs no wake-up, as `swoole_event_defer`'s queue,
@@ -237,12 +233,8 @@ impl event_api::Deferred for Wake {
     }
 }
 
-/// `swoole_event_defer` of the multi's wake-up, unless one is queued; nothing without
-/// an event loop.
+/// `swoole_event_defer` of the multi's wake-up; nothing without an event loop.
 pub(crate) fn defer(multi: &Multi) {
-    if multi.defer_callback.replace(true) {
-        return;
-    }
     if let Some(multi) = multi.this.upgrade() {
         _ = event_api::swoole_event_defer_value(Wake(multi));
     }

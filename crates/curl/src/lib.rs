@@ -676,7 +676,14 @@ impl Multi {
         {
             self.activate(&socket);
         }
-        (self.host.defer)(self);
+        self.queue_wake_up();
+    }
+
+    /// Has the host queue a wake-up of the waiting coroutine, unless one is queued.
+    fn queue_wake_up(&self) {
+        if !self.defer_callback.replace(true) {
+            (self.host.defer)(self);
+        }
     }
 }
 
@@ -780,17 +787,18 @@ pub fn swr_v1_curl_multi_exec(multi: &Multi, handle: &Handle) -> CURLcode {
     multi.exec(handle)
 }
 
-/// The multi's deferred wake-up: resume its waiting coroutine. True when
-/// [`swr_v1_curl_multi_free`] released the multi meanwhile: close it now.
-fn multi_deferred(this: &Multi) -> bool {
-    this.defer_callback.set(false);
-    if this.released.get() {
-        return true;
+/// The multi's deferred wake-up, with the reference it holds: resume the waiting
+/// coroutine or, when [`swr_v1_curl_multi_free`] released the multi meanwhile, close
+/// it before that last reference goes.
+fn deliver_wake_up(multi: Rc<Multi>) {
+    multi.defer_callback.set(false);
+    if multi.released.get() {
+        multi.close();
+    } else if let Some(waker) = multi.co.get().and_then(|waiter| waiter.waker) {
+        (multi.host.wake)(waker);
     }
-    if let Some(waker) = this.co.get().and_then(|waiter| waiter.waker) {
-        (this.host.wake)(waker);
-    }
-    false
+    // The wake-up's reference: the last one when the multi was released.
+    drop(multi);
 }
 
 /// A reactor event (`CURL_CSELECT_*` in `bitmask`) on a cURL socket.

@@ -36,7 +36,6 @@ field-leak swoole_rs_corebase::reactor::handlers::Handlers::defaults
 field-leak swoole_rs_corebase::reactor::poll::PollSnapshot::entries
 field-leak swoole_rs_corebase::reactor::socket::SocketMarks::reactor
 field-leak swoole_rs_corebase::tls::owned::Lent::owner
-field-leak swoole_rs_curl::Multi::defer_callback
 field-leak swoole_rs_curl::Multi::released
 field-leak swoole_rs_curl::Multi::this
 field-leak swoole_rs_curl::Multi::timer
