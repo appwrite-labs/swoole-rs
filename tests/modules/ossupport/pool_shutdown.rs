@@ -134,15 +134,15 @@ extern "C" fn discard_probing(token: usize) {
 
 #[test]
 fn selective_discard_runs_hooks_outside_the_queue_lock() {
-    let pool = Box::into_raw(Box::new(Pool::new(
+    let raw = Box::into_raw(Box::new(Pool::new(
         config(1, 1, 1, 0.0, 0.0),
         PoolHooks {
             discard: discard_probing,
             ..tests::HOOKS
         },
     )));
-    PROBED.store(pool, Ordering::Release);
-    let pool = unsafe { &*pool };
+    PROBED.store(raw, Ordering::Release);
+    let pool = unsafe { &*raw };
     let (started, outcomes) = mpsc::channel();
     let tokens: Vec<usize> = (0..4).map(|id| task(id, &started, None)).collect();
     // Queued with no worker to take them.
@@ -162,5 +162,6 @@ fn selective_discard_runs_hooks_outside_the_queue_lock() {
     assert_eq!(outcomes.try_recv(), Ok((1, true)), "each token once");
     assert_eq!(outcomes.try_recv(), Ok((3, true)), "each token once");
     assert!(outcomes.try_recv().is_err(), "every token consumed once");
-    unsafe { drop(Box::from_raw(ptr::from_ref(pool).cast_mut())) };
+    // Through the allocation's own pointer: `pool` only reads it.
+    unsafe { drop(Box::from_raw(raw)) };
 }
