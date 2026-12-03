@@ -750,11 +750,10 @@ impl<A: FnMut(usize) -> bool, R: FnMut(usize) -> bool> Parts<'_> for Rewrite<'_,
         let form = form_of(self.request);
         form.disposition_seen = false;
         if let Some(upload) = form.fp.take() {
-            let upload = upload.map_file(|file| crate::close_upload_file(file, None));
-            if !*upload.file {
+            let Some(upload) = upload.finish(|file| crate::close_upload_file(file, None)) else {
                 (self.request.excepted, self.request.unavailable) = (true, true);
                 return Flow::Pause;
-            }
+            };
             // Its write buffer is gone; the list may grow by a doubling.
             let (length, capacity) = (form.uploads.len(), form.uploads.capacity());
             let grow = if length == capacity {
@@ -783,7 +782,7 @@ impl<A: FnMut(usize) -> bool, R: FnMut(usize) -> bool> Parts<'_> for Rewrite<'_,
                     reason = "a file is opened only below MAX_UPLOAD_FILES and taken once at part end"
                 )
             )]
-            form.uploads.push(upload.map_file(drop));
+            form.uploads.push(upload);
             return self.append_metadata(&[b"\r\nSwoole-Upload-File\r\n"]);
         }
         self.append_metadata(&[b"\r\n"])
