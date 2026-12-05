@@ -1,0 +1,20 @@
+~‘0
+okie: OO.1
+
+PUT *jj? HTTP/1.1
+Content-Length:050
+
+
+§~‘0ÿ5
+hello
+6;t=1
+ w½rld
+0
+%%%%TP/1.1
+
+PUT *jj? HTTP/1.1
+OOer:
+Content-Length:0
+
+PUT *jT
+Content-Length:
