@@ -543,16 +543,15 @@ impl Table {
     #[must_use]
     pub fn available_slices(&self) -> u32 {
         let Some(pool) = self.pool() else { return 0 };
-        _ = self.mutex.lock();
-        let (spare, _) = pool.slices();
-        _ = self.mutex.unlock();
-        spare
+        self.mutex
+            .with_lock(|| pool.available_slices())
+            .unwrap_or(0)
     }
 
     /// All collision rows (0 before `create`).
     #[must_use]
     pub fn total_slices(&self) -> u32 {
-        self.pool().map_or(0, |pool| pool.slices().1)
+        self.pool().map_or(0, Fixed::total_slices)
     }
 
     /// A created table's bucket row (see the invariant); callers keep `index < size`.
@@ -617,9 +616,12 @@ impl Table {
                 }
                 self.conflict_count.fetch_add(1, Ordering::Relaxed);
                 self.conflict_max_level.fetch_max(level, Ordering::Relaxed);
-                let Some(fresh) = self.alloc_row() else {
-                    (self.error)(SW_ERROR_MALLOC_FAIL);
-                    return ptr::null_mut();
+                let fresh = match self.alloc_row() {
+                    Ok(row) => row,
+                    Err(error) => {
+                        (self.error)(error);
+                        return ptr::null_mut();
+                    }
                 };
                 self.claim(fresh, key);
                 found |= NEW_ROW;
@@ -716,12 +718,12 @@ impl Table {
         let (_, data) = locked.row.take()?;
         let value = snapshot(data)?;
         if let Some(previous) = previous {
-            previous.set_next(row.next());
-            self.free_row(row);
+            self.free_row(row, || previous.set_next(row.next()))?;
         } else if let Some(next) = row.next() {
-            root.set_next(next.next());
-            root.take(next, self.item_size);
-            self.free_row(next);
+            self.free_row(next, || {
+                root.set_next(next.next());
+                root.take(next, self.item_size);
+            })?;
         } else {
             root.clear();
         }
@@ -730,26 +732,24 @@ impl Table {
         Some(value)
     }
 
-    fn alloc_row(&self) -> Option<Live> {
-        _ = self.mutex.lock();
-        // Under the table's mutex.
-        let row = self
-            .pool()
-            .map_or(ptr::null_mut(), fixed::alloc)
-            .cast::<Row>();
-        _ = self.mutex.unlock();
-        Live::of(row)
+    fn alloc_row(&self) -> Result<Live, c_int> {
+        let pool = self.pool().ok_or(SW_ERROR_MALLOC_FAIL)?;
+        self.mutex
+            .with_lock(|| Live::of(fixed::alloc(pool).cast()))?
+            .ok_or(SW_ERROR_MALLOC_FAIL)
     }
 
-    /// Return a collision row no chain links any more.
-    fn free_row(&self, row: Live) {
-        _ = self.mutex.lock();
-        row.clear();
-        // A row this pool allocated, under the table's mutex.
-        if let Some(pool) = self.pool() {
-            fixed::free(pool, row.0.cast());
-        }
-        _ = self.mutex.unlock();
+    /// Reserve access to the pool before unlinking the row so a failed delete
+    /// leaves the bucket chain and its accounting intact.
+    fn free_row(&self, row: Live, unlink: impl FnOnce()) -> Option<()> {
+        let pool = self.pool()?;
+        self.mutex
+            .with_lock(|| {
+                unlink();
+                row.clear();
+                fixed::free(pool, row.0.cast());
+            })
+            .ok()
     }
 
     /// Copy `row`'s key and column data (zeros for `None`) to the cursor's row,
@@ -1013,10 +1013,10 @@ impl Handle {
         self.cursor.with_taken(|slot| {
             let cursor = slot.as_mut()?;
             let table = &*self.table;
-            _ = table.iterator_mutex.lock();
-            let result = step(cursor, ROW + table.item_size);
-            _ = table.iterator_mutex.unlock();
-            Some(result)
+            table
+                .iterator_mutex
+                .with_lock(|| step(cursor, ROW + table.item_size))
+                .ok()
         })
     }
 

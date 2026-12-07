@@ -107,12 +107,12 @@ impl FixedPool {
 
     /// `uint32_t FixedPool::get_number_of_spare_slice() const`.
     fn spare(&self) -> u32 {
-        self.header().slices().0
+        self.header().available_slices()
     }
 
     /// `uint32_t FixedPool::get_number_of_total_slice() const`.
     fn total(&self) -> u32 {
-        self.header().slices().1
+        self.header().total_slices()
     }
 
     /// `uint32_t FixedPool::get_slice_size() const`.

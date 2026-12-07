@@ -94,6 +94,8 @@ struct SpinRef<'a>(&'a Spin);
 // hold, destroying a held one) as an error code. None keeps a reference past its
 // return, and the deadline is read during the call.
 unsafe extern "C" {
+    #[cfg(test)]
+    safe fn pthread_mutexattr_settype(attr: &mut Words<MUTEX_ATTR>, kind: c_int) -> c_int;
     safe fn pthread_mutexattr_init(attr: &mut Words<MUTEX_ATTR>) -> c_int;
     #[cfg(not(miri))]
     safe fn pthread_mutexattr_setpshared(attr: &mut Words<MUTEX_ATTR>, shared: c_int) -> c_int;
@@ -667,6 +669,34 @@ impl SharedMutex {
     /// pthread's errno.
     pub fn unlock(&self) -> Result<(), c_int> {
         pthread_result(pthread_mutex_unlock(MutexRef(&self.lock)))
+    }
+
+    /// Runs `work` on the acquiring thread while it holds the mutex.
+    pub(crate) fn with_lock<T>(&self, work: impl FnOnce() -> T) -> Result<T, c_int> {
+        struct Unlock<'a>(&'a SharedMutex);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                if self.0.unlock().is_err() {
+                    crate::fatal("could not release a held shared mutex");
+                }
+            }
+        }
+
+        self.lock()?;
+        let _guard = Unlock(self);
+        Ok(work())
+    }
+
+    /// Give a test's idle mutex a deterministic acquisition error on recursive lock.
+    #[cfg(test)]
+    pub(crate) fn reset_errorchecking(&mut self) {
+        self.destroy();
+        assert_eq!(pthread_mutexattr_init(&mut self.attr), 0);
+        assert_eq!(
+            pthread_mutexattr_settype(&mut self.attr, PTHREAD_MUTEX_ERRORCHECK),
+            0
+        );
+        assert_eq!(pthread_mutex_init(&mut self.lock, &self.attr), 0);
     }
 
     /// Destroys the mutex `init` made. pthread refuses to destroy a held one, and
