@@ -1,7 +1,23 @@
 """Wall-clock counter summaries and bounded, response-validated WebSocket load."""
+import contextlib
+import io
+import sys
 import unittest
 from unittest.mock import Mock, patch
-from benchmarks.wall import summary, websocket
+from benchmarks.memory import measure
+from benchmarks.wall import run, summary, websocket
+
+
+class ServerStartup(unittest.TestCase):
+    def test_benchmarks_report_server_exit_and_diagnostic(self):
+        engine = Mock()
+        engine.name = 'candidate'
+        engine.command.return_value = [sys.executable, '-c', 'import sys; print("fixture startup failure"); sys.exit(255)']
+        for benchmark in (run, measure):
+            with self.subTest(benchmark=benchmark.__name__), contextlib.redirect_stderr(io.StringIO()) as log:
+                with self.assertRaisesRegex(RuntimeError, r'candidate: PHP exited during startup \(255\)'):
+                    benchmark(engine, 'plaintext', 1, 1, 1)
+                self.assertIn('fixture startup failure', log.getvalue())
 
 
 def row(task_clock):

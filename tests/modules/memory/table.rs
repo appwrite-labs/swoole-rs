@@ -351,6 +351,55 @@ fn collisions_chain_and_deleting_the_root_promotes_the_next() {
 }
 
 #[test]
+fn failed_pool_lock_preserves_collision_rows_and_pool_capacity() {
+    let mut table = three_columns(64, 0.2);
+    table.get_mut().set_hash(collide);
+    table.get_mut().table.mutex.reset_errorchecking();
+    let t = table.get();
+    put(t, b"root", 1);
+    put(t, b"collision", 2);
+    let spare = t.available_slices();
+
+    assert_eq!(t.mutex.lock(), Ok(()));
+    assert_eq!(t.available_slices(), 0);
+    assert!(!t.lock_set(b"new").unwrap().found());
+    assert_eq!(ERRORS.with(RefCell::take), [libc::EDEADLK]);
+    assert!(!t.del(b"root"));
+    assert!(!t.del(b"collision"));
+    assert_eq!(t.mutex.unlock(), Ok(()), "the original lock is still held");
+
+    assert_eq!(t.available_slices(), spare);
+    assert_eq!(
+        (read(t, b"root"), read(t, b"collision")),
+        (Some(1), Some(2))
+    );
+    assert_eq!((t.count(), t.stats().delete_count), (2, 0));
+}
+
+#[test]
+fn failed_iterator_lock_preserves_the_cursor() {
+    let mut table = three_columns(64, 0.2);
+    table.get_mut().table.iterator_mutex.reset_errorchecking();
+    let t = table.get();
+    put(t, b"only", 1);
+    t.forward();
+    assert_eq!(t.current_row().unwrap().key(), b"only");
+
+    assert_eq!(t.iterator_mutex.lock(), Ok(()));
+    t.rewind();
+    assert!(t.current_row().is_none());
+    assert_eq!(
+        t.iterator_mutex.unlock(),
+        Ok(()),
+        "the original lock is still held"
+    );
+
+    assert_eq!(t.current_row().unwrap().key(), b"only");
+    t.forward();
+    assert_eq!(t.current_row().unwrap().key(), b"");
+}
+
+#[test]
 fn exhaustion_keeps_the_root_locked_and_flags_untouched() {
     let mut table = three_columns(64, 0.2);
     table.get_mut().set_hash(collide);

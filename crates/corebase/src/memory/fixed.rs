@@ -58,13 +58,14 @@ impl Fixed {
         Some(unsafe { &*header })
     }
 
-    /// Spare and total slices, as `get_number_of_spare_slice` and
-    /// `get_number_of_total_slice` read them.
-    pub(crate) fn slices(&self) -> (u32, u32) {
-        (
-            self.slice_num.wrapping_sub(self.slice_use.get()),
-            self.slice_num,
-        )
+    /// Spare slices, read under the pool owner's lock.
+    pub(crate) fn available_slices(&self) -> u32 {
+        self.slice_num.wrapping_sub(self.slice_use.get())
+    }
+
+    /// Capacity, fixed when the pool is created.
+    pub(crate) fn total_slices(&self) -> u32 {
+        self.slice_num
     }
 }
 

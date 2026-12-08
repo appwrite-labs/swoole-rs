@@ -10,7 +10,7 @@ inputs:
   php:
     description: >-
       'latest' upgrades PHP to the newest release; a package version installs exactly
-      that one (what an extension was built against). Empty leaves the image's PHP.
+      that one (what an extension was built against). Empty keeps the installed package version.
     default: ''
 outputs:
   php:
@@ -41,7 +41,7 @@ runs:
           apt-${{ runner.os }}-${{ steps.week.outputs.sources }}-${{ steps.week.outputs.week }}-
           apt-${{ runner.os }}-${{ steps.week.outputs.sources }}-
     - shell: bash
-      run: APT_CACHE="$PWD/.apt-cache" .devcontainer/install.sh --runner-mirrors ${{ inputs.runtime == 'true' && '--runtime' || '' }} ${{ inputs.packages }}
+      run: APT_CACHE="$PWD/.apt-cache" .devcontainer/install.sh --runner-mirrors --php-series 8.3 ${{ inputs.runtime == 'true' && '--runtime' || '' }} ${{ inputs.packages }}
     - if: github.ref == 'refs/heads/main' && steps.apt.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
@@ -67,5 +67,14 @@ runs:
         elif [ -n "$WANT" ] && [ "$(version)" != "$WANT" ]; then
           sudo apt-get update -q && sudo apt-get install -yq --allow-downgrades $(installed | sed "s/\$/=$WANT/")
         fi
-        echo "version=$(version)" >> "$GITHUB_OUTPUT"
+        sudo update-alternatives --set php /usr/bin/php8.3
+        if [ "${{ inputs.runtime }}" != true ]; then
+          sudo update-alternatives --set php-config /usr/bin/php-config8.3
+          sudo update-alternatives --set phpize /usr/bin/phpize8.3
+          test "$(php-config --version)" = "$(php -n -r 'echo PHP_VERSION;')"
+        fi
+        test "$(php -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')" = 8.3
+        package_version=$(version)
+        echo "version=$package_version" >> "$GITHUB_OUTPUT"
+        echo "PHP_CLI_CONF_D=$(php -n -r 'echo PHP_CONFIG_FILE_SCAN_DIR;')" >> "$GITHUB_ENV"
         echo "runner image $ImageVersion; php $(php -r 'echo PHP_VERSION;'); php8.3-common $(version)"

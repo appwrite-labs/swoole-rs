@@ -33,7 +33,7 @@ jobs:
       - name: Set variant options
         run: |
           php=php abi='--php-extension sockets'
-          run=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' /etc/php/*/cli/conf.d/*.ini | sed 's/\.so$//' | tr '\n' ' ')
+          run=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' "$PHP_CLI_CONF_D"/*.ini | sed 's/\.so$//' | tr '\n' ' ')
           case $VARIANT in
             # Upstream's own io_uring CI (SWOOLE_IOURING), and the families whose paths io_uring
             # replaces (System::sleep, waitpid, coroutine locks).

@@ -19,6 +19,8 @@ if [ "${1:-}" = --runner-mirrors ]; then
         /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || :
     exec "$0" "$@"
 fi
+php_package=php
+if [ "${1:-}" = --php-series ]; then php_package="php$2"; shift 2; fi
 build=true
 if [ "${1:-}" = --runtime ]; then build=false; shift; fi
 export DEBIAN_FRONTEND=noninteractive
@@ -51,8 +53,13 @@ install() {
         set -- php-cli gcc libstdc++6 libpcre2-8-0 libssl3t64 libc-ares2 zlib1g libnghttp2-14 \
             libpq5 libcurl4t64 libssh2-1t64 libbrotli1 libzstd1 libodbc2 libsqlite3-0 libffi8 "$@"
     fi
-    apt_run install -yq --no-install-recommends \
-        php-sqlite3 php-curl php-xml php-mbstring python3 composer git ca-certificates curl locales iproute2 procps strace "$@"
+    set -- php-sqlite3 php-curl php-xml php-mbstring python3 composer git ca-certificates curl locales iproute2 procps strace "$@"
+    local package packages=()
+    for package do
+        case "$package" in php-*) package="$php_package-${package#php-}";; esac
+        packages+=("$package")
+    done
+    apt_run install -yq --no-install-recommends "${packages[@]}"
 }
 # Cached indexes (refreshed weekly by the cache key) are enough when every package
 # is cached too; if one isn't and the mirror has moved on, refresh and retry once.

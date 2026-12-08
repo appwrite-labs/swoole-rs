@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import resource
 import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -24,8 +23,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.branch_probe import probe
-from benchmarks.callgrind import WORKLOADS, send, wait_for_port
-from tools.harness import ROOT, parse_engines
+from benchmarks.callgrind import WORKLOADS, send
+from tools.harness import ROOT, parse_engines, server
 from corpus.run import WebSocket
 
 EVENTS = ['task-clock', 'cycles', 'instructions', 'branch-misses', 'cache-misses']
@@ -101,15 +100,8 @@ def percentile(sorted_values, p):
 
 def run(engine, workload, connections, seconds, warmup, websocket_pipeline=32, wrk_threads=2):
     directory, method, path, payload = WORKLOADS[workload][:4]
-    with socket.socket() as reservation:
-        reservation.bind(('127.0.0.1', 0))
-        port = reservation.getsockname()[1]
-    with tempfile.TemporaryDirectory() as data, tempfile.NamedTemporaryFile('r') as counts:
-        proc = subprocess.Popen(engine.command(ROOT / directory / 'server.php'),
-                                env={**os.environ, 'TEST_PORT': str(port), 'TEST_DATA': data},
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        try:
-            wait_for_port(port, proc)
+    with tempfile.NamedTemporaryFile('r') as counts:
+        with server(engine, ROOT / directory / 'server.php', startup_timeout=180) as (port, proc):
             send(port, WORKLOADS[workload], warmup)  # also checks every response body
             perf = subprocess.Popen(['perf', 'stat', '-x,', '-e', ','.join(EVENTS), '-o', counts.name,
                                      '-p', ','.join(session_pids(proc.pid))])
@@ -126,9 +118,6 @@ def run(engine, workload, connections, seconds, warmup, websocket_pipeline=32, w
             elapsed, client = time.monotonic() - start, client_seconds() - client
             perf.send_signal(signal.SIGINT)
             perf.wait(timeout=30)
-        finally:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=60)
         counters = {}
         for line in counts:
             fields = line.split(',')
