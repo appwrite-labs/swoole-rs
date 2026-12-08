@@ -86,7 +86,7 @@ jobs:
         run: python3 corpus/upstream/inventory.py --shard ${{ matrix.index }}/6 --output target/phpt/manifest.json
       - name: List extensions
         id: extensions
-        run: echo "args=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' /etc/php/*/cli/conf.d/*.ini | sed 's/\.so$//' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+        run: echo "args=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' "$PHP_CLI_CONF_D"/*.ini | sed 's/\.so$//' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       - name: Run PHPTs
         run: >
           python3 corpus/upstream/run.py --manifest target/phpt/manifest.json --timeout 60 --external-network
@@ -125,7 +125,7 @@ jobs:
       # extension loads first, as for the PHPTs.
       - name: List PHP extensions
         id: extensions
-        run: echo "args=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' /etc/php/*/cli/conf.d/*.ini | sed 's/\.so$//' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+        run: echo "args=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' "$PHP_CLI_CONF_D"/*.ini | sed 's/\.so$//' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       # Failed cases still count toward coverage; a run that wrote no report is a broken harness.
       - name: Run corpus apps
         run: >
