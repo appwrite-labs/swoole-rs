@@ -22,20 +22,16 @@ median over --repetitions. Linux only.
 import argparse
 import http.client
 import json
-import os
 from pathlib import Path
-import signal
 import socket
 import statistics
-import subprocess
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from benchmarks.callgrind import WORKLOADS, h2_frame, send, wait_for_port
+from benchmarks.callgrind import WORKLOADS, h2_frame, send
 from benchmarks.wall import session_pids
-from tools.harness import ROOT, parse_engines
+from tools.harness import ROOT, parse_engines, server
 from corpus.run import WebSocket
 
 FIELDS = {'Pss': ['pss'], 'Rss': ['rss'], 'Private_Clean': ['uss'], 'Private_Dirty': ['uss', 'dirty']}
@@ -86,26 +82,15 @@ def settled(sid):
 
 
 def measure(engine, workload, connections, requests, warmup):
-    with socket.socket() as reservation:
-        reservation.bind(('127.0.0.1', 0))
-        port = reservation.getsockname()[1]
-    with tempfile.TemporaryDirectory() as data:
-        proc = subprocess.Popen(engine.command(ROOT / WORKLOADS[workload][0] / 'server.php'),
-                                env={**os.environ, 'TEST_PORT': str(port), 'TEST_DATA': data},
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        try:
-            wait_for_port(port, proc)
-            send(port, WORKLOADS[workload], warmup)
-            idle = settled(proc.pid)
-            send(port, WORKLOADS[workload], requests)
-            after = settled(proc.pid)
-            held = [hold(port, WORKLOADS[workload]) for _ in range(connections)]
-            loaded = settled(proc.pid)
-            for conn in held:
-                conn.close()
-        finally:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=60)
+    with server(engine, ROOT / WORKLOADS[workload][0] / 'server.php', startup_timeout=180) as (port, proc):
+        send(port, WORKLOADS[workload], warmup)
+        idle = settled(proc.pid)
+        send(port, WORKLOADS[workload], requests)
+        after = settled(proc.pid)
+        held = [hold(port, WORKLOADS[workload]) for _ in range(connections)]
+        loaded = settled(proc.pid)
+        for conn in held:
+            conn.close()
     return {'idle': idle, 'after': after, 'held': loaded}
 
 
