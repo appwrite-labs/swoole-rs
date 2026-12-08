@@ -15,7 +15,7 @@ iouring = ["dep:io-uring", "dep:openssl-sys"]
 ssh2 = ["dep:swoole-rs-ssh2-sys"]
 
 [dependencies]
-io-uring = { version = "=0.7.16", optional = true }
+io-uring = { version = "=0.7.17", optional = true }
 libc = "=0.2.191"
 swoole-rs-clients = { path = "../clients" }
 swoole-rs-corebase = { path = "../corebase" }

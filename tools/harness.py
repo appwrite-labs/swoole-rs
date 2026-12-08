@@ -125,7 +125,7 @@ def reserved_port():
 
 
 @contextlib.contextmanager
-def server(engine, script, env=None):
+def server(engine, script, env=None, *, startup_timeout=10):
     with reserved_port() as port, tempfile.TemporaryFile() as logs, \
             tempfile.TemporaryDirectory(prefix='swoole-corpus-') as data:
         proc = subprocess.Popen(engine.command(script),
@@ -133,7 +133,7 @@ def server(engine, script, env=None):
                                 stdout=logs, stderr=logs, start_new_session=True)
         failed = False
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + startup_timeout
             while True:
                 if proc.poll() is not None:
                     raise RuntimeError(f'{engine.name}: PHP exited during startup ({proc.returncode})')
@@ -142,7 +142,7 @@ def server(engine, script, env=None):
                         break
                 except OSError:
                     if time.monotonic() > deadline:
-                        raise RuntimeError(f'{engine.name}: PHP did not listen within 10s')
+                        raise RuntimeError(f'{engine.name}: PHP did not listen within {startup_timeout}s')
                     time.sleep(.02)
             yield port, proc
         except BaseException:
