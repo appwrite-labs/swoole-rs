@@ -78,7 +78,7 @@ jobs:
       # php -n loads nothing; load every extension the distribution enables, in its order.
       - name: List extensions
         id: extensions
-        run: echo "args=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' /etc/php/*/cli/conf.d/*.ini | sed 's/\.so$//' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+        run: echo "args=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' "$PHP_CLI_CONF_D"/*.ini | sed 's/\.so$//' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       # Exit 1 means some tests failed, which the gate judges; anything else (a runner
       # crash) fails the shard. A few families can leave a shard without tests. The racy
       # originals run too, reported without gating (#5358).
@@ -256,7 +256,7 @@ jobs:
         if: steps.flagged.outputs.rerun == 'true'
         run: |
           python3 corpus/upstream/inventory.py --output target/phpt/all.json
-          extensions=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' /etc/php/*/cli/conf.d/*.ini | sed 's/\.so$//' | tr '\n' ' ')
+          extensions=$(sed -n 's/^extension=\(.*\)/--php-extension \1/p' "$PHP_CLI_CONF_D"/*.ini | sed 's/\.so$//' | tr '\n' ' ')
           corpus/upstream/recheck.sh shards target/phpt recheck \
             --manifest target/phpt/all.json --timeout 30 --external-network $extensions
       - name: Gate against upstream
