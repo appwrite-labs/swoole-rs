@@ -19,10 +19,10 @@ if ($mode === 'refused' || $mode === 'bailout') {
     $trace = [];
     $client = new Swoole\Async\Client(SWOOLE_SOCK_TCP);
     $weak = WeakReference::create($client);
-    $client->on('c', static function (): void { throw new RuntimeException('unexpected connect'); });
-    $client->on('r', static function (): void { throw new RuntimeException('unexpected receive'); });
-    $client->on('cl', static function (): void { throw new RuntimeException('unexpected close'); });
-    $client->on('e', static function ($connection) use (&$client, &$trace, $mode): void {
+    $client->on('connect', static function (): void { throw new RuntimeException('unexpected connect'); });
+    $client->on('receive', static function (): void { throw new RuntimeException('unexpected receive'); });
+    $client->on('close', static function (): void { throw new RuntimeException('unexpected close'); });
+    $client->on('error', static function ($connection) use (&$client, &$trace, $mode): void {
         check($connection->errCode === SOCKET_ECONNREFUSED, 'refused error');
         check(!$connection->isConnected(), 'inactive error callback');
         if ($mode === 'bailout') { echo "async-native-effect-bailout\n"; exit(43); }
@@ -53,7 +53,12 @@ try {
     $chunks = [];
     $client = new Swoole\Async\Client(SWOOLE_SOCK_TCP);
     $weak = WeakReference::create($client);
-    $connectName = match ($mode) { 'empty' => '', 'nul' => "connect\0tail", default => 'c' };
+    $connectName = match ($mode) {
+        'empty' => '',
+        'nul' => "connect\0tail",
+        'prefix' => 'c',
+        default => 'connect',
+    };
     $released = [];
     if ($mode === 'replace') {
         $capture = new class($released) {
@@ -61,17 +66,27 @@ try {
             public function __construct(array &$events) { $this->events =& $events; }
             public function __destruct() { $this->events[] = 'released'; }
         };
-        $client->on('c', static function () use ($capture): void { throw new RuntimeException('replaced callback called'); });
+        $client->on('connect', static function () use ($capture): void { throw new RuntimeException('replaced callback called'); });
         unset($capture);
         check($released === [], 'capture retained by original callback');
     }
-    $client->on($connectName, static function ($connection) use (&$trace, $mode): void {
+    $onConnect = static function ($connection) use (&$trace): void {
         $trace[] = 'connect';
         check($connection->isConnected(), 'connected in callback');
         check($connection->send('ping') === 4, 'send request');
-    });
+    };
+    // The v6.3.0 reference still accepts these historical spellings.
+    $requiresFullName = defined('SWOOLE_RS_FEATURE_BITS') || version_compare(swoole_version(), '6.3.1', '>=');
+    if ($connectName !== 'connect' && $requiresFullName) {
+        check($client->on($connectName, $onConnect) === false, 'incomplete event name rejected');
+        $warning = array_pop($warnings);
+        check(($warning['severity'] ?? null) === E_WARNING
+            && str_contains($warning['message'], 'Unknown event callback type name'), 'unknown event warning');
+        $connectName = 'connect';
+    }
+    check($client->on($connectName, $onConnect), 'connect callback registered');
     check($released === ($mode === 'replace' ? ['released'] : []), 'old callback capture release');
-    $client->on('r', static function ($connection, string $bytes) use (&$trace, &$received, &$chunks): void {
+    $client->on('receive', static function ($connection, string $bytes) use (&$trace, &$received, &$chunks): void {
         $chunks[] = $bytes;
         $received .= $bytes;
         check(strlen($received) <= 4, 'bounded response');
@@ -82,11 +97,11 @@ try {
             $trace[] = 'receive-return';
         }
     });
-    $client->on('e', static function ($connection) use (&$trace): void {
+    $client->on('error', static function ($connection) use (&$trace): void {
         $trace[] = 'error';
         throw new RuntimeException('unexpected client error ' . $connection->errCode);
     });
-    $client->on('cl', static function ($connection) use (&$trace, &$client): void {
+    $client->on('close', static function ($connection) use (&$trace, &$client): void {
         $trace[] = 'close';
         check(!$connection->isConnected(), 'inactive before close callback');
         check($connection->close() === false, 'reentrant close rejects');
