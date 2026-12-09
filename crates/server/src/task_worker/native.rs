@@ -114,9 +114,10 @@ fn run_task(serv: view::Server<'_>, worker: Worker<'_>, task: Packed<'_>) -> Cal
             Ok(())
         }
         Some(ServerEvent::Shutdown) => {
-            swr_v1_worker_shutdown(worker);
             if swoole_rs_corebase::reactor::event_api::swoole_event_is_available() {
                 stop_async_worker(serv, worker);
+            } else {
+                swr_v1_worker_shutdown(worker);
             }
             return Ok(());
         }
