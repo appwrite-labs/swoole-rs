@@ -236,8 +236,8 @@ fn failed_channel_lock_preserves_the_queue_and_the_callers_buffer() {
     unsafe {
         (*channel.as_ptr().cast::<Record>())
             .lock
-            .reset_errorchecking()
-    };
+            .reset_errorchecking();
+    }
     let record = channel.get().unwrap();
     assert!(record.push(b"first"));
     assert_eq!(record.lock.lock(), Ok(()));
