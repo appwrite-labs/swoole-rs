@@ -41,7 +41,7 @@ enum Slot {
 }
 
 impl Slot {
-    /// The names `on()` accepts, in the order upstream's `strncasecmp` chain tries them.
+    /// The event names accepted by `on()`.
     const EVENTS: [(Self, &[u8]); 6] = [
         (Self::Connect, b"connect"),
         (Self::Receive, b"receive"),
@@ -445,8 +445,8 @@ fn on(call: &Call) {
         return call.set_null();
     };
     net::this(call).listening.set(true);
-    let name = name.split(|&b| b == 0).next().unwrap_or_default();
     let Some(slot) = event_slot(name) else {
+        let name = name.split(|&b| b == 0).next().unwrap_or_default();
         let message = format!(
             "Unknown event callback type name '{}'",
             String::from_utf8_lossy(name)
@@ -469,19 +469,10 @@ fn set_property(call: &Call, n: u32, name: &CStr) {
     }
 }
 
-/// The first event `name` names: upstream's `strncasecmp(event, name, len)`
-/// chain, so a case-insensitive prefix (even an empty one) matches.
 fn event_slot(name: &[u8]) -> Option<Slot> {
-    let matches = |event: &[u8]| {
-        name.len() <= event.len()
-            && name
-                .iter()
-                .zip(event)
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    };
     Slot::EVENTS
         .into_iter()
-        .find_map(|(slot, event)| matches(event).then_some(slot))
+        .find_map(|(slot, event)| swoole_rs_http::case_equal(name, event).then_some(slot))
 }
 
 /// Put `callable` in `slot`, freeing what was there.
@@ -568,7 +559,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_names_match_as_strncasecmp_prefixes() {
+    fn event_names_require_a_full_case_insensitive_match() {
         assert_eq!(
             event_slot(b"Connect"),
             Some(Slot::Connect),
@@ -579,16 +570,9 @@ mod tests {
             Some(Slot::BufferFull),
             "camel case"
         );
-        assert_eq!(
-            event_slot(b"buffer"),
-            Some(Slot::BufferFull),
-            "a prefix matches the first event"
-        );
-        assert_eq!(
-            event_slot(b""),
-            Some(Slot::Connect),
-            "empty matches the first"
-        );
+        assert_eq!(event_slot(b"buffer"), None);
+        assert_eq!(event_slot(b""), None);
+        assert_eq!(event_slot(b"connect\0tail"), None);
         assert_eq!(event_slot(b"connected"), None, "longer than the name");
         assert_eq!(event_slot(b"open"), None, "unknown");
     }
