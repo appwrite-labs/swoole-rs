@@ -103,18 +103,12 @@ pub(crate) fn worker_of(object: &Value) -> Option<Worker<'_>> {
     object.custom::<Process>()?.worker.get()
 }
 
-/// `php_swoole_process_set_worker` on a new Process object, which takes
-/// `worker` (dropped when the object has one already, or is no Process).
-pub(crate) fn set_worker_of(
-    object: &Value,
-    worker: WorkerRecord,
-    enable_coroutine: bool,
-    stream_pipe: bool,
-) {
+/// A process borrowed from a pool inherits its coroutine mode. Pool Unix sockets are datagrams.
+pub(crate) fn set_pool_worker(object: &Value, worker: WorkerRecord, enable_coroutine: bool) {
     if let Some(process) = object.custom::<Process>()
         && process.worker.set(worker)
     {
-        configure(process, enable_coroutine, stream_pipe);
+        configure(process, enable_coroutine, false);
     }
 }
 

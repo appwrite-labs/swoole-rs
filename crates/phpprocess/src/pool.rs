@@ -2,7 +2,7 @@
 //! callbacks, over `corebase::process`'s `ProcessPool` (`PoolRecord`).
 use crate::{
     host::{self, Callable},
-    process::set_worker_of,
+    process::set_pool_worker,
     report::{INVALID_PARAMS, OPERATION_NOT_SUPPORT, cli, errno, fatal, notice, set_last_error},
 };
 use process::process_pool::IpcMode;
@@ -1007,10 +1007,7 @@ fn get_process(call: &Call) {
                         props.long(c"pipe", pipe.map_or(-1, |pipe| i64::from(pipe.fd())));
                     }
                 }
-                // Upstream passes PIPE_TYPE_STREAM as enable_coroutine and async as the pipe
-                // type, so an async pool's pipe reads as a stream. The Process object takes
-                // the copy.
-                set_worker_of(&object, copy, true, view.is_async());
+                set_pool_worker(&object, copy, view.is_async());
                 if let Some(pool) = pool {
                     crate::process::keep_pool(&object, Rc::clone(pool));
                 }
