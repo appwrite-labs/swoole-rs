@@ -432,6 +432,9 @@ pub fn kill_worker(serv: view::Server<'_>, worker_id: c_int) -> bool {
 /// `Server::stop_async_worker(worker)`: stop reading, leave the pool and wait for the
 /// reactor's remaining work before exiting.
 pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
+    if process::methods::worker_is_shutdown() {
+        return;
+    }
     let config = serv.config();
     swr_v1_worker_shutdown(worker);
     if worker.kind() == Some(WorkerType::Event) {

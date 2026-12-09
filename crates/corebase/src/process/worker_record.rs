@@ -2,6 +2,7 @@
 
 use crate::locks::SharedMutex;
 use crate::process::process_pool::IpcMode;
+use crate::process::worker_globals::{current_worker, with_globals};
 use crate::reactor::Heap;
 use core::cell::Cell;
 use core::sync::atomic::{
@@ -217,7 +218,7 @@ impl WorkerRecord {
     }
 
     pub fn set_status(&mut self, status: WorkerStatus) {
-        *self.status.get_mut() = status as u8;
+        Worker::from(&*self).set_status(status);
     }
 
     /// `worker->ptr = data`: what its owner keeps there.
@@ -575,9 +576,17 @@ impl<'a> Worker<'a> {
         self.status() == Some(WorkerStatus::Idle)
     }
 
+    /// The replacement can already own this slot, even after the old loop clears
+    /// its current worker. Only the retiring process remembers the slot here.
+    fn retired(self) -> bool {
+        with_globals(|globals| globals.retired.load(Ordering::Relaxed) == self.raw())
+    }
+
     /// Sets the worker's status, which its dispatcher reads concurrently.
     pub fn set_status(self, status: WorkerStatus) {
-        self.status_slot().store(status as u8, Ordering::Relaxed);
+        if !self.retired() {
+            self.status_slot().store(status as u8, Ordering::Relaxed);
+        }
     }
 
     fn status_slot(self) -> &'a AtomicU8 {
@@ -586,8 +595,15 @@ impl<'a> Worker<'a> {
 
     field!(
         /// `worker->coroutine_num`.
-        coroutine_num, pub write_coroutine_num, coroutine_num: usize
+        coroutine_num, coroutine_num: usize
     );
+
+    /// Publish this worker's coroutine count for load balancing.
+    pub fn write_coroutine_num(self, count: usize) {
+        if !self.retired() {
+            self.record().coroutine_num.set(count);
+        }
+    }
 
     /// `worker->concurrency`, now.
     #[must_use]
@@ -613,33 +629,46 @@ impl<'a> Worker<'a> {
 
     /// `worker->request_count++`, with the native unsigned wrapping.
     pub fn add_request_count(self) {
-        self.set_request_count(self.request_count().wrapping_add(1));
+        if !self.retired() {
+            self.set_request_count(self.request_count().wrapping_add(1));
+        }
     }
 
     /// `worker->response_count++`, with the native unsigned wrapping.
     pub fn add_response_count(self) {
-        self.set_response_count(self.response_count().wrapping_add(1));
+        if !self.retired() {
+            self.set_response_count(self.response_count().wrapping_add(1));
+        }
     }
 
     /// `Worker::init()`: starts the current worker's clock, request count and
     /// running state, with no exit budget running.
     pub fn init(self) {
-        self.set_start_time(crate::time_now());
-        self.set_request_count(0);
-        self.set_status(WorkerStatus::Idle);
-        crate::process::worker_globals::with_globals(|globals| {
+        with_globals(|globals| {
+            globals
+                .retired
+                .store(core::ptr::null_mut(), Ordering::Relaxed);
             globals.running.store(true, Ordering::Relaxed);
             globals.shutdown.store(false, Ordering::Relaxed);
             globals.exit_time.store(0, Ordering::Relaxed);
         });
+        self.set_start_time(crate::time_now());
+        self.set_request_count(0);
+        self.set_status(WorkerStatus::Idle);
     }
 
     /// `Worker::shutdown()`: marks the current worker exited. The first call starts the
     /// `max_wait_time` budget (`exit_time_msec`) on the steady clock, whichever path stops
     /// the worker.
     pub fn shutdown(self) {
+        if self.retired() {
+            return;
+        }
         self.set_status(WorkerStatus::Exit);
-        crate::process::worker_globals::with_globals(|globals| {
+        with_globals(|globals| {
+            if self.raw() == current_worker() {
+                globals.retired.store(self.raw(), Ordering::Relaxed);
+            }
             if !globals.shutdown.swap(true, Ordering::Relaxed) {
                 let now = crate::c_cast::CCast::c_cast::<i64>(crate::reactor::steady_ms());
                 globals.exit_time.store(now, Ordering::Relaxed);
@@ -650,10 +679,8 @@ impl<'a> Worker<'a> {
     /// `has_exceeded_max_request()`: this thread's request limit against the count.
     #[must_use]
     pub fn exceeded_max_request(self) -> bool {
-        let limit = crate::process::worker_globals::with_globals(|globals| {
-            u64::from(globals.max_request.load(Ordering::Relaxed))
-        });
-        limit != 0 && self.request_count().cast_unsigned() >= limit
+        let limit = with_globals(|globals| u64::from(globals.max_request.load(Ordering::Relaxed)));
+        limit != 0 && !self.retired() && self.request_count().cast_unsigned() >= limit
     }
 
     /// `sw_atomic_fetch_add(&worker->dispatch_count, 1)`: one more dispatch to this worker.

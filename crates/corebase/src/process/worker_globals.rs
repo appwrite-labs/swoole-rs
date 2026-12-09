@@ -16,6 +16,8 @@ pub struct WorkerGlobalRecord {
     pub running: AtomicBool,
     pub max_request: AtomicU32,
     worker: AtomicPtr<WorkerRecord>,
+    /// Identity only. Late callbacks can retain the shared slot after `WorkerStop`.
+    pub(super) retired: AtomicPtr<WorkerRecord>,
     /// Upstream's `worker_copy != nullptr`: the worker was separated from its pool. The
     /// copy itself is never read, so only the fact is kept.
     detached: AtomicBool,
@@ -33,6 +35,7 @@ const fn init() -> WorkerGlobalRecord {
         running: AtomicBool::new(false),
         max_request: AtomicU32::new(0),
         worker: AtomicPtr::new(core::ptr::null_mut()),
+        retired: AtomicPtr::new(core::ptr::null_mut()),
         detached: AtomicBool::new(false),
         exit_time: AtomicI64::new(0),
     }
@@ -101,15 +104,22 @@ pub fn with_worker<R>(
     worker: crate::process::worker_record::Worker<'_>,
     run: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(*mut WorkerRecord);
+    struct Restore {
+        worker: *mut WorkerRecord,
+        retired: *mut WorkerRecord,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
-            with_globals(|globals| globals.worker.store(self.0, Relaxed));
+            with_globals(|globals| {
+                globals.worker.store(self.worker, Relaxed);
+                globals.retired.store(self.retired, Relaxed);
+            });
         }
     }
-    let _guard_worker = Restore(with_globals(|globals| {
-        globals.worker.swap(worker.raw(), Relaxed)
-    }));
+    let _guard_worker = with_globals(|globals| Restore {
+        worker: globals.worker.swap(worker.raw(), Relaxed),
+        retired: globals.retired.swap(core::ptr::null_mut(), Relaxed),
+    });
     run()
 }
 
@@ -224,6 +234,38 @@ mod tests {
             swr_v1_worker_init(Worker::from(&worker));
             assert_eq!(exit_time(), 0, "a re-initialised worker starts clean");
         }
+    }
+
+    #[test]
+    fn callbacks_cannot_publish_to_a_retired_slot_after_worker_stop() {
+        use crate::process::worker_record::WorkerStatus;
+
+        let slot = WorkerRecord::empty();
+        let worker = Worker::from(&slot);
+        with_worker(worker, || {
+            worker.init();
+            worker.add_request_count();
+            worker.add_response_count();
+            worker.write_coroutine_num(3);
+            worker.shutdown();
+            worker_global_detach(worker);
+            worker_global_stopped();
+            assert!(current_worker().is_null());
+
+            worker.add_request_count();
+            worker.add_response_count();
+            worker.write_coroutine_num(0);
+            worker.set_status(WorkerStatus::Idle);
+            assert_eq!(worker.request_count(), 1);
+            assert_eq!(worker.response_count(), 1);
+            assert_eq!(worker.coroutine_num(), 3);
+            assert_eq!(worker.status(), Some(WorkerStatus::Exit));
+
+            worker.init();
+            worker.add_request_count();
+            assert!(worker.is_idle());
+            assert_eq!(worker.request_count(), 1);
+        });
     }
 
     #[test]
