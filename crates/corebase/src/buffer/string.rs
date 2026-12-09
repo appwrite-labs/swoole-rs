@@ -121,6 +121,9 @@ fn strnstr(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[inline(always)]
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
+        [first, second] => {
+            memchr::memchr_iter(*first, haystack).find(|&at| haystack.get(at + 1) == Some(second))
+        }
         // A port's EOF, at most `SW_DATA_EOF_MAXLEN` bytes: a scan for its first byte
         // checks each candidate, which costs far less per search than the
         // substring searcher `memmem::find` builds for each call.
@@ -477,9 +480,13 @@ impl StringBuffer {
             }
             self.offset = self.offset.wrapping_add(signed(length));
             start = unsigned(self.offset);
-            // Over the buffer as the handler left it.
-            found = self.find(start, delimiter);
             first = 0;
+            // The handler may have appended another frame. Check the live length
+            // before searching for another delimiter.
+            if start == self.length && !delimiter.is_empty() {
+                break;
+            }
+            found = self.find(start, delimiter);
         }
         if first == self.offset {
             self.offset = signed(self.length.wrapping_sub(delimiter_length));
@@ -865,6 +872,22 @@ mod tests {
         assert_eq!(s.split(b"\r\n", |_, _| false), Some(0));
         assert_eq!(s.offset, 7);
         s.dispose();
+    }
+
+    #[test]
+    fn split_checks_for_data_appended_by_the_callback() {
+        let mut buffer = new(b"a\r\n");
+        let mut chunks = Vec::new();
+        let end = buffer.split_with(b"\r\n", |buffer, start, length| {
+            chunks.push(buffer.view()[start..start + length].to_vec());
+            if chunks.len() == 1 {
+                buffer.append(b"b\r\n");
+            }
+            true
+        });
+        assert_eq!(chunks, [b"a\r\n", b"b\r\n"]);
+        assert_eq!(end, Some(6));
+        buffer.dispose();
     }
 
     #[test]
