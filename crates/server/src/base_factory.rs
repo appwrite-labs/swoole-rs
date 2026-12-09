@@ -338,13 +338,12 @@ fn receive_as(
         // The callback already received the packet. Keep it out of the bus fallback.
         return true;
     }
-    if result.is_ok() {
-        worker.add_request_count();
-        if let Some(gs) = crate::shared::server_counters(state) {
-            gs.request_count.fetch_add(1, Ordering::SeqCst);
-        }
+    worker.finish_receive(result.is_ok());
+    if result.is_ok()
+        && let Some(gs) = crate::shared::server_counters(state)
+    {
+        gs.request_count.fetch_add(1, Ordering::SeqCst);
     }
-    worker.set_status(WorkerStatus::Idle);
     true
 }
 

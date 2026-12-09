@@ -17,11 +17,27 @@ pub struct WorkerGlobalRecord {
     pub max_request: AtomicU32,
     worker: AtomicPtr<WorkerRecord>,
     /// Identity only. Late callbacks can retain the shared slot after `WorkerStop`.
-    pub(super) retired: AtomicPtr<WorkerRecord>,
+    retired: AtomicPtr<WorkerRecord>,
     /// Upstream's `worker_copy != nullptr`: the worker was separated from its pool. The
     /// copy itself is never read, so only the fact is kept.
     detached: AtomicBool,
     pub exit_time: AtomicI64,
+}
+
+impl WorkerGlobalRecord {
+    pub(super) fn is_retired(&self, slot: *mut WorkerRecord) -> bool {
+        self.retired.load(Relaxed) == slot
+    }
+
+    pub(super) fn retire_current(&self, slot: *mut WorkerRecord) {
+        if self.worker.load(Relaxed) == slot {
+            self.retired.store(slot, Relaxed);
+        }
+    }
+
+    pub(super) fn clear_retired(&self) {
+        self.retired.store(core::ptr::null_mut(), Relaxed);
+    }
 }
 
 const _: () = assert!(size_of::<c_int>() == size_of::<i32>(), "pid is an int");

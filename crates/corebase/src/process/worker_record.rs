@@ -2,7 +2,7 @@
 
 use crate::locks::SharedMutex;
 use crate::process::process_pool::IpcMode;
-use crate::process::worker_globals::{current_worker, with_globals};
+use crate::process::worker_globals::with_globals;
 use crate::reactor::Heap;
 use core::cell::Cell;
 use core::sync::atomic::{
@@ -579,7 +579,7 @@ impl<'a> Worker<'a> {
     /// The replacement can already own this slot, even after the old loop clears
     /// its current worker. Only the retiring process remembers the slot here.
     fn retired(self) -> bool {
-        with_globals(|globals| globals.retired.load(Ordering::Relaxed) == self.raw())
+        with_globals(|globals| globals.is_retired(self.raw()))
     }
 
     /// Sets the worker's status, which its dispatcher reads concurrently.
@@ -634,6 +634,18 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Finish a receive callback in base mode. Retirement suppresses both writes
+    /// if the callback yielded while a replacement took the slot.
+    pub fn finish_receive(self, succeeded: bool) {
+        if !self.retired() {
+            if succeeded {
+                self.set_request_count(self.request_count().wrapping_add(1));
+            }
+            self.status_slot()
+                .store(WorkerStatus::Idle as u8, Ordering::Relaxed);
+        }
+    }
+
     /// `worker->response_count++`, with the native unsigned wrapping.
     pub fn add_response_count(self) {
         if !self.retired() {
@@ -645,9 +657,7 @@ impl<'a> Worker<'a> {
     /// running state, with no exit budget running.
     pub fn init(self) {
         with_globals(|globals| {
-            globals
-                .retired
-                .store(core::ptr::null_mut(), Ordering::Relaxed);
+            globals.clear_retired();
             globals.running.store(true, Ordering::Relaxed);
             globals.shutdown.store(false, Ordering::Relaxed);
             globals.exit_time.store(0, Ordering::Relaxed);
@@ -666,9 +676,7 @@ impl<'a> Worker<'a> {
         }
         self.set_status(WorkerStatus::Exit);
         with_globals(|globals| {
-            if self.raw() == current_worker() {
-                globals.retired.store(self.raw(), Ordering::Relaxed);
-            }
+            globals.retire_current(self.raw());
             if !globals.shutdown.swap(true, Ordering::Relaxed) {
                 let now = crate::c_cast::CCast::c_cast::<i64>(crate::reactor::steady_ms());
                 globals.exit_time.store(now, Ordering::Relaxed);
