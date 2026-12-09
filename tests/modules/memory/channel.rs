@@ -230,6 +230,35 @@ fn every_short_copy_width_and_spilled_record_preserves_exact_payload_and_boundar
 }
 
 #[test]
+fn failed_channel_lock_preserves_the_queue_and_the_callers_buffer() {
+    let mut channel = SharedChannel::make(128, 32, LOCK).expect("a channel");
+    // The fresh mapping is exclusively owned here, before borrowing its record.
+    unsafe {
+        (*channel.as_ptr().cast::<Record>())
+            .lock
+            .reset_errorchecking();
+    }
+    let record = channel.get().unwrap();
+    assert!(record.push(b"first"));
+    assert_eq!(record.lock.lock(), Ok(()));
+    assert!(!record.push(b"second"));
+    let mut output = [0xa5; 5];
+    assert_eq!(record.pop(&mut output, false), None);
+    assert_eq!(record.pop(&mut output, true), None);
+    assert_eq!(output, [0xa5; 5]);
+    record.print();
+    assert_eq!(
+        record.lock.unlock(),
+        Ok(()),
+        "the caller still holds its lock"
+    );
+    assert_eq!(record.pop(&mut output, true), Some(5));
+    assert_eq!(&output, b"first");
+    assert_eq!(record.pop(&mut output, true), None);
+    channel.free();
+}
+
+#[test]
 fn record_locks_signals_and_prints_like_native_channel() {
     for flags in [0, LOCK, NOTIFY, LOCK | NOTIFY] {
         let bytes = swr_v1_memory_channel_bytes(128, 32);
@@ -237,7 +266,10 @@ fn record_locks_signals_and_prints_like_native_channel() {
         let mut channel = SharedChannel::make(128, 32, flags).expect("a channel");
         let record = channel.as_ptr().cast::<Record>();
         let live = channel.get().expect("a record");
-        assert_eq!(live.queue(|queue| queue.mem), record.wrapping_add(1).cast());
+        assert_eq!(
+            live.queue(|queue| queue.mem),
+            Some(record.wrapping_add(1).cast())
+        );
         assert!(live.push(b"life"));
         let mut output = [0u8; 32];
         assert_eq!(live.pop(&mut output, false), Some(4));

@@ -343,18 +343,6 @@ impl SharedChannel {
     }
 }
 
-/// The record's mutex, held from [`Record::hold`] until dropped.
-struct Held<'a>(Option<&'a Record>);
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        if let Some(record) = self.0 {
-            // The mutex this thread locked in `hold`.
-            _ = record.lock.unlock();
-        }
-    }
-}
-
 impl Record {
     /// A fresh record's pipe (`SW_CHAN_NOTIFY`) and then its mutex (`SW_CHAN_LOCK`);
     /// neither is left open on failure.
@@ -379,36 +367,32 @@ impl Record {
         }
     }
 
-    /// The record's mutex, with `SW_CHAN_LOCK`; nothing otherwise.
-    fn hold(&self) -> Held<'_> {
+    /// Access the queue under its mutex, or directly for single-threaded channels.
+    /// A failed acquisition leaves the queue untouched.
+    fn queue<R>(&self, f: impl FnOnce(&mut Channel) -> R) -> Option<R> {
+        let access = || {
+            let mut queue = self.queue.get();
+            let result = f(&mut queue);
+            self.queue.set(queue);
+            result
+        };
         if self.flags & LOCK == 0 {
-            return Held(None);
+            Some(access())
+        } else {
+            self.lock.with_lock(access).ok()
         }
-        // A record made with `SW_CHAN_LOCK` holds the mutex `init` made, which lives
-        // until `close`, after the record's last use.
-        _ = self.lock.lock();
-        Held(Some(self))
     }
 
-    /// `f` over a copy of the queue, stored back, under the record's mutex (or,
-    /// without `SW_CHAN_LOCK`, on the one thread a `Record` is confined to).
-    fn queue<R>(&self, f: impl FnOnce(&mut Channel) -> R) -> R {
-        let _held = self.hold();
-        let mut queue = self.queue.get();
-        let result = f(&mut queue);
-        self.queue.set(queue);
-        result
-    }
-
-    /// `Channel::push(data, length)`: false when it doesn't fit.
+    /// `Channel::push(data, length)`: false when the record doesn't fit or locking fails.
     pub fn push(&self, data: &[u8]) -> bool {
         self.queue(|queue| swr_v1_memory_channel_in(queue, data))
+            .unwrap_or(false)
     }
 
     /// `Channel::pop` (`consume`) or `Channel::peek` into `output`: the record's
-    /// length, or none when the queue is empty or `output` too short.
+    /// length, or none when the queue is empty, `output` too short, or locking fails.
     pub fn pop(&self, output: &mut [u8], consume: bool) -> Option<usize> {
-        self.queue(|queue| swr_v1_memory_channel_out(queue, output, consume))
+        self.queue(|queue| swr_v1_memory_channel_out(queue, output, consume))?
     }
 
     /// `Channel::notify` (`true`: write one 8-byte token) or `Channel::wait` (read one,
@@ -439,7 +423,9 @@ impl Record {
 
     /// `Channel::print`, through C stdio like upstream (which labels the tags swapped).
     pub fn print(&self) {
-        let c = self.queue(|queue| *queue);
+        let Some(c) = self.queue(|queue| *queue) else {
+            return;
+        };
         let text = format!(
             "Channel\n{{\n    off_t head = {};\n    off_t tail = {};\n    size_t size = {};\n    char head_tag = {};\n    char tail_tag = {};\n    int num = {};\n    size_t bytes = {};\n    int flag = {};\n    int maxlen = {};\n\n}}\n",
             c.head,
