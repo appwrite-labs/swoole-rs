@@ -1913,6 +1913,7 @@ impl<H: PoolHost> Pool<'_, H> {
         }
         if let Some(worker) = self.record().own(worker) {
             worker.set_pid(pid);
+            worker.set_start_time(crate::time_now());
         }
         self.with_registry(|registry| {
             registry.unregister(old);
@@ -2206,7 +2207,23 @@ impl<H: PoolHost> Pool<'_, H> {
         if crate::process::pool::bailout_pending() {
             return false;
         }
-        // onWorkerError may have stopped the pool: never fork a replacement then.
+        let failed = !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0;
+        if failed
+            && self.running()
+            && self
+                .record()
+                .own(worker)
+                .is_some_and(|worker| crate::time_now() <= worker.start_time())
+        {
+            // An early failure must not spin the pool in a fork loop. A shutdown
+            // signal interrupts sleep and must take effect before the next fork.
+            crate::sys::sleep(1);
+            self.op(Op::SignalDispatch, 0);
+            if crate::process::pool::bailout_pending() {
+                return false;
+            }
+        }
+        // The error callback or a signal may have stopped the pool.
         if !self.running() {
             return true;
         }
@@ -3129,6 +3146,29 @@ mod tests {
         assert_eq!(ops(&pool), [Op::WorkerError], "no fork after the stop");
         assert_eq!(pool.worker_at(0).pid(), 0, "forgotten");
         assert!(pool.worker_by_pid(4321).is_null());
+        pool.destroy();
+    }
+
+    #[test]
+    fn shutdown_during_restart_delay_prevents_a_replacement() {
+        let mut fixture = Fixture::new(1);
+        let mut script = Script {
+            stop_op: Some(Op::SignalDispatch),
+            ..Script::default()
+        };
+        script.answers.insert(Op::Fork, 4321);
+        let mut pool = fixture.pool(script);
+        pool.p.set_registry(Some(Box::default()));
+        let worker = pool.worker(0);
+        assert_eq!(pool.spawn(worker).ok(), Some(Some(4321)));
+        assert!(pool.worker_at(0).start_time() > 0);
+        // Keep the early-exit condition deterministic across a clock tick.
+        pool.worker_at(0).set_start_time(i64::MAX);
+        pool.set_running(true);
+        pool.h.log.clear();
+        assert!(pool.reap(4321, 1 << 8));
+        assert_eq!(ops(&pool), [Op::SignalDispatch]);
+        assert_eq!(pool.worker_at(0).pid(), 0);
         pool.destroy();
     }
 
