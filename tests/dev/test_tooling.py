@@ -252,12 +252,11 @@ if (!is_win()) {
             manifest = Path(directory) / 'selection.json'
             manifest.write_text(json.dumps({'commit': 'untrusted-pin', 'tests': [{
                 'path': 'tests/swoole_http_server/original.phpt', 'module': 'http'}]}))
-            with patch.object(sys, 'argv', ['run.py', '--manifest', str(manifest)]), \
-                    patch.object(phpt, 'prepare') as prepare:
-                with self.assertRaises(SystemExit) as result:
-                    phpt.main()
-                self.assertEqual(result.exception.code, 2)
-                prepare.assert_not_called()
+            result = subprocess.run([sys.executable, str(ROOT / 'corpus/upstream/run.py'),
+                                     '--manifest', str(manifest), '--engine', 'cargo=unused.so'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('PHPT manifest and reference build pins differ', result.stderr)
 
     def test_only_pure_parser_and_codec_join_the_existing_batch(self):
         pure = ['tests/swoole_http_server/create_request.phpt', 'tests/swoole_websocket_server/pack.phpt']
