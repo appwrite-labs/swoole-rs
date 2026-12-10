@@ -768,10 +768,19 @@ impl Client {
             return 0;
         };
         // `headers` becomes an array, and a form's type is added to it.
-        let form = data.array().is_some();
+        // A nonempty array can encode to zero bytes. Encode it once before
+        // advancing HPACK or deciding whether HEADERS should end the stream.
+        let form = if data.array().is_some() {
+            let Some(encoded) = encode_form(&data) else {
+                return 0;
+            };
+            Some(encoded)
+        } else {
+            None
+        };
         if let Some(props) = request.props() {
             props.edit_array(c"headers", |headers| {
-                if form {
+                if form.is_some() {
                     headers
                         .insert_bytes(b"content-type", Some(b"application/x-www-form-urlencoded"));
                 }
@@ -780,9 +789,11 @@ impl Client {
         let truthy = |field| request.property(field).is_some_and(|value| value.truthy());
         let pipeline = truthy(Field::Pipeline);
         let use_pipeline_read = truthy(Field::UsePipelineRead);
-        let empty = match data.bytes() {
-            Some(text) => text.is_empty(),
-            None => !data.truthy(),
+        let empty = match &form {
+            Some(encoded) => encoded.bytes().is_empty(),
+            None => data
+                .bytes()
+                .map_or_else(|| !data.truthy(), <[u8]>::is_empty),
         };
         let Some(mut frame) = self.build_header(request, socket) else {
             return 0;
@@ -811,10 +822,10 @@ impl Client {
             FLAG_END_STREAM
         };
         let sent = self.send(&frame)
-            && (empty
-                || body_bytes(&data).is_some_and(|body| {
-                    self.socket() == Some(socket) && self.send_data(id, body.bytes(), flag)
-                }));
+            && (empty || {
+                let body = form.unwrap_or_else(|| data.string());
+                self.socket() == Some(socket) && self.send_data(id, body.bytes(), flag)
+            });
         if !sent {
             if self.socket() == Some(socket) {
                 self.streams.with_taken(|streams| streams.remove(&id));
@@ -884,8 +895,16 @@ impl Client {
             return false;
         }
         let flag = if end { FLAG_END_STREAM } else { 0 };
-        let Some(body) = data.and_then(body_bytes) else {
+        let Some(data) = data else {
             return false;
+        };
+        let body = if data.array().is_some() {
+            let Some(encoded) = encode_form(data) else {
+                return false;
+            };
+            encoded
+        } else {
+            data.string()
         };
         if self.socket() != socket || !self.send_data(id, body.bytes(), flag) {
             return false;
@@ -1453,17 +1472,12 @@ fn media_kind(value: &[u8]) -> Media {
     sw_rs_http2_media_kind(folded.get(..n).unwrap_or_default())
 }
 
-/// A request body: an array as a query string, else the value as a string;
-/// None after `http_build_query failed`.
-fn body_bytes(data: &Value) -> Option<ZString> {
-    if data.array().is_some() {
-        let query = data.http_build_query();
-        if query.is_none() {
-            warn(c"http_build_query failed");
-        }
-        return query;
-    }
-    Some(data.string())
+/// Zend allocates no query string when every form field is omitted.
+fn encode_form(data: &Value) -> Option<ZString> {
+    let encoded = data.http_build_query();
+    swoole_rs_zend::host::exception()
+        .is_null()
+        .then(|| encoded.unwrap_or_else(ZString::empty))
 }
 
 /// A table of no methods, as `register_object` takes one.
