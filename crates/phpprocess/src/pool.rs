@@ -495,6 +495,16 @@ fn on_shutdown(_: PoolRef<'_>) {
     slot.delref();
 }
 
+fn check_coroutine_ipc(call: &Call, ipc_type: i64) -> bool {
+    if ipc_type > 0 && ipc_type != IpcMode::UnixSock.code().into() {
+        call.throw_error(
+            c"the parameter $ipc_type must be SWOOLE_IPC_UNIXSOCK when enable coroutine",
+        );
+        return false;
+    }
+    true
+}
+
 fn construct(call: &Call) {
     let refuse = |text: String| {
         set_last_error(OPERATION_NOT_SUPPORT);
@@ -557,10 +567,7 @@ fn construct(call: &Call) {
     if ipc_type == IpcMode::MsgQueue.code().into() && !QueueRecord::key_is_valid(key) {
         return fail(c"the parameter $msgqueue_key is out of range");
     }
-    if coroutine && ipc_type > 0 && ipc_type != IpcMode::UnixSock.code().into() {
-        call.throw_error(
-            c"the parameter $ipc_type must be SWOOLE_IPC_UNIXSOCK when enable coroutine",
-        );
+    if coroutine && !check_coroutine_ipc(call, ipc_type) {
         call.set_bool(false);
         return;
     }
@@ -591,6 +598,10 @@ fn set(call: &Call) {
     let Some((pool, this)) = checked(this).zip(this) else {
         return;
     };
+    let coroutine = options.get(b"enable_coroutine").map(Value::truthy);
+    if coroutine == Some(true) && !check_coroutine_ipc(call, pool.ipc_mode().code().into()) {
+        return;
+    }
     if !swoole_rs_phpswoole::set_global(options) {
         return;
     }
@@ -600,8 +611,7 @@ fn set(call: &Call) {
     if !swoole_rs_phpswoole::php_swoole_set_aio_option(options) {
         return;
     }
-    if let Some(value) = options.get(b"enable_coroutine") {
-        let enable = value.truthy();
+    if let Some(enable) = coroutine {
         this.enable_coroutine.set(enable);
         pool.set_is_async(enable);
     }
