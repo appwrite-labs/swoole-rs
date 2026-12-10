@@ -37,7 +37,9 @@ keeps the leading/consecutive-hyphen state machine and changes only ASCII letter
   keep their order (including conversion reentry). Keys use libc case comparison.
   Capability bits exclude branches compiled out of the original.
 - Accept-Encoding uses case-insensitive coding names and qvalues in thousandths.
-  An explicit weight overrides the wildcard. Identity wins a tie, followed by
+  An explicit weight overrides the wildcard. As in Swoole v6.3.1,
+  `gzip;q=0.5` selects gzip and `gzip;q=0.5, identity` selects identity.
+  An explicit identity weight wins a tie, followed by
   the available codecs in server order (Brotli, gzip, deflate, Zstd). Selecting
   identity clears both the acceptance flag and the method. Methods 0..4 retain
   their `HTTP_COMPRESS_*` values, and `encoding` supplies the wire labels.

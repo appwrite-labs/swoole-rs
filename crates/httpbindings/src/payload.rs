@@ -92,6 +92,8 @@ pub fn compression(header: &[u8], capabilities: u32) -> Compression {
     let mut codings =
         [Brotli, Gzip, Deflate, Zstd].map(|method| (method, encoding(method, capabilities), None));
     let mut wildcard = 0;
+    // Swoole v6.3.1 starts identity at zero. Only an explicit identity token
+    // competes with a positive codec weight (tests/include/http_compression_negotiation.inc).
     let mut identity = 0;
     for item in header.split(|&b| b == b',') {
         let mut parts = item.splitn(2, |&b| b == b';');
@@ -182,6 +184,8 @@ mod tests {
             (b"gzip;q=1., br;q=1", 7, Brotli),
             (b"*", 4, Zstd),
             (b"*", 0, None),
+            (b"gzip;q=0.5", 1, Gzip),
+            (b"gzip;q=0.5, identity", 1, None),
             (b"gzip, identity", 1, None),
             (b"gzip;q=1.001, deflate;q=0.0001, xbr", 7, None),
             (b"gzip, gzip;q=0", 7, None),
