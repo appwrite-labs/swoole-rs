@@ -287,13 +287,20 @@ pub(crate) fn command(send: &SendCommand<'_>) -> bool {
     let (serv, state) = (send.serv, send.serv.state());
     let config = serv.config();
     let mode = config.mode_;
+    let stopping =
+        || !state.running() || (mode == Mode::Base && process::methods::worker_is_shutdown());
+    let started = serv.is_started();
+    if started && stopping() {
+        log::set_last_error(E::SW_ERROR_WRONG_OPERATION as c_int);
+        return false;
+    }
     let found = commands(state)
         .named
         .get(send.name)
         .map(|c| (c.id, c.accepted_types));
     let worker_id = process::worker_globals::with_current(|worker| worker.id());
     let input = CommandInput {
-        started: serv.is_started(),
+        started,
         found: found.is_some(),
         process_mode: mode == Mode::Process,
         base_mode: mode == Mode::Base,
@@ -341,6 +348,12 @@ pub(crate) fn command(send: &SendCommand<'_>) -> bool {
                 c"Server::call_command_handler_in_master",
                 format_args!("Unknown command[{command_id}]"),
             ),
+        }
+        // An inline handler may suspend on its own I/O. Let it finish that wait;
+        // shutdown cancels the command result, not the handler's coroutine.
+        if stopping() {
+            log::set_last_error(E::SW_ERROR_CO_CANCELED as c_int);
+            return false;
         }
         (send.callback)(&reply);
         return true;
@@ -538,6 +551,30 @@ mod tests {
             commands(live.state()).callbacks.is_empty(),
             "an answered request keeps no callback"
         );
+    }
+
+    #[test]
+    fn shutdown_during_an_inline_command_discards_its_reply() {
+        let live = live(Mode::Base);
+        assert!(add_command(
+            live.server(),
+            &AddCommand {
+                name: b"stop",
+                accepted_types: MASTER,
+                handler: Arc::new(|serv, _, reply| {
+                    serv.state().set_running(false);
+                    reply.extend_from_slice(b"finished");
+                }),
+            }
+        ));
+        start(&live);
+        let out = Out::default();
+        let request = send(&live, b"stop", MASTER, &out);
+        assert!(!command(&request));
+        assert_eq!(log::last_error(), E::SW_ERROR_CO_CANCELED as c_int);
+        assert!(out.lock().unwrap().is_empty());
+        assert!(!command(&request));
+        assert_eq!(log::last_error(), E::SW_ERROR_WRONG_OPERATION as c_int);
     }
 
     #[test]
