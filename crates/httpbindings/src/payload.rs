@@ -53,39 +53,79 @@ pub fn request_option(key: &[u8], capabilities: u32) -> Option<RequestOption> {
         .map(|&(_, _, option)| option)
 }
 
-/// Exact case-sensitive native substring preference, including matches inside
-/// tokens and q=0. Caller truncates the input length to native `uint32_t` first.
-/// Capabilities: bit0 zlib, bit1 Brotli, bit2 Zstd.
+/// Strip HTTP optional whitespace (SP and HTAB).
+fn ows(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Whether an emitted Vary field already covers Accept-Encoding.
 #[must_use]
-pub fn compression(encoding: &[u8], capabilities: u32) -> Compression {
-    // (found bit, capability, native method, token), in order of preference.
-    const METHODS: [(u32, u32, Compression, &[u8]); 4] = [
-        (1, 2, Compression::Brotli, b"br"),
-        (2, 1, Compression::Gzip, b"gzip"),
-        (4, 1, Compression::Deflate, b"deflate"),
-        (8, 4, Compression::Zstd, b"zstd"),
-    ];
-    // One pass: a token can only start at its first byte, which no other token shares.
-    let mut found = 0;
-    for (at, byte) in encoding.iter().enumerate() {
-        let (bit, token): (u32, &[u8]) = match byte {
-            b'b' => (1, b"br"),
-            b'g' => (2, b"gzip"),
-            b'd' => (4, b"deflate"),
-            b'z' => (8, b"zstd"),
-            _ => continue,
-        };
-        if encoding
-            .get(at..)
-            .is_some_and(|rest| rest.starts_with(token))
-        {
-            found |= bit;
+pub fn varies_by_encoding(value: &[u8]) -> bool {
+    value
+        .split(|&byte| byte == b',')
+        .map(ows)
+        .any(|token| token == b"*" || token.eq_ignore_ascii_case(b"accept-encoding"))
+}
+
+/// A qvalue in thousandths. An invalid weight excludes that coding.
+fn quality(parameter: &[u8]) -> u16 {
+    let [b'q' | b'Q', b'=', whole @ (b'0' | b'1'), rest @ ..] = ows(parameter) else {
+        return 0;
+    };
+    let fraction = match rest {
+        [] => &[][..],
+        [b'.', digits @ ..] if digits.len() <= 3 => digits,
+        _ => return 0,
+    };
+    let mut weight = u16::from(whole - b'0') * 1000;
+    for (&digit, scale) in fraction.iter().zip([100, 10, 1]) {
+        if !digit.is_ascii_digit() || (*whole == b'1' && digit != b'0') {
+            return 0;
+        }
+        weight += u16::from(digit - b'0') * scale;
+    }
+    weight
+}
+
+/// Negotiate Accept-Encoding by weight, using server preference to break ties
+/// between codecs. An explicit weight overrides the wildcard for that coding.
+#[must_use]
+pub fn compression(header: &[u8], capabilities: u32) -> Compression {
+    use Compression::{Brotli, Deflate, Gzip, Zstd};
+    let mut codings =
+        [Brotli, Gzip, Deflate, Zstd].map(|method| (method, encoding(method, capabilities), None));
+    let mut wildcard = 0;
+    let mut identity = 0;
+    for item in header.split(|&b| b == b',') {
+        let mut parts = item.splitn(2, |&b| b == b';');
+        let token = ows(parts.next().unwrap_or_default());
+        let weight = parts.next().map_or(1000, quality);
+        if token == b"*" {
+            wildcard = weight;
+        } else if token.eq_ignore_ascii_case(b"identity") {
+            identity = weight;
+        } else if let Some((_, _, explicit)) = codings.iter_mut().find(|(_, name, _)| {
+            name.is_some_and(|name| token.eq_ignore_ascii_case(name.to_bytes()))
+        }) {
+            *explicit = Some(weight);
         }
     }
-    METHODS
-        .iter()
-        .find(|&&(bit, capability, _, _)| found & bit != 0 && capabilities & capability != 0)
-        .map_or(Compression::None, |&(_, _, method, _)| method)
+    let mut best = Compression::None;
+    let mut best_weight = identity;
+    for (method, name, weight) in codings {
+        let weight = weight.unwrap_or(wildcard);
+        if name.is_some() && weight > best_weight {
+            best = method;
+            best_weight = weight;
+        }
+    }
+    best
 }
 
 /// The encoding label, or `None` for no coding or an uncompiled method.
@@ -142,51 +182,22 @@ pub fn body_prefix(body: &[u8], beginning: bool) -> usize {
 mod tests {
     use super::compression;
 
-    /// The definition: the first of br, gzip, deflate and zstd that the build has
-    /// and that occurs anywhere in the header.
-    fn by_substring(encoding: &[u8], capabilities: u32) -> i32 {
-        let methods: [(u32, i32, &[u8]); 4] = [
-            (2, 3, b"br"),
-            (1, 1, b"gzip"),
-            (1, 2, b"deflate"),
-            (4, 4, b"zstd"),
-        ];
-        methods
-            .iter()
-            .find(|&&(capability, _, token)| {
-                capabilities & capability != 0
-                    && encoding.windows(token.len()).any(|window| window == token)
-            })
-            .map_or(0, |&(_, method, _)| method)
-    }
-
     #[test]
-    fn compression_prefers_as_the_substring_search() {
-        let headers: [&[u8]; 14] = [
-            b"",
-            b"identity",
-            b"gzip, deflate, br, zstd",
-            b"zstd, deflate",
-            b"deflate;q=0",
-            b"GZIP",
-            b"xbrx",
-            b"b",
-            b"gzi",
-            b"ggzip",
-            b"deflatdeflate",
-            b"zstzstd",
-            b"bbr",
-            b"gzipdeflatebrzstd",
+    fn compression_selects_the_highest_acceptable_weight() {
+        use super::Compression::{Brotli, Deflate, Gzip, None, Zstd};
+        let cases: &[(&[u8], u32, super::Compression)] = &[
+            (b" GZIP ; Q=0.750 \t, deflate;q=0.8", 1, Deflate),
+            (b"gzip;q=0, *", 1, Deflate),
+            (b"gzip;q=1., br;q=1", 7, Brotli),
+            (b"*", 4, Zstd),
+            (b"*", 0, None),
+            (b"gzip, identity", 1, None),
+            (b"gzip;q=1.001, deflate;q=0.0001, xbr", 7, None),
+            (b"gzip, gzip;q=0", 7, None),
+            (b"gzip;q=0.001", 1, Gzip),
         ];
-        for header in headers {
-            for capabilities in 0..8 {
-                assert_eq!(
-                    compression(header, capabilities) as i32,
-                    by_substring(header, capabilities),
-                    "{:?} with {capabilities}",
-                    String::from_utf8_lossy(header)
-                );
-            }
+        for &(header, caps, expected) in cases {
+            assert_eq!(compression(header, caps), expected);
         }
     }
 }

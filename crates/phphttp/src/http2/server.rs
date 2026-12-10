@@ -468,11 +468,13 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
         decimal(&mut [0; 20], i64::from(status.c_cast::<i32>())),
     );
 
+    let mut vary = crate::header::vary_on_encoding(ctx.state(), body.map(|body| body.length));
+    let mut vary_covered = false;
     let mut header_flags = 0;
     let mut explicit_lengths = None;
     if zheader.is_some() {
-        let can_capture =
-            get(ctx, Field::AcceptCompression) != 0 && get(ctx, Field::CompressionTypes) != 0;
+        let can_capture = (get(ctx, Field::AcceptCompression) != 0 || vary)
+            && get(ctx, Field::CompressionTypes) != 0;
         let mut content_type = None;
         let mut add = |headers: &mut Headers, key: &[u8], value: &Zval| -> Option<()> {
             if value.is_null() {
@@ -493,10 +495,17 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
                 return Some(());
             }
             if key.eq_ignore_ascii_case(b"content-encoding") {
+                vary = false;
                 set(ctx, Field::AcceptCompression, 0);
                 if text.is_empty() {
                     return Some(());
                 }
+            }
+            if key.eq_ignore_ascii_case(b"vary") {
+                if text.is_empty() {
+                    return Some(());
+                }
+                vary_covered |= vary && swoole_rs_httpbindings::varies_by_encoding(text);
             }
             header_flags |= plan.publish_flags;
             if plan.capture_content_type {
@@ -517,12 +526,14 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
                 add(&mut headers, key, value)?;
             }
         }
-        if can_capture && get(ctx, Field::AcceptCompression) != 0 {
+        if can_capture && (get(ctx, Field::AcceptCompression) != 0 || vary) {
             let kind = content_type
                 .as_ref()
                 .map_or(&b"text/html"[..], ZString::bytes);
-            let accept = ctx.compressible(kind);
-            set(ctx, Field::AcceptCompression, u32::from(accept));
+            if !ctx.compressible(kind) {
+                vary = false;
+                set(ctx, Field::AcceptCompression, 0);
+            }
         }
     }
 
@@ -571,6 +582,9 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
             b"content-length",
             decimal(&mut [0; 20], i64::try_from(length).unwrap_or(i64::MAX)),
         );
+    }
+    if vary && !vary_covered {
+        headers.add(b"vary", b"Accept-Encoding");
     }
     let headers = headers.deflate(session)?;
     set(ctx, Field::SendHeader, 1);
