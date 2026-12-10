@@ -5,7 +5,7 @@ use crate::socket::{Report, convert_to_fd, coroutine_check, report};
 use std::collections::HashMap;
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::reactor::Events;
-use swoole_rs_hooks::poll::socket_poll_rows as poll;
+use swoole_rs_hooks::poll::{NATIVE, PollFd, socket_poll};
 use swoole_rs_zend::{
     ArrayMut, Call, CallFrame, E_WARNING, Owned, Value, ZStr, ZString,
     bailout::Bailout,
@@ -83,32 +83,38 @@ impl Arrays {
     }
 }
 
-/// `stream_array_to_fd_set`: each stream's fd polled for `event`; the first
-/// entry of an fd is where its stream goes back. `array` is a copy: a
-/// warning's handler may assign the by-reference argument while the walk
-/// goes on, and the copy keeps the table it walks alive.
+/// Poll a descriptor once, retaining each PHP entry in its own set's order.
+/// The snapshot keeps the table alive if a conversion warning replaces the argument.
 fn to_fd_set(
     array: &Owned,
     event: Events,
-    rows: &mut Vec<(i32, Events)>,
-    found: &mut HashMap<i32, Entry>,
-) -> Result<(), Bailout> {
-    let Some(array) = array.array() else {
-        return Ok(());
-    };
-    let mut entries = array.entries();
-    while let Some((key, index, value)) = entries.next_stored() {
-        let value = value.dereferenced();
-        let fd = convert_to_fd(&value)?;
-        if fd < 0 {
-            continue;
+    fds: &mut Vec<PollFd>,
+    indices: &mut HashMap<i32, usize>,
+) -> Result<Vec<(usize, Entry)>, Bailout> {
+    let mut set = Vec::new();
+    if let Some(array) = array.array() {
+        let mut entries = array.entries();
+        while let Some((key, index, value)) = entries.next_stored() {
+            let value = value.dereferenced();
+            let fd = convert_to_fd(&value)?;
+            if fd < 0 {
+                continue;
+            }
+            let row = *indices.entry(fd).or_insert_with(|| {
+                let row = fds.len();
+                fds.push(PollFd {
+                    fd,
+                    ..PollFd::default()
+                });
+                row
+            });
+            if let Some(polled) = fds.get_mut(row) {
+                polled.events |= event;
+                set.push((row, Entry::new(key, index, &value)));
+            }
         }
-        found
-            .entry(fd)
-            .or_insert_with(|| Entry::new(key, index, &value));
-        rows.push((fd, event));
     }
-    Ok(())
+    Ok(set)
 }
 
 /// `stream_array_emulate_read_fd_set`: keep only the streams with buffered
@@ -191,14 +197,26 @@ fn select(call: &mut Call) -> Result<(), Bailout> {
     }
 
     let arrays = Arrays([read.map(|_| 1), write.map(|_| 2), except.map(|_| 3)]);
-    let mut rows = Vec::new();
-    let mut found = HashMap::new();
-    for (which, event) in EVENTS.into_iter().enumerate() {
-        if let Some(array) = arrays.edit(call, which, |array| array.copy()) {
-            to_fd_set(&array, event, &mut rows, &mut found)?;
+    // PHP filters aliased output variables successively in read/write/except order.
+    let slots = [read, write, except];
+    let mut filters = EVENTS;
+    for (which, (slot, filter)) in slots.into_iter().zip(&mut filters).enumerate() {
+        for (previous, event) in slots.into_iter().zip(EVENTS).take(which) {
+            if slot.zip(previous).is_some_and(|(a, b)| std::ptr::eq(a, b)) {
+                *filter |= event;
+            }
         }
     }
-    if found.is_empty() {
+
+    let mut fds = Vec::new();
+    let mut indices = HashMap::new();
+    let mut sets = [Vec::new(), Vec::new(), Vec::new()];
+    for (which, (set, event)) in sets.iter_mut().zip(EVENTS).enumerate() {
+        if let Some(array) = arrays.edit(call, which, |array| array.copy()) {
+            *set = to_fd_set(&array, event, &mut fds, &mut indices)?;
+        }
+    }
+    if fds.is_empty() {
         report(Report::Docref, E_WARNING, c"No stream arrays were passed")?;
         call.set_bool(false);
         return Ok(());
@@ -221,26 +239,27 @@ fn select(call: &mut Call) -> Result<(), Bailout> {
     }
 
     // a timeout or a failure to add a socket
-    let Ok(polled) = poll(&rows, timeout) else {
+    if socket_poll(&mut fds, timeout, &NATIVE).is_err() {
         call.set_long(0);
         return Ok(());
-    };
-    let mut ready = 0;
-    for (fd, revents) in polled {
-        if revents.is_empty() {
-            continue;
-        }
-        let Some(entry) = found.get(&fd) else {
-            continue;
-        };
-        for (which, event) in EVENTS.into_iter().enumerate() {
-            if revents.intersects(event) {
-                arrays.edit(call, which, |array| entry.add_to(array));
-            }
-        }
-        ready += 1;
     }
-    call.set_long(ready);
+    let ready = fds
+        .iter()
+        .filter(|fd| !(fd.revents & fd.events).is_empty())
+        .count();
+    for (which, (set, filter)) in sets.iter().zip(filters).enumerate() {
+        arrays.edit(call, which, |array| {
+            if let Some(array) = array.separate() {
+                array.clear();
+            }
+            for (row, entry) in set {
+                if fds.get(*row).is_some_and(|fd| fd.revents.contains(filter)) {
+                    entry.add_to(array);
+                }
+            }
+        });
+    }
+    call.set_long(zend_long::try_from(ready).unwrap_or(zend_long::MAX));
     Ok(())
 }
 
