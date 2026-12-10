@@ -1,6 +1,6 @@
 # Coverage of crates/
 
-Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus apps and swoole/library's suite, measured on `7c16d27` (`tools/coverage.py`, nightly `.github/workflows/coverage.yml`). A process that exits by a signal or `_exit` records nothing.
+Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus apps and swoole/library's suite, measured on `302893e` (`tools/coverage.py`, nightly `.github/workflows/coverage.yml`). A process that exits by a signal or `_exit` records nothing.
 
 | crate | lines | covered | entry points not reached |
 | --- | ---: | ---: | ---: |
@@ -15,7 +15,7 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | odbc | 1,039 | 3.2% | 0 |
 | curl | 2,464 | 4.7% | 28 |
 | phpredis | 190 | 9.5% | 3 |
-| http | 4,466 | 21.5% | 0 |
+| http | 4,466 | 21.7% | 0 |
 | clients | 2,898 | 31.0% | 1 |
 | bus | 591 | 33.5% | 0 |
 | base64 | 84 | 35.7% | 0 |
@@ -23,16 +23,16 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | error | 120 | 38.3% | 0 |
 | ports | 1,746 | 38.5% | 0 |
 | server | 12,779 | 41.7% | 0 |
-| phpprocess | 2,068 | 42.0% | 26 |
+| phpprocess | 2,063 | 42.1% | 26 |
 | error-ffi | 114 | 42.1% | 6 |
-| phpruntime | 2,979 | 48.0% | 9 |
+| phpruntime | 3,001 | 47.7% | 9 |
 | phplocks | 456 | 48.7% | 20 |
 | phpserver | 4,783 | 49.6% | 29 |
 | inflate | 150 | 50.0% | 0 |
-| phpclients | 7,723 | 50.1% | 41 |
+| phpclients | 7,716 | 50.1% | 41 |
 | phpcoroutines | 2,961 | 51.6% | 20 |
 | hooks | 4,568 | 53.1% | 11 |
-| corebase | 23,546 | 53.2% | 3 |
+| corebase | 23,566 | 53.3% | 3 |
 | sqlite | 472 | 53.4% | 0 |
 | phphttp | 7,121 | 54.1% | 12 |
 | oci | 1,462 | 54.7% | 0 |
@@ -52,7 +52,7 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | brotli | 95 | 86.3% | 0 |
 | ext | 3 | 100.0% | 0 |
 | ffi | 20 | 100.0% | 0 |
-| **crates/** | 103,500 | 45.1% | 342 |
+| **crates/** | 103,530 | 45.1% | 342 |
 
 # Entry points no run reached
 
