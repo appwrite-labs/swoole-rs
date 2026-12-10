@@ -236,19 +236,14 @@ impl Bits {
     }
 }
 
-/// The first static entry named `name` (its value too if given), from 1.
-fn static_index(name: &[u8], value: Option<&[u8]>) -> Option<usize> {
-    let index = STATIC.iter().position(|&(n, _)| n == name)?;
-    // Appendix A groups entries by name; an exact match cannot occur past its group.
-    let offset = match value {
-        Some(value) => STATIC
-            .get(index..)?
-            .iter()
-            .take_while(|&&(n, _)| n == name)
-            .position(|&(_, v)| v == value)?,
-        None => 0,
-    };
-    Some(index + offset + 1)
+/// Search the contiguous entries for this name in RFC 7541 Appendix A.
+fn static_value_index(first: usize, name: &[u8], value: &[u8]) -> Option<usize> {
+    STATIC
+        .get(first..)?
+        .iter()
+        .take_while(|&&(candidate, _)| candidate == name)
+        .position(|&(_, candidate)| candidate == value)
+        .map(|offset| first + offset + 1)
 }
 
 /// A dynamic table entry's name and value.
@@ -817,15 +812,22 @@ impl Encoder {
                     | b"set-cookie"
             )
             && ENTRY_OVERHEAD + name.len() + value.len() <= self.table.max * 3 / 4;
-        let exact = (!never)
+        if let Some(index) = (!never)
             .then(|| self.table.find(name, Some(value)))
             .flatten()
-            .or_else(|| (!never).then(|| static_index(name, Some(value))).flatten());
-        if let Some(index) = exact {
+        {
             encode_integer(out, 0x80, 7, index);
             return;
         }
-        let index = static_index(name, None).or_else(|| self.table.find(name, None));
+        let first = STATIC.iter().position(|&(candidate, _)| candidate == name);
+        if let Some(index) = first
+            .filter(|_| !never)
+            .and_then(|i| static_value_index(i, name, value))
+        {
+            encode_integer(out, 0x80, 7, index);
+            return;
+        }
+        let index = first.map(|i| i + 1).or_else(|| self.table.find(name, None));
         if indexing {
             self.table.insert(name, value);
         }
