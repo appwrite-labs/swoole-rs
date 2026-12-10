@@ -89,6 +89,9 @@ fn quality(parameter: &[u8]) -> u16 {
 #[must_use]
 pub fn compression(header: &[u8], capabilities: u32) -> Compression {
     use Compression::{Brotli, Deflate, Gzip, Zstd};
+    if header.eq_ignore_ascii_case(b"identity") {
+        return Compression::None;
+    }
     let mut codings =
         [Brotli, Gzip, Deflate, Zstd].map(|method| (method, encoding(method, capabilities), None));
     let mut wildcard = 0;
@@ -187,6 +190,8 @@ mod tests {
             (b"gzip;q=0.5", 1, Gzip),
             (b"gzip;q=0.5, identity", 1, None),
             (b"gzip, identity", 1, None),
+            (b"IDENTITY", 7, None),
+            (b"identity;q=0, gzip", 1, Gzip),
             (b"gzip;q=1.001, deflate;q=0.0001, xbr", 7, None),
             (b"gzip, gzip;q=0", 7, None),
             (b"gzip;q=0.001", 1, Gzip),
