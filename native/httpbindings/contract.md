@@ -36,12 +36,11 @@ keeps the leading/consecutive-hyphen state machine and changes only ASCII letter
 - Request options: native iteration, truth/long/string conversion and assignment
   keep their order (including conversion reentry). Keys use libc case comparison.
   Capability bits exclude branches compiled out of the original.
-- Compression preference keeps case-sensitive substring matching (including
-  embedded NUL, matches inside tokens and q=0); it is not an RFC parser. The
-  caller truncates `size_t` to `uint32_t` where `swoole_strnpos` did. Methods
-  0..4 are the pinned `HTTP_COMPRESS_*` values. No match clears
-  `accept_compression` but keeps the old method. `encoding` gives each method's
-  NUL-terminated label, as `get_content_encoding` did.
+- Accept-Encoding uses case-insensitive coding names and qvalues in thousandths.
+  An explicit weight overrides the wildcard. Identity wins a tie, followed by
+  the available codecs in server order (Brotli, gzip, deflate, Zstd). Selecting
+  identity clears both the acceptance flag and the method. Methods 0..4 retain
+  their `HTTP_COMPRESS_*` values, and `encoding` supplies the wire labels.
 - Multipart leading CR/LF is skipped only at the original first-body point,
   after the body is appended and before the multipart parser runs. Completion
   prefers the chunked buffer over ordinary body data, even when the chunked
