@@ -187,8 +187,12 @@ fn add_custom_header(
     if value_.is_null() {
         return Ok(());
     }
-    let text = to_string(value_)?;
-    let bytes = trim_header_end(text.bytes());
+    append_header(out, key, to_string(value_)?.bytes(), vary_covered);
+    Ok(())
+}
+
+fn append_header(out: &mut Vec<u8>, key: &[u8], value: &[u8], vary_covered: &mut bool) {
+    let bytes = trim_header_end(value);
     if !has_crlf(bytes) {
         if !*vary_covered
             && key.eq_ignore_ascii_case(b"vary")
@@ -201,7 +205,6 @@ fn add_custom_header(
         out.extend_from_slice(bytes);
         out.extend_from_slice(b"\r\n");
     }
-    Ok(())
 }
 
 fn log_conflict(message: &str) {
@@ -294,10 +297,12 @@ fn build(
         let mut content_type: Option<ZString> = None;
         let walked = each(header, |key, value_| {
             let (key, flag) = header_key(key);
+            let mut captured = None;
             if flag > 0 {
                 if compression {
                     if flag == CONTENT_TYPE && (ctx.state().accept_compression || vary) && typed {
-                        content_type = Some(to_string(value_)?.into_owned());
+                        captured =
+                            Some(content_type.insert(to_string(value_)?.into_owned()).bytes());
                     }
                     if flag == CONTENT_ENCODING && value_.str().is_some() {
                         ctx.state().accept_compression = false;
@@ -330,6 +335,11 @@ fn build(
                 each(items, |_, item| {
                     add_custom_header(out, &key, item, &mut vary_covered)
                 })
+            } else if let Some(bytes) = captured {
+                if !value_.is_null() {
+                    append_header(out, &key, bytes, &mut vary_covered);
+                }
+                Ok(())
             } else {
                 add_custom_header(out, &key, value_, &mut vary_covered)
             }

@@ -450,7 +450,7 @@ fn build_trailer(ctx: Ctx, session: &Session) -> Option<Headers> {
 /// later) and length.
 #[derive(Clone, Copy)]
 struct Body<'a> {
-    data: &'a [u8],
+    data: Option<&'a [u8]>,
     length: usize,
 }
 
@@ -468,7 +468,8 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
         decimal(&mut [0; 20], i64::from(status.c_cast::<i32>())),
     );
 
-    let mut vary = crate::header::vary_on_encoding(ctx.state(), body.map(|body| body.length));
+    let mut vary = body.is_none_or(|body| body.data.is_some())
+        && crate::header::vary_on_encoding(ctx.state(), body.map(|body| body.length));
     let mut vary_covered = false;
     let mut header_flags = 0;
     let mut explicit_lengths = None;
@@ -508,10 +509,10 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
                 vary_covered |= vary && swoole_rs_httpbindings::varies_by_encoding(text);
             }
             header_flags |= plan.publish_flags;
-            if plan.capture_content_type {
-                content_type = Some(string_of(value)?);
-            }
             headers.add_folded(key, text);
+            if plan.capture_content_type {
+                content_type = Some(owned);
+            }
             Some(())
         };
         for (key, value) in entries(zheader.as_ref()) {
@@ -555,7 +556,9 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
             headers.add(b"set-cookie", cookie);
         }
     }
-    let compressed = body.and_then(|body| ctx.compress(body.data));
+    let compressed = body
+        .and_then(|body| body.data)
+        .and_then(|data| ctx.compress(data));
     let length = if let Some((encoding, length)) = compressed {
         headers.add(b"content-encoding", encoding.to_bytes());
         if explicit_lengths.is_some() {
@@ -942,7 +945,10 @@ pub(crate) fn respond_with_length(ctx: Ctx, data: &[u8], length: usize) -> bool 
     loop {
         match action {
             Respond::Header => {
-                let announced = Body { data, length };
+                let announced = Body {
+                    data: Some(data),
+                    length,
+                };
                 let mut appended = 0;
                 let sent = send_header_then(
                     ctx,
@@ -1058,7 +1064,7 @@ pub(crate) fn begin_file(mut ctx: Ctx, content_type: &[u8], length: usize) -> Op
             headers.insert_bytes(b"content-type", Some(content_type));
         }
     }
-    let body = Body { data: &[], length };
+    let body = Body { data: None, length };
     if !send_header(ctx, &session, &stream, Some(body), !trailer) {
         return None;
     }
