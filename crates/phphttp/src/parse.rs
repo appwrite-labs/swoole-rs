@@ -9,7 +9,6 @@ use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::File;
 use std::io::{BufWriter, IoSlice, Write};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::buffer::{BoundedBytes, string::find_delimiter};
 use swoole_rs_corebase::lent::{Count, In, lend_in};
 use swoole_rs_corebase::log;
@@ -998,13 +997,9 @@ pub(crate) fn multipart_parse(state: &mut State, data: &[u8]) -> bool {
 
 /// `Context::set_compression_method`.
 pub(crate) fn compression_method(state: &mut State, value: &[u8]) {
-    let length = value.len().c_cast::<u32>() as usize;
-    let codecs = enabled_codecs();
-    let method = compression(value.get(..length).unwrap_or(value), codecs);
-    state.accept_compression = method != swoole_rs_httpbindings::Compression::None;
-    if state.accept_compression {
-        state.compression_method = method;
-    }
+    state.compression_method = compression(value, enabled_codecs());
+    state.accept_compression =
+        state.compression_method != swoole_rs_httpbindings::Compression::None;
 }
 
 /// A string zval's bytes up to its first NUL (`%s`, `strlen`), and its length.

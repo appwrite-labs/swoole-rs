@@ -144,22 +144,49 @@ fn each<'a, E>(
     Ok(())
 }
 
-php_local! {
-    /// `php_swoole_http_get_date`'s per-second cache: the time and its text.
-    static DATE_CACHE: std::cell::Cell<Option<(swoole_rs_corebase::sys::UnixSeconds, ZString)>> =
-        std::cell::Cell::new(None);
+/// Cache the default HTTP/1 wire fields alongside the date used by HTTP/2.
+struct DateHeaders {
+    time: swoole_rs_corebase::sys::UnixSeconds,
+    value: ZString,
+    fields: Vec<u8>,
 }
 
-/// `f` of the `Date` header for now, formatted at most once a second.
-pub(crate) fn date<R>(f: impl FnOnce(&[u8]) -> R) -> R {
+fn append_server(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"Server: ");
+    out.extend_from_slice(swoole_rs_corebase::constants::SW_HTTP_SERVER_SOFTWARE.as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+php_local! {
+    static DATE_CACHE: Cell<Option<DateHeaders>> = Cell::new(None);
+}
+
+fn with_date<R>(f: impl FnOnce(&DateHeaders) -> R) -> R {
     let now = swoole_rs_corebase::time_now();
-    let (time, date) = DATE_CACHE
+    let date = DATE_CACHE
         .take()
-        .filter(|(time, _)| *time == now)
-        .unwrap_or_else(|| (now, ZString::format_date(c"D, d M Y H:i:s T", now, false)));
-    let result = f(date.bytes());
-    DATE_CACHE.set(Some((time, date)));
+        .filter(|date| date.time == now)
+        .unwrap_or_else(|| {
+            let value = ZString::format_date(c"D, d M Y H:i:s T", now, false);
+            let mut fields = Vec::with_capacity(64);
+            append_server(&mut fields);
+            fields.extend_from_slice(b"Date: ");
+            fields.extend_from_slice(value.bytes());
+            fields.extend_from_slice(b"\r\n");
+            DateHeaders {
+                time: now,
+                value,
+                fields,
+            }
+        });
+    let result = f(&date);
+    DATE_CACHE.set(Some(date));
     result
+}
+
+/// The value of the Date header, formatted at most once a second.
+pub(crate) fn date<R>(f: impl FnOnce(&[u8]) -> R) -> R {
+    with_date(|date| f(date.value.bytes()))
 }
 
 /// `php_swoole_http_response_rshutdown`: drop the cached date.
@@ -335,12 +362,11 @@ fn build(
         .unwrap_or_default();
     }
 
-    if flags & SERVER == 0 {
-        out.extend_from_slice(b"Server: ");
-        out.extend_from_slice(swoole_rs_corebase::constants::SW_HTTP_SERVER_SOFTWARE.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if flags & DATE == 0 {
+    if flags & (SERVER | DATE) == 0 {
+        with_date(|date| out.extend_from_slice(&date.fields));
+    } else if flags & SERVER == 0 {
+        append_server(out);
+    } else if flags & DATE == 0 {
         date(|date| {
             out.extend_from_slice(b"Date: ");
             out.extend_from_slice(date);
