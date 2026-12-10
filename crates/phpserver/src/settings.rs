@@ -63,8 +63,6 @@ mod field {
     /// Read-only facts.
     pub(super) const CPU_NUM: u32 = 100;
     pub(super) const GLOBAL_ENABLE_COROUTINE: u32 = 101;
-    pub(super) const WORKER_THREAD: u32 = 102;
-    pub(super) const STARTED: u32 = 103;
     /// Build switches: `HAVE_REUSEPORT` on Linux, `HAVE_CPU_AFFINITY`,
     /// `SW_HAVE_COMPRESSION`, `SW_HAVE_ZLIB`, `HAVE_MSGQUEUE`, `SW_THREAD`.
     pub(super) const HAVE_REUSE_PORT: u32 = 110;
@@ -87,8 +85,6 @@ fn fact(serv: view::Server<'_>, id: u32) -> i64 {
     use swoole_rs_corebase::{Switch, built_with};
     let config = serv.config();
     match id {
-        f::STARTED => i64::from(serv.is_started()),
-        f::WORKER_THREAD => i64::from(serv.is_worker_thread()),
         f::WORKER_MAX_CONCURRENCY => i64::from(config.worker_max_concurrency.get()),
         f::MAX_CONCURRENCY => i64::from(
             serv.counters()
@@ -297,10 +293,22 @@ impl<'a> Settings<'a> {
     }
 }
 
+/// Native server and listener settings are fixed once the server starts.
+pub(crate) fn check_before_start(serv: view::Server<'_>, call: &Call) -> Step {
+    if serv.is_started() {
+        let name = crate::server::this_class(call);
+        let text = message!(
+            "server is running, unable to execute {}->set",
+            name.to_string_lossy()
+        );
+        return Err(invalid_setting(text.as_cstr()));
+    }
+    Ok(())
+}
+
 fn set(call: &Call) {
     let Some(serv) = server(call) else { return };
-    let s = Settings { serv, vht: None };
-    if s.fact(field::WORKER_THREAD) != 0 {
+    if serv.is_worker_thread() {
         let Ok(settings) = call.arity(1, 1).and_then(|()| call.array(1)) else {
             return;
         };
@@ -311,13 +319,7 @@ fn set(call: &Call) {
         set_last_error(SW_ERROR_SERVER_UNRELATED_THREAD);
         return call.set_bool(false);
     }
-    if s.fact(field::STARTED) != 0 {
-        let name = call.class_name().unwrap_or_default();
-        let text = message!(
-            "server is running, unable to execute {}->set",
-            name.to_string_lossy()
-        );
-        invalid_setting(text.as_cstr());
+    if check_before_start(serv, call).is_err() {
         return;
     }
     let Ok(vht) = call.arity(1, 1).and_then(|()| call.array(1)) else {

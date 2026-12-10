@@ -461,6 +461,9 @@ fn set(call: &Call) {
         }
         return;
     }
+    if crate::settings::check_before_start(serv, call).is_err() {
+        return;
+    }
     // Kept to the end: the destructor of a `package_length_func` this replaces may
     // call set() again, and finds this one complete.
     let _replaced = length(data);
