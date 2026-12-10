@@ -128,8 +128,8 @@ aliases are never uninstalled.
   completion or the timer removes every socket without closing its fd and resumes.
   The hooked `poll` counts a repeated fd once, through its first entry. The reactor
   socket, timer, deferred completion and coroutine operations are Rust too
-  (`poll::NATIVE`); `stream_select`'s rows merge by fd in the order libstdc++'s
-  `unordered_map<int, _>` iterated upstream's map (`socket_poll_rows`).
+  (`poll::NATIVE`). Hooked `stream_select` polls each descriptor once and rebuilds
+  each output in the order of its PHP input, retaining duplicate entries and their keys.
 - Event waits return `Result<Events, WaitError>` in Rust (`wait_event.rs`); the
   unused `System::wait_event` symbol is removed. `System::init_reactor` retains its
   upstream symbol (`reactor_handlers.rs`). `wait_event` masks to read/write
