@@ -43,6 +43,8 @@ const FRAME_HEADER: usize = swoole_rs_http2::FRAME_HEADER_SIZE as usize;
 use swoole_rs_http2::setting_id;
 /// The `:authority` slot (`HTTP2_CLIENT_HOST_HEADER_INDEX`).
 const AUTHORITY: usize = 3;
+/// Maximum pending socket writes, independent of the number of open streams.
+const SEND_QUEUE_LIMIT: usize = 128;
 /// `SW_ERROR_*` and `HTTP_ESTATUS_SERVER_RESET`.
 const INVALID_PARAMS: i64 = swoole_rs_error::ErrorCode::SW_ERROR_INVALID_PARAMS as i64;
 const QUEUE_FULL: c_int = swoole_rs_error::ErrorCode::SW_ERROR_QUEUE_FULL as c_int;
@@ -565,12 +567,9 @@ impl Client {
             return false;
         };
         if socket.has_bound(Events::WRITE)
-            && self.queue.with_taken(|queue| queue.len())
-                > self.remote.get().max_concurrent_streams as usize
+            && self.queue.with_taken(|queue| queue.len()) >= SEND_QUEUE_LIMIT
         {
-            socket.set_err_code(QUEUE_FULL);
-            socket.set_static_err_msg(c"the send queue is full, try again later");
-            self.io_error(socket);
+            self.update_error(QUEUE_FULL, b"the send queue is full, try again later");
             return false;
         }
         true
