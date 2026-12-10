@@ -86,7 +86,7 @@ const fn when(flag: u32, name: &'static CStr, value: Value) -> Constant {
 }
 
 #[rustfmt::skip]
-static CONSTANTS: [Constant; 251] = [
+static CONSTANTS: [Constant; 252] = [
     always(c"SWOOLE_VERSION", Str(VERSION)),
     always(c"SWOOLE_VERSION_ID", Long(60300)),
     always(c"SWOOLE_MAJOR_VERSION", Long(6)),
@@ -216,6 +216,7 @@ static CONSTANTS: [Constant; 251] = [
     error(c"SWOOLE_ERROR_HTTP2_STREAM_IGNORE", ErrorCode::SW_ERROR_HTTP2_STREAM_IGNORE),
     error(c"SWOOLE_ERROR_HTTP2_SEND_CONTROL_FRAME_FAILED", ErrorCode::SW_ERROR_HTTP2_SEND_CONTROL_FRAME_FAILED),
     error(c"SWOOLE_ERROR_HTTP2_INTERNAL_ERROR", ErrorCode::SW_ERROR_HTTP2_INTERNAL_ERROR),
+    error(c"SWOOLE_ERROR_HTTP2_TOO_MANY_STREAMS", ErrorCode::SW_ERROR_HTTP2_TOO_MANY_STREAMS),
     error(c"SWOOLE_ERROR_AIO_BAD_REQUEST", ErrorCode::SW_ERROR_AIO_BAD_REQUEST),
     error(c"SWOOLE_ERROR_AIO_CANCELED", ErrorCode::SW_ERROR_AIO_CANCELED),
     error(c"SWOOLE_ERROR_AIO_TIMEOUT", ErrorCode::SW_ERROR_AIO_TIMEOUT),
