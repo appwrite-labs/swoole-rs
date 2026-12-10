@@ -4,6 +4,24 @@ Callgrind instructions per request (lower is better), measured by the merge tier
 
 | workload | cargo | upstream | ratio | limit | |
 | --- | ---: | ---: | ---: | ---: | --- |
+| plaintext | 13,900 | 15,796 | 0.8800× | 0.89× | ✅ |
+| echo-1k | 16,966 | 18,757 | 0.9045× | 0.91× | ✅ |
+| json | 22,149 | 23,629 | 0.9373× | 0.95× | ✅ |
+| service-health | 16,504 | 18,355 | 0.8992× | 0.91× | ✅ |
+| websocket | 7,006 | 8,494 | 0.8248× | 0.82× | ✅ |
+| timer | 205,962 | 327,464 | 0.6290× | 0.63× | ✅ |
+| app | 130,049 | 141,470 | 0.9193× | 0.92× | ✅ |
+| http2 | 19,994 | 21,354 | 0.9363× | 0.92× | ✅ |
+| table | 222,452 | 247,216 | 0.8998× | 0.91× | ✅ |
+| channel | 92,063 | 101,626 | 0.9059× | 0.9× | ✅ |
+| task | 32,932 | 33,411 | 0.9857× | 0.98× | ✅ |
+| mysql | 50,710 | 52,071 | 0.9739× | 0.97× | ✅ |
+| http-client | 35,509 | 37,712 | 0.9416× | 0.93× | ✅ |
+| gzip | 194,682 | 197,420 | 0.9861× | 0.99× | ✅ |
+| websocket-deflate | 180,159 | 181,592 | 0.9921× | 0.99× | ✅ |
+| tcp-length | 4,806 | 4,922 | 0.9765× | 0.96× | ✅ |
+| tcp-eof | 5,168 | 10,365 | 0.4986× | 0.5× | ✅ |
+| udp | 7,725 | 8,113 | 0.9522× | 0.95× | ✅ |
 | connect | 18,576 | 20,593 | 0.9021× | 0.89× | ✅ |
 | https | 106,751 | 109,373 | 0.9760× | 0.98× | ✅ |
 | wss | 102,110 | 105,240 | 0.9703× | 0.97× | ✅ |
@@ -22,4 +40,4 @@ Callgrind instructions per request (lower is better), measured by the merge tier
 | dns | 231,063 | 235,024 | 0.9831× | 0.99× | ✅ |
 | file | 104,167 | 134,342 | 0.7754× | 0.79× | ✅ |
 
-Geometric mean 0.7935×. Goal: ≤ 1.00× on every workload ([#1894](https://github.com/appwrite-labs/swoole-rs/issues/1894)).
+Geometric mean 0.8368×. Goal: ≤ 1.00× on every workload ([#1894](https://github.com/appwrite-labs/swoole-rs/issues/1894)).
