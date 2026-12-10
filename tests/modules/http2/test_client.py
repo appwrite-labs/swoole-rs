@@ -79,7 +79,9 @@ def test_coroutines_share_a_client(engine):
                     kind, stream = head[3], int.from_bytes(head[5:], 'big') & 0x7fffffff
                     seen.add((kind, stream))
                 ok = b'\x88'  # HPACK: `:status: 200`, static index 8.
+                # Lower the limit while both requests are active. Stream 3 still counts after 1 ends.
                 conn.sendall(frame(6, 1, 0, bytes(8))
+                             + frame(4, 0, 0, struct.pack('!HI', 3, 1))
                              + frame(1, 4, 1, ok) + frame(0, 1, 1, b'one')
                              + frame(1, 5, 3, ok))
                 while conn.recv(4096):
@@ -94,7 +96,7 @@ def test_coroutines_share_a_client(engine):
     assert php.returncode == 0, php.stdout + php.stderr
     assert php.stdout.splitlines() == [
         'send 1', 'active 1', 'exists true', 'body, current 5', 'send 3', 'current 5', 'ping true',
-        'recv 1 200 one', 'recv 3 200 ', 'active 0', 'close true',
+        'recv 1 200 one', 'limit false 3008 5', 'recv 3 200 ', 'active 0', 'close true',
     ], php.stdout + php.stderr
 
 
