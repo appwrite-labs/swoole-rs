@@ -14,6 +14,8 @@ inputs and expected values (`cargo test -p swoole-rs-ports --all-features server
 | `server_port.import` | `methods::tests::server_port_import` (Linux: macOS answers `SO_ACCEPTCONN` with `ENOPROTOOPT`) |
 | `server_port.create_socket_failure_can_retry` | `methods::tests::server_port_create_socket_failure_can_retry` |
 | `server_port.create` | `methods::tests::server_port_create` |
+| `server_port.buffer_watermarks_defaults_and_boundaries` (v6.3.1) | `methods::tests::server_port_buffer_watermarks_defaults_and_boundaries` |
+| `server_port.buffer_watermarks_reject_unreachable_or_overlapping_thresholds` (v6.3.1) | `methods::tests::server_port_buffer_watermarks_reject_unreachable_or_overlapping_thresholds` |
 | `server_port.dgram` | `methods::tests::server_port_dgram` |
 
 The `Server` is the tests' head over a `ServerConfig` with `enable_reuse_port`, and

@@ -340,11 +340,17 @@ fn check_port(
     has: impl Fn(CallbackKind) -> bool,
 ) -> bool {
     let settings = port.config();
+    let stream = matches!(settings.r#type, 1 | 3 | 5);
+    if stream {
+        let Some(high) = settings.checked_high_watermark() else {
+            return false;
+        };
+        settings.buffer_high_watermark.set(high);
+    }
     if settings.protocol.get().package_max_length < SW_BUFFER_MIN_SIZE {
         port.set_package_max_length(SW_BUFFER_MIN_SIZE);
     }
     let dgram = matches!(settings.r#type, 2 | 4 | 6);
-    let stream = matches!(settings.r#type, 1 | 3 | 5);
     let ssl = settings.ssl;
     if ((dgram && ssl) || stream) && !has(CallbackKind::Receive) {
         invalid_callback(format_args!("require 'onReceive' callback"));
