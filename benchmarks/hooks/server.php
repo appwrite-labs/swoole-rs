@@ -53,13 +53,21 @@ $server->on('request', static function ($request, $response) use (&$handles): vo
             $dir = getenv('TEST_DATA') . '/files';
             if (!isset($handles[$route])) {
                 @mkdir($dir);
-                file_put_contents("$dir/data.bin", str_repeat('0123456789abcdef', 1024));
-                $handles[$route] = hash_file('crc32b', "$dir/data.bin");
+                $handles[$route] = str_repeat('0123456789abcdef', 1024);
+                file_put_contents("$dir/data.bin", $handles[$route]);
             }
-            $read = '';
+            // Growing a PHP string here can charge a heap-dependent 16 KiB copy to the file hook.
+            $expected = $handles[$route];
+            $offset = 0;
+            $matches = true;
             $file = fopen("$dir/data.bin", 'rb');
             while (!feof($file)) {
-                $read .= fread($file, 4096);
+                $chunk = fread($file, 4096);
+                if ($chunk === false || substr_compare($expected, $chunk, $offset, strlen($chunk)) !== 0) {
+                    $matches = false;
+                    break;
+                }
+                $offset += strlen($chunk);
             }
             fclose($file);
             file_put_contents("$dir/out.txt", 'written');
@@ -71,8 +79,8 @@ $server->on('request', static function ($request, $response) use (&$handles): vo
             closedir($walk);
             sort($names);
             $ok = filesize("$dir/data.bin") === 16384
-                && hash('crc32b', $read) === $handles[$route]
-                && file_get_contents("$dir/data.bin") === $read
+                && $matches && $offset === strlen($expected)
+                && file_get_contents("$dir/data.bin") === $expected
                 && $names === ['.', '..', 'data.bin', 'out.txt'];
             break;
         case '/dns':

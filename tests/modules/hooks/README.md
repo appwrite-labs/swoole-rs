@@ -339,7 +339,9 @@ holds. The call returns, and the other variable keeps its elements.
 runs `lifetimes/curl_callables.php` on a build with the native cURL hook
 (`--configure=--enable-swoole-curl`, as the PR tier's `ext` job builds; skipped
 otherwise): a callable option of an easy handle, or a multi handle's push function, is
-in its slot before the one it replaces goes.
+in its slot before the one it replaces goes. The same suite runs
+`lifetimes/curl_callback_upload.php` with the PHP cURL hook to check that a
+redirect replays callback bytes and the caller retains its input stream.
 
 ## Known failures
 
