@@ -192,7 +192,7 @@ fn test_worker_schedule(
     serv.delete();
 }
 
-/// `TEST(server, schedule_4)`.
+/// `TEST(server, schedule_4)` from v6.3.1.
 fn schedule_4() {
     let (serv, port, port6) = create(4, DispatchMode::IP_MOD, true);
     let port6 = port6.unwrap();
@@ -216,13 +216,17 @@ fn schedule_4() {
     let mut packet = DgramPacket::default();
     assign(&mut packet.socket_addr, SW_SOCK_UDP, "192.168.1.103", 29321);
     let head = packet.to_bytes();
-    let sdata = swoole_rs_server::SendData::new(DataHead::default(), &head);
+    let info = DataHead {
+        kind: swoole_rs_corebase::ServerEvent::RecvDgram.code(),
+        ..Default::default()
+    };
+    let sdata = swoole_rs_server::SendData::new(info, &head);
     counter[schedule_worker(serv, 9999, Some(&sdata))] += 1;
 
     assert_eq!(counter[0], 0);
-    assert_eq!(counter[1], schedule_count + 1);
-    assert_eq!(counter[2], 0);
-    assert_eq!(counter[3], schedule_count);
+    assert_eq!(counter[1], schedule_count);
+    assert_eq!(counter[2], schedule_count);
+    assert_eq!(counter[3], 1);
     serv.delete();
 }
 
