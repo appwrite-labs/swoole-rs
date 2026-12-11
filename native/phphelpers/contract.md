@@ -13,9 +13,9 @@ module host. Each item stays C for a reason Rust can't remove:
 - **`swr_phpswoole_globals()`**. `SWOOLE_G`'s storage is the NTS globals or
   this thread's TSRM block, as PHP's build decides.
 - **`php_swoole_load_library()`**. The vendored `native/swoole-src/php_swoole_library.h`
-  defines it, with the PHP sources it evaluates as C string literals and a
-  `zend_compile_string` swap built from Zend's macros. This file includes the
-  header once, and crates/phpswoole's RINIT calls the function by name.
+  defines it and embeds the PHP sources as C string literals. The loader uses
+  the installed compiler and calls `execute_ex` on its own frame, leaving the
+  process-wide compiler and executor hooks intact during RINIT and lazy loading.
 
 Everything else from `php_swoole.cc` is in Rust: `get_module()` (crates/ext), the module globals, the MINIT,
 MSHUTDOWN, RINIT, RSHUTDOWN and MINFO lifecycle, the ssh2, ftp and stdext

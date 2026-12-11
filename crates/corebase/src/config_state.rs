@@ -168,6 +168,7 @@ enum TaskDir {
     Relative,
     /// `swoole_mkdir_recursive` failed; the failing prefix is in `scratch`.
     Mkdir(crate::MkdirError),
+    Stat,
     TooLong,
     NotDirectory,
     Inaccessible,
@@ -190,8 +191,11 @@ fn set_task_path(
     let status = if let Some(status) = crate::sys::stat(dir) {
         status
     } else {
+        if crate::sys::errno() != libc::ENOENT {
+            return Err(TaskDir::Stat);
+        }
         crate::mkdir_recursive(bytes, scratch).map_err(TaskDir::Mkdir)?;
-        crate::sys::stat(dir).ok_or(TaskDir::NotDirectory)?
+        crate::sys::stat(dir).ok_or(TaskDir::Stat)?
     };
     if status.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(TaskDir::NotDirectory);
@@ -233,7 +237,7 @@ pub fn set_task_tmpdir(dir: &CStr) -> bool {
         Err(TaskDir::Relative) => {
             crate::log::warning(origin, format_args!("wrong absolute path '{dir}'"));
         }
-        Err(TaskDir::Mkdir(_)) => {
+        Err(TaskDir::Mkdir(_) | TaskDir::Stat) => {
             crate::log::warning(origin, format_args!("create task tmp dir('{dir}') failed"));
         }
         Err(TaskDir::NotDirectory) => {
@@ -332,6 +336,14 @@ mod tests {
         assert_eq!(
             set_task_path(&mut task_slot(), c"relative", &mut scratch),
             Err(TaskDir::Relative)
+        );
+        assert_eq!(path(), expected);
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let child = CString::new(file.join("child").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            set_task_path(&mut task_slot(), &child, &mut scratch),
+            Err(TaskDir::Stat)
         );
         assert_eq!(path(), expected);
         let long = root

@@ -39,21 +39,6 @@ int swr_zend_compiling_preload(void) {
 #endif
 }
 
-void *swr_zend_execute_ex_reset(void) {
-    if (EXPECTED(zend_execute_ex == execute_ex)) {
-        return NULL;
-    }
-    void (*hook)(zend_execute_data *) = zend_execute_ex;
-    zend_execute_ex = execute_ex;
-    return (void *) hook;
-}
-
-void swr_zend_execute_ex_restore(void *hook) {
-    if (hook) {
-        zend_execute_ex = (void (*)(zend_execute_data *)) hook;
-    }
-}
-
 void swr_zend_signals_uncheck(void) {
 #ifdef ZEND_SIGNALS
     /* Disable warning even in ZEND_DEBUG because we may register our own signal handlers */

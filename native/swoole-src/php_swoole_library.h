@@ -29,14 +29,14 @@ static inline void _execute_library(zend_op_array *op_array, zval *retval) {
     if (UNEXPECTED(EG(exception))) {
         return;
     }
-    auto *previous = EG(current_execute_data);
-    auto *object = zend_get_this_object(previous);
+    zend_execute_data *previous = EG(current_execute_data);
+    zend_object *object = zend_get_this_object(previous);
     uint32_t flags = ZEND_CALL_TOP_CODE | ZEND_CALL_HAS_SYMBOL_TABLE;
     if (object) {
         flags |= ZEND_CALL_HAS_THIS;
     }
-    void *scope = object ? static_cast<void *>(object) : static_cast<void *>(zend_get_called_scope(previous));
-    auto *frame = zend_vm_stack_push_call_frame(flags, reinterpret_cast<zend_function *>(op_array), 0, scope);
+    void *scope = object ? (void *) object : (void *) zend_get_called_scope(previous);
+    zend_execute_data *frame = zend_vm_stack_push_call_frame(flags, (zend_function *) op_array, 0, scope);
     frame->symbol_table = previous ? zend_rebuild_symbol_table() : &EG(symbol_table);
     zend_init_code_execute_data(frame, op_array, retval);
     ZEND_OBSERVER_FCALL_BEGIN(frame);
@@ -49,8 +49,8 @@ static inline zend_bool _eval(const char *code, const char *filename) {
         zend_exception_error(EG(exception), E_ERROR);
         return false;
     }
-    auto *source = zend_string_init(code, strlen(code), false);
-    const auto compiler_options = CG(compiler_options);
+    zend_string *source = zend_string_init(code, strlen(code), false);
+    const uint32_t compiler_options = CG(compiler_options);
     zend_op_array *op_array;
     CG(compiler_options) = ZEND_COMPILE_DEFAULT_FOR_EVAL;
     // Keep the installed compiler hook, but never replace its process-global function pointer.
@@ -73,7 +73,7 @@ static inline zend_bool _eval(const char *code, const char *filename) {
     // without installing a compiler wrapper visible to unrelated eval() calls in other threads.
     op_array->type = ZEND_USER_FUNCTION;
     op_array->scope = zend_get_executed_scope();
-    const auto no_extensions = EG(no_extensions);
+    const bool no_extensions = EG(no_extensions);
     EG(no_extensions) = 1;
     bool bailed_out = false;
     zend_try {
