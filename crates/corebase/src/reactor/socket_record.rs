@@ -1013,11 +1013,11 @@ impl SocketFields {
         crate::reactor::set_socket_buffer_size(self.fd, recv, send, size)
     }
 
-    /// writev(2) of `vectors`: the bytes written, or None with errno set.
+    /// `Socket::writev` of `vectors`: the bytes written, or None with errno set.
     #[inline]
     #[must_use]
     pub fn writev(&self, vectors: &[std::io::IoSlice<'_>]) -> Option<usize> {
-        sys::writev(self.fd, vectors)
+        sys::socket_writev(self.fd, vectors)
     }
 
     /// `move_fd()` whose descriptor someone else now owns: the record lets go of it

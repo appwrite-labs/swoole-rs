@@ -71,6 +71,39 @@ impl Co {
         close(self, SYS)
     }
 
+    /// Close a PHP stream whose owner has detached it and retains its socket
+    /// throughout this call. Ring cancellation can return before the kernel
+    /// releases the pending operation's borrowed buffers.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the last I/O unbind wakes the stream closer after cancellation"
+    )]
+    #[must_use]
+    pub fn close_stream(self) -> bool {
+        use swoole_rs_corebase::coroutine::{current, park};
+        use swoole_rs_corebase::timer::Deadline;
+        let co = current().cast::<core::ffi::c_void>();
+        if !co.is_null()
+            && self
+                .with_state(|s| s.bound_co(Events::READ) == co || s.bound_co(Events::WRITE) == co)
+        {
+            set_err(self, libc::EDEADLK);
+            return false;
+        }
+        if self.close() {
+            return true;
+        }
+        if self.is_closed() || co.is_null() {
+            return false;
+        }
+        while self.has_bound(Events::RDWR) {
+            _ = park(co, Deadline::never(), |waker| {
+                self.with_state(|s| s.drain.set(Some(waker)));
+            });
+        }
+        self.close()
+    }
+
     /// A hooked fd leaves the map before its number can be reused. The map
     /// keeps the socket alive until all nested closes return.
     pub(crate) fn close_mapped(self) -> bool {

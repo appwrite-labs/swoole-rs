@@ -1,8 +1,7 @@
-//! Final v6.3 `available_cpu.cc`: quota, affinity and hardware CPU policy.
+//! Swoole 6.3.1 CPU defaults and explicit server count limits.
 
-/// The hardware count is the fallback even when Linux affinity is restricted
-/// but no finite cgroup quota was found.
-pub(crate) fn available_cpu() -> usize {
+/// Return (available CPUs, CPUs for server limits) at startup.
+pub(crate) fn available_cpu() -> (usize, usize) {
     let hardware = usize::try_from(crate::sys::sysconf(libc::_SC_NPROCESSORS_ONLN))
         .unwrap_or(1)
         .max(1);
@@ -14,9 +13,6 @@ pub(crate) fn available_cpu() -> usize {
             .and_then(|(groups, mounts)| {
                 linux::quota(&groups, &mounts, |path| std::fs::read(path).ok())
             });
-        if quota.is_none() {
-            return hardware;
-        }
         let mut affinity = super::CpuSet::empty();
         let count = affinity
             .get_process(crate::sys::getpid())
@@ -26,10 +22,12 @@ pub(crate) fn available_cpu() -> usize {
     #[cfg(target_os = "freebsd")]
     {
         // Rust's FreeBSD implementation queries cpuset_getaffinity, then sysconf.
-        std::thread::available_parallelism().map_or(hardware, std::num::NonZeroUsize::get)
+        let count =
+            std::thread::available_parallelism().map_or(hardware, std::num::NonZeroUsize::get);
+        (count, count)
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    hardware
+    (hardware, hardware)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -39,14 +37,20 @@ mod linux {
     use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
 
-    pub(super) fn select(hardware: usize, affinity: Option<usize>, quota: Option<usize>) -> usize {
-        quota.map_or(hardware.max(1), |quota| {
-            affinity
-                .filter(|&n| n > 0)
-                .unwrap_or(hardware)
-                .min(quota)
-                .max(1)
-        })
+    pub(super) fn select(
+        hardware: usize,
+        affinity: Option<usize>,
+        quota: Option<usize>,
+    ) -> (usize, usize) {
+        let hardware = hardware.max(1);
+        let available = affinity.filter(|&n| n > 0).unwrap_or(hardware);
+        // Without a quota the affinity mask limits defaults, but explicitly
+        // configured counts keep their hardware-based ceilings.
+        let Some(quota) = quota else {
+            return (available, hardware);
+        };
+        let count = available.min(quota).max(1);
+        (count, count)
     }
 
     fn controller(list: &[u8], name: &[u8]) -> bool {

@@ -542,7 +542,7 @@ extern "C" fn swr_v1_phpruntime_socket_close(stream: Stream<'_>, close_handle: c
         let result = if close_handle == 0 {
             net.socket.release_fd()
         } else {
-            net.socket.close().map(|_| ())
+            net.socket.close()
         };
         drop(net);
         result.map_err(Bailout::defer).is_ok()

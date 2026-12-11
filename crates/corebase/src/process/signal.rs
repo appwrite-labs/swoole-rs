@@ -7,6 +7,14 @@ use std::ffi::{CStr, c_int};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+/// Check the original PHP integer before narrowing it to a signal number.
+#[must_use]
+pub fn swoole_signal_is_valid(signo: i64) -> bool {
+    (1..i64::from(crate::constants::SW_SIGNO_MAX)).contains(&signo)
+        && signo != i64::from(libc::SIGKILL)
+        && signo != i64::from(libc::SIGSTOP)
+}
+
 /// `SW_SIGNO_MAX`.
 const SIGNO_MAX: usize = crate::constants::SW_SIGNO_MAX as usize;
 const SIG_DFL: usize = 0;
@@ -196,7 +204,12 @@ pub fn signal_set(
         slot.activated.store(true, Relaxed);
         slot.signo.store(u16::try_from(signo).unwrap_or(0), Relaxed);
         let async_handler: extern "C" fn(c_int) = if safety { deferred } else { immediate };
-        let previous = install(signo, address(async_handler), false, true);
+        let previous = if handler == SIG_IGN {
+            // Keep the registry entry for reset, but discard the signal in the kernel.
+            install(signo, SIG_IGN, false, false)
+        } else {
+            install(signo, address(async_handler), false, true)
+        };
         if first {
             save_origin(signo, previous);
         }

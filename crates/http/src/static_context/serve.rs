@@ -99,6 +99,16 @@ mod tests {
         }
     }
     #[test]
+    fn relative_targets_never_reach_the_filesystem() {
+        for target in [b"2/file.txt".as_slice(), b"%32/file.txt", b""] {
+            let mut owner = HttpStaticContext::new(target, 4096).unwrap();
+            assert_eq!(
+                owner.serve_step(ROOT, &begin(false)),
+                Ok(Action::Done(false))
+            );
+        }
+    }
+    #[test]
     fn owned_fact_flow_preserves_configured_location_and_repeated_entry() {
         let mut owner = HttpStaticContext::new(b"/file.txt", 4096).unwrap();
         for _ in 0..2 {

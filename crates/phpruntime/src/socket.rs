@@ -211,8 +211,11 @@ impl Socket {
         self.co().recvfrom_into(buf, peer)
     }
 
-    pub(crate) fn close(&self) -> Result<bool, Bailout> {
-        co::close_trapped(self.co())
+    pub(crate) fn close(&self) -> Result<(), Bailout> {
+        let socket = self.co();
+        swoole_rs_zend::contain_with(|| {
+            _ = socket.close_stream();
+        })
     }
 
     /// `new SocketImpl(fd, SW_SOCK_RAW)` with `set_nonblock()`; `None`, leaving

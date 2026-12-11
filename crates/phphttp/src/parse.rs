@@ -580,7 +580,14 @@ pub(crate) fn parse_piece(state: &mut State, data: &[u8]) -> Option<usize> {
     let held = zdata.copy();
     let bytes = held.bytes().unwrap_or_default();
     let appended = bytes.get(bytes.len() - data.len()..).unwrap_or_default();
-    Some(execute(state, Some(bytes), appended, limit))
+    let parsed = execute(state, Some(bytes), appended, limit);
+    // A pipelined request belongs to the caller. Keep the original allocation
+    // alive through the callbacks and publish only the consumed prefix.
+    if parsed < appended.len() {
+        let end = bytes.len() - appended.len() + parsed;
+        state.request.zdata = stringl(bytes.get(..end)?);
+    }
+    Some(parsed)
 }
 
 /// The `length` bytes of `zdata` that end where the piece at `at` does: a span's

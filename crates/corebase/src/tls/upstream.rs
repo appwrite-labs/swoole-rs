@@ -553,7 +553,7 @@ enum Io<'a, 's, S: ReadSlot = MaybeUninit<u8>> {
 }
 
 use crate::log::LogLevel::{SW_LOG_NOTICE as LOG_NOTICE, SW_LOG_WARNING as LOG_WARNING};
-pub use crate::sys::writev;
+pub use crate::sys::socket_writev as writev;
 
 impl<S: ReadSlot> SyncEffects for Call<'_, '_, S> {
     /// Read on each wait, as upstream's `wait_event` reads `this->fd`: a signal

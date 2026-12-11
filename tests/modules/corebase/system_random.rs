@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn rejection_discards_the_incomplete_residue_set() {
-    let mut values = [u32::MAX, u32::MAX - 1, 8].into_iter();
+    let mut values = [u64::MAX, u64::MAX - 1, 8].into_iter();
     assert_eq!(
         system_random_with(-3, 3, || Ok(values.next().unwrap())).unwrap(),
         -2
@@ -22,7 +22,7 @@ fn signed_endpoints_and_power_of_two_ranges_accept_the_full_draw() {
         (10, 20, 0, 10),
         (10, 20, 10, 20),
     ] {
-        let mut values = std::iter::once(draw);
+        let mut values = std::iter::once(u64::from(draw));
         assert_eq!(
             system_random_with(min, max, || Ok(values.next().unwrap())).unwrap(),
             expected
@@ -36,7 +36,7 @@ fn read_failure_after_a_rejected_draw_is_returned() {
     let error = system_random_with(10, 20, || {
         calls += 1;
         if calls == 1 {
-            Ok(u32::MAX)
+            Ok(u64::MAX)
         } else {
             Err(std::io::ErrorKind::UnexpectedEof.into())
         }

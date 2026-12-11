@@ -7,8 +7,7 @@ use crate::co_io::{Timer, available, check, errno, set_err, would_block};
 use crate::co_socket::Co;
 use crate::socket_wait::wait_retry;
 use core::ffi::c_int;
-use core::marker::PhantomData;
-use std::io::{IoSlice, IoSliceMut};
+use std::io::IoSlice;
 use swoole_rs_corebase::lent::Spare;
 use swoole_rs_corebase::reactor::Events;
 use swoole_rs_corebase::reactor::{
@@ -17,96 +16,7 @@ use swoole_rs_corebase::reactor::{
 };
 use swoole_rs_corebase::tls::upstream::{ssl_recv_spare, ssl_send_drain};
 
-/// A `msghdr` over the `count` iovecs at `iov`, with no address and no control data.
-fn message_header(iov: *mut libc::iovec, count: usize) -> libc::msghdr {
-    /// `count` as the platform's `msg_iovlen`; none of the vectors when it does not fit.
-    fn fit<T: TryFrom<usize> + Default>(count: usize) -> T {
-        T::try_from(count).unwrap_or_default()
-    }
-    let mut header: libc::msghdr = swoole_rs_corebase::sys::zeroed();
-    header.msg_iov = iov;
-    header.msg_iovlen = fit(count);
-    header
-}
-
-/// A `sendmsg(2)` message: the buffers it borrows, with no address and no control data.
-/// Transparent over its header, which [`sendmsg`] takes.
-#[repr(transparent)]
-pub struct SendMessage<'a> {
-    header: libc::msghdr,
-    lent: PhantomData<&'a [u8]>,
-}
-
-impl<'a> SendMessage<'a> {
-    /// The message of `vectors`' bytes, in order.
-    #[must_use]
-    pub fn new(vectors: &'a [IoSlice<'_>]) -> Self {
-        // An `IoSlice` is ABI-compatible with an iovec; a send only reads them.
-        let iov = vectors.as_ptr().cast::<libc::iovec>().cast_mut();
-        Self {
-            header: message_header(iov, vectors.len()),
-            lent: PhantomData,
-        }
-    }
-
-    /// The header, for a call that reads it while the message is borrowed.
-    #[cfg(feature = "iouring")]
-    pub(crate) const fn as_ptr(&self) -> *const libc::msghdr {
-        &raw const self.header
-    }
-
-    /// `sendmsg(2)` of the message on `fd`.
-    pub(crate) fn send(&self, fd: c_int, flags: c_int) -> Option<usize> {
-        usize::try_from(sendmsg(fd, self, flags)).ok()
-    }
-}
-
-/// A `recvmsg(2)` message: the buffers it borrows to fill, with no address and no
-/// control data. Transparent over its header, which [`recvmsg`] takes.
-#[repr(transparent)]
-pub struct RecvMessage<'a> {
-    header: libc::msghdr,
-    lent: PhantomData<&'a mut [u8]>,
-}
-
-impl<'a> RecvMessage<'a> {
-    /// The message that fills `vectors`' buffers, in order.
-    #[must_use]
-    pub fn new(vectors: &'a mut [IoSliceMut<'_>]) -> Self {
-        // An `IoSliceMut` is ABI-compatible with an iovec.
-        let iov = vectors.as_mut_ptr().cast::<libc::iovec>();
-        Self {
-            header: message_header(iov, vectors.len()),
-            lent: PhantomData,
-        }
-    }
-
-    /// `msg_flags`, as the last receive left them.
-    #[must_use]
-    pub const fn flags(&self) -> c_int {
-        self.header.msg_flags
-    }
-
-    /// The header, for a call that writes it while the message is borrowed.
-    #[cfg(feature = "iouring")]
-    pub(crate) const fn as_mut_ptr(&mut self) -> *mut libc::msghdr {
-        &raw mut self.header
-    }
-
-    /// `recvmsg(2)` into the message on `fd`.
-    pub(crate) fn recv(&mut self, fd: c_int, flags: c_int) -> Option<usize> {
-        usize::try_from(recvmsg(fd, self, flags)).ok()
-    }
-}
-
-// libc's, over a message only `new` makes: its header's vectors, and their bytes, are
-// borrowed for the message's lifetime, and it names no address and no control data.
-// They read the vectors (`recvmsg` fills their bytes and the header's lengths and
-// flags) and keep nothing, so they are declared `safe`.
-unsafe extern "C" {
-    safe fn sendmsg(fd: c_int, message: &SendMessage<'_>, flags: c_int) -> isize;
-    safe fn recvmsg(fd: c_int, message: &mut RecvMessage<'_>, flags: c_int) -> isize;
-}
+pub use swoole_rs_corebase::sys::{RecvMessage, SendMessage};
 
 /// What an [`IoVector`] is made over: buffers a read fills, or bytes a write sends.
 pub enum Vectors<'a, 'b> {

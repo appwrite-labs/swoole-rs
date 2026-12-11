@@ -6,7 +6,20 @@ use crate::socket_wait::Retry;
 use core::cell::Cell;
 use core::ffi::{CStr, c_void};
 use std::io;
+use swoole_rs_corebase::coroutine::Waker;
 use swoole_rs_corebase::reactor::Events;
+use swoole_rs_corebase::reactor::event_api::{Deferred, swoole_event_defer_value};
+
+/// Let the operation return through PHP before the stream owner releases it.
+struct Drained(Waker);
+
+impl Deferred for Drained {
+    fn run(self) {
+        self.0.wake();
+    }
+
+    fn dispose(self) {}
+}
 
 /// Whether the socket is connected and which directions are shut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +38,8 @@ pub struct SocketState {
     write_co: Cell<*mut c_void>,
     /// The socket wait's park. Other operations use their own canceler instead.
     wakers: [Cell<Option<swoole_rs_corebase::coroutine::Waker>>; 2],
+    /// A stream closer parked until the last I/O binding has been released.
+    pub(crate) drain: Cell<Option<Waker>>,
     /// `want_event`: the direction a TLS wait added instead of its own, or none.
     pub(crate) want: Cell<Events>,
     /// The read and the write wait's retry state.
@@ -55,6 +70,7 @@ impl SocketState {
             read_co: Cell::new(core::ptr::null_mut()),
             write_co: Cell::new(core::ptr::null_mut()),
             wakers: [const { Cell::new(None) }; 2],
+            drain: Cell::new(None),
             want: Cell::new(Events::NONE),
             retries: [const { Cell::new(Retry::None) }; 2],
             timers: [const { Cell::new(WaitTimer::None) }; 2],
@@ -93,6 +109,12 @@ impl SocketState {
         if event.intersects(Events::WRITE) {
             self.write_co.set(co);
             write_waker.set(None);
+        }
+        if co.is_null()
+            && self.bound_co(Events::RDWR).is_null()
+            && let Some(waker) = self.drain.take()
+        {
+            _ = swoole_event_defer_value(Drained(waker));
         }
     }
 

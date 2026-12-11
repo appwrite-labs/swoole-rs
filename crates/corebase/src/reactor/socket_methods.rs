@@ -594,11 +594,11 @@ impl SocketIo {
         data.send(self.fd, flags)
     }
 
-    /// writev(2) of `vectors`: the bytes written, or None with errno set.
+    /// `Socket::writev` of `vectors`: the bytes written, or None with errno set.
     #[inline(always)]
     #[must_use]
     pub fn writev(self, vectors: &[std::io::IoSlice<'_>]) -> Option<usize> {
-        crate::sys::writev(self.fd, vectors)
+        crate::sys::socket_writev(self.fd, vectors)
     }
 }
 

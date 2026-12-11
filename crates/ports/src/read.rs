@@ -895,7 +895,7 @@ pub(crate) mod tests {
         f.buf.extend(128);
         run(Readable::Http, &mut f);
         assert_eq!(f.dispatched, [request.to_vec()]);
-        assert!(f.sent.is_empty());
+        assert_eq!(f.sent, []);
     }
 
     #[test]

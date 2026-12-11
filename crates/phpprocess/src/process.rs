@@ -551,7 +551,11 @@ fn kill(call: &Call) {
         call.set_bool(false);
         return;
     };
-    let (pid, sig) = (pid.c_cast::<c_int>(), sig.c_cast::<c_int>());
+    let (Ok(pid), Ok(sig @ 0..)) = (c_int::try_from(pid), c_int::try_from(sig)) else {
+        fatal(E_WARNING, &message!("invalid pid[{pid}] or signal[{sig}]"));
+        call.set_bool(false);
+        return;
+    };
     if let Err(error) = swoole_rs_corebase::process::os::kill(pid, sig) {
         if !(sig == 0 && error.raw_os_error() == Some(libc::ESRCH)) {
             sys(E_WARNING, &message!("kill({pid}, {sig}) failed"));

@@ -322,6 +322,10 @@ fn exec(call: &Call) {
         call.set_bool(false);
         return;
     };
+    if command.bytes().contains(&0) {
+        call.argument_value_error(1, c"must not contain any null bytes");
+        return;
+    }
     let mut status = 0;
     let Some(output) = exec_into(command.c_str(), errors, &mut status) else {
         call.set_bool(false);
@@ -388,6 +392,14 @@ fn wait_pid(call: &Call) {
         call.set_bool(false);
         return;
     };
+    if c_int::try_from(pid).is_err() {
+        host::fatal_error(
+            E_WARNING,
+            swoole_rs_zend::message!("invalid pid[{pid}]").as_cstr(),
+        );
+        call.set_bool(false);
+        return;
+    }
     wait_for(call, pid, timeout);
 }
 
@@ -403,9 +415,15 @@ fn wait_signal(call: &Call) {
     let Some(given) = call.value(1) else { return };
     let convert = |value: &swoole_rs_zend::Value| {
         let number = value.applied_long()?;
-        swoole_rs_zend::host::exception()
-            .is_null()
-            .then_some(number)
+        if !swoole_rs_zend::host::exception().is_null() {
+            return None;
+        }
+        if !swoole_rs_corebase::process::signal::swoole_signal_is_valid(number) {
+            host::fatal_error(E_WARNING, c"Invalid signal in the given list");
+            call.set_bool(false);
+            return None;
+        }
+        Some(number)
     };
     let signals = if let Some(array) = given.array() {
         let Some(list) = array

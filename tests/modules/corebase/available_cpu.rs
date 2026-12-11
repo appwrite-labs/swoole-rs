@@ -95,16 +95,17 @@ fn unified_membership_has_priority_even_when_its_quota_is_unlimited() {
 }
 
 #[test]
-fn affinity_applies_only_to_a_finite_quota() {
+fn affinity_limits_defaults_even_without_a_quota() {
     for (hardware, affinity, quota, expected) in [
         (64, Some(8), Some(3), 3),
         (64, Some(1), Some(2), 1),
-        (64, Some(8), None, 64),
+        (64, Some(8), None, 8),
         (64, None, Some(3), 3),
         (64, Some(0), Some(3), 3),
         (1, None, Some(2), 1),
         (0, None, None, 1),
     ] {
-        assert_eq!(select(hardware, affinity, quota), expected);
+        let limit = if quota.is_none() { hardware.max(1) } else { expected };
+        assert_eq!(select(hardware, affinity, quota), (expected, limit));
     }
 }

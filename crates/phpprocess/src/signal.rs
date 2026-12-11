@@ -76,7 +76,15 @@ pub(crate) fn signal(call: &Call) {
         call.set_bool(false);
         return;
     }
-    let Some(slot) = slot(signo) else {
+    if signo == i64::from(libc::SIGKILL) || signo == i64::from(libc::SIGSTOP) {
+        fatal(
+            E_WARNING,
+            &message!("signal [{signo}] cannot be caught or ignored"),
+        );
+        call.set_bool(false);
+        return;
+    }
+    let Some(slot) = slot(signo).filter(|_| signo > 0) else {
         fatal(E_WARNING, &message!("invalid signal number [{signo}]"));
         call.set_bool(false);
         return;
@@ -94,6 +102,11 @@ pub(crate) fn signal(call: &Call) {
     }
     let (callable, handler) = match callback {
         None => {
+            if current == Handler::IGNORE {
+                host::signal_set(number, Handler::NONE, false);
+                call.set_bool(true);
+                return;
+            }
             if !slot.is_set() {
                 notice(
                     E_WARNING,
