@@ -248,6 +248,10 @@ fn blocking() -> bool {
     BLOCKING.load(Ordering::Relaxed)
 }
 
+fn coroutine_io() -> bool {
+    !blocking() && !swoole_rs_corebase::coroutine::current().is_null()
+}
+
 /// libpq's version as `major.minor` (10 and later) or `major.minor.revision`.
 fn version_text(version: c_int) -> String {
     let major = version / 10000;
@@ -270,7 +274,7 @@ pub fn version() -> String {
 /// the connection.
 fn socket_poll(conn: Conn, event: Events) -> Option<bool> {
     let fd = PQsocket(conn);
-    if blocking() {
+    if !coroutine_io() {
         let mut poll = libc::pollfd {
             fd,
             // `translate_events_to_poll`.
@@ -478,7 +482,7 @@ pub extern "C" fn swoole_pgsql_close_prepared(conn: Conn, stmt_name: Text<'_>) -
 /// Let libpq handle blocking failover. In a hooked coroutine, poll the handshake.
 #[unsafe(no_mangle)]
 pub extern "C" fn swoole_pgsql_connectdb(conninfo: Text<'_>) -> *mut PGconn {
-    if blocking() || swoole_rs_corebase::coroutine::current().is_null() {
+    if !coroutine_io() {
         return PQconnectdb(conninfo);
     }
     let started = PQconnectStart(conninfo);

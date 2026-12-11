@@ -1,7 +1,7 @@
 //! PDO COPY methods over libpq, PHP row producers and PHP streams.
 use super::{
-    Conn, Dbh, ExecStatusType, drain_copy_results, handle, method_dbh,
-    pdo_pgsql_handle_method_error, pgsql_fatal_error, raise,
+    Conn, Dbh, ExecStatusType, complete_copy, handle, method_dbh, pdo_pgsql_handle_method_error,
+    pgsql_fatal_error, raise,
 };
 use std::{
     ffi::{CStr, c_int, c_void},
@@ -22,7 +22,7 @@ swoole_rs_zend::handlers! {
 }
 
 unsafe extern "C" {
-    safe fn pdo_pgsql_copy_row(conn: Conn, row: &mut Owned) -> c_int;
+    safe fn pdo_pgsql_copy_row(conn: Conn, row: &mut Owned, asynchronous: bool) -> c_int;
     safe fn pdo_pgsql_copy_open(path: Text<'_>, writing: bool) -> Option<CopyFile>;
     safe fn pdo_pgsql_copy_write(stream: NonNull<c_void>, row: &ZStr) -> bool;
     safe fn pdo_pgsql_copy_line(stream: NonNull<c_void>, row: &mut Owned) -> bool;
@@ -148,6 +148,30 @@ impl Options {
     }
 }
 
+enum CopyRead {
+    Row,
+    End,
+    Error,
+}
+
+fn read_row(conn: Conn, row: &mut Owned) -> CopyRead {
+    let asynchronous = crate::coroutine_io();
+    while !crate::has_io_error(conn) {
+        match pdo_pgsql_copy_row(conn, row, asynchronous) {
+            1.. => return CopyRead::Row,
+            -1 => return CopyRead::End,
+            0 if asynchronous => {}
+            _ => break,
+        }
+        match crate::socket_poll(conn, crate::Events::READ) {
+            Some(false) => {}
+            Some(true) if conn.consume_input() => {}
+            _ => break,
+        }
+    }
+    CopyRead::Error
+}
+
 fn copy_out(call: &Call<'_>, file: bool) {
     let required = if file { 2 } else { 1 };
     if call.arity(required, required + 3).is_err() {
@@ -185,15 +209,17 @@ fn copy_out(call: &Call<'_>, file: bool) {
     if options.start(dbh, ExecStatusType::PGRES_COPY_OUT) {
         loop {
             let mut row = Owned::default();
-            let Some(count) = leaf(|| pdo_pgsql_copy_row(handle.server, &mut row)) else {
-                return;
-            };
-            if count <= 0 {
-                complete = count == -1;
-                if !complete {
-                    pgsql_fatal_error(dbh, None);
+            match leaf(|| read_row(handle.server, &mut row)) {
+                Some(CopyRead::Row) => {}
+                Some(CopyRead::End) => {
+                    complete = true;
+                    break;
                 }
-                break;
+                Some(CopyRead::Error) => {
+                    pgsql_fatal_error(dbh, None);
+                    break;
+                }
+                None => return,
             }
             let Some(written) = leaf(|| dest.append(&row)) else {
                 return;
@@ -204,22 +230,32 @@ fn copy_out(call: &Call<'_>, file: bool) {
             }
         }
     }
-    if complete {
-        match dest {
-            Destination::Array(rows) => call.set_owned(rows.into_owned()),
-            Destination::File(stream) => {
-                drop(stream);
-                call.set_bool(true);
-            }
-        }
-        if !bailout::pending() {
-            bailout::defer(contain_with(|| drain_copy_results(handle)));
-        }
-    } else {
+    if !complete {
         drop(dest);
         if !bailout::pending() {
             finish_error(call, dbh);
         }
+        return;
+    }
+    let rows = match dest {
+        Destination::Array(rows) => Some(rows),
+        Destination::File(stream) => {
+            drop(stream);
+            None
+        }
+    };
+    if bailout::pending() {
+        return;
+    }
+    let Some(ok) = leaf(|| complete_copy(dbh, handle.server)) else {
+        return;
+    };
+    if !ok {
+        finish_error(call, dbh);
+    } else if let Some(rows) = rows {
+        call.set_owned(rows.into_owned());
+    } else {
+        call.set_bool(true);
     }
 }
 
