@@ -189,7 +189,8 @@ impl Sock {
             len: socklen::<libc::sockaddr_storage>(),
             ..SocketAddress::default()
         };
-        accept_descriptor(&self.ops(), &mut address)
+        let ops = self.ops();
+        accept_descriptor(&ops, &mut address, ops.tls.read_timeout)
             .ok()
             .map(Self::new)
     }
