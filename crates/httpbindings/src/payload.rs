@@ -64,6 +64,15 @@ fn ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Whether an emitted Vary field already covers Accept-Encoding.
+#[must_use]
+pub fn varies_by_encoding(value: &[u8]) -> bool {
+    value
+        .split(|&byte| byte == b',')
+        .map(ows)
+        .any(|token| token == b"*" || token.eq_ignore_ascii_case(b"accept-encoding"))
+}
+
 /// A qvalue in thousandths. An invalid weight excludes that coding.
 fn quality(parameter: &[u8]) -> u16 {
     let [b'q' | b'Q', b'=', whole @ (b'0' | b'1'), rest @ ..] = ows(parameter) else {

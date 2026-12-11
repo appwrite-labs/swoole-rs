@@ -236,19 +236,42 @@ impl Bits {
     }
 }
 
-/// The first static entry named `name` (its value too if given), from 1.
-fn static_index(name: &[u8], value: Option<&[u8]>) -> Option<usize> {
-    let index = STATIC.iter().position(|&(n, _)| n == name)?;
-    // Appendix A groups entries by name; an exact match cannot occur past its group.
-    let offset = match value {
-        Some(value) => STATIC
-            .get(index..)?
-            .iter()
-            .take_while(|&&(n, _)| n == name)
-            .position(|&(_, v)| v == value)?,
-        None => 0,
-    };
-    Some(index + offset + 1)
+/// Static indexes grouped by name length, in wire order. Appendix A
+/// has 61 entries, so each candidate set fits in one word.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the RFC table and its name lengths are checked at compile time"
+)]
+const NAMES_BY_LENGTH: [u64; 32] = {
+    let mut masks = [0; 32];
+    let mut i = 0;
+    while i < STATIC.len() {
+        masks[STATIC[i].0.len()] |= 1_u64 << i;
+        i += 1;
+    }
+    masks
+};
+
+fn static_name_index(name: &[u8]) -> Option<usize> {
+    let mut candidates = *NAMES_BY_LENGTH.get(name.len())?;
+    while candidates != 0 {
+        let index = candidates.trailing_zeros() as usize;
+        if STATIC.get(index)?.0 == name {
+            return Some(index);
+        }
+        candidates &= candidates - 1;
+    }
+    None
+}
+
+/// Search the contiguous entries for this name in RFC 7541 Appendix A.
+fn static_value_index(first: usize, name: &[u8], value: &[u8]) -> Option<usize> {
+    STATIC
+        .get(first..)?
+        .iter()
+        .take_while(|&&(candidate, _)| candidate == name)
+        .position(|&(_, candidate)| candidate == value)
+        .map(|offset| first + offset + 1)
 }
 
 /// A dynamic table entry's name and value.
@@ -804,7 +827,7 @@ impl Encoder {
     /// exact dynamic match, then the static table, then a dynamic name.
     fn field(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) {
         let never = name == b"authorization" || name == b"cookie" && value.len() < 20;
-        let indexing = !never
+        let indexable_name = !never
             && !matches!(
                 name,
                 b":path"
@@ -815,17 +838,25 @@ impl Encoder {
                     | b"if-none-match"
                     | b"location"
                     | b"set-cookie"
-            )
-            && ENTRY_OVERHEAD + name.len() + value.len() <= self.table.max * 3 / 4;
-        let exact = (!never)
+            );
+        if let Some(index) = indexable_name
             .then(|| self.table.find(name, Some(value)))
             .flatten()
-            .or_else(|| (!never).then(|| static_index(name, Some(value))).flatten());
-        if let Some(index) = exact {
+        {
             encode_integer(out, 0x80, 7, index);
             return;
         }
-        let index = static_index(name, None).or_else(|| self.table.find(name, None));
+        let first = static_name_index(name);
+        if let Some(index) = first
+            .filter(|_| !never)
+            .and_then(|i| static_value_index(i, name, value))
+        {
+            encode_integer(out, 0x80, 7, index);
+            return;
+        }
+        let index = first.map(|i| i + 1).or_else(|| self.table.find(name, None));
+        let indexing =
+            indexable_name && ENTRY_OVERHEAD + name.len() + value.len() <= self.table.max * 3 / 4;
         if indexing {
             self.table.insert(name, value);
         }

@@ -209,19 +209,29 @@ fn add_custom_header(
     out: &mut Vec<u8>,
     key: &[u8],
     value_: &Value,
+    vary_covered: &mut bool,
 ) -> Result<(), bailout::Bailout> {
     if value_.is_null() {
         return Ok(());
     }
-    let text = to_string(value_)?;
-    let bytes = trim_header_end(text.bytes());
+    append_header(out, key, to_string(value_)?.bytes(), vary_covered);
+    Ok(())
+}
+
+fn append_header(out: &mut Vec<u8>, key: &[u8], value: &[u8], vary_covered: &mut bool) {
+    let bytes = trim_header_end(value);
     if !has_crlf(bytes) {
+        if !*vary_covered
+            && key.eq_ignore_ascii_case(b"vary")
+            && swoole_rs_httpbindings::varies_by_encoding(bytes)
+        {
+            *vary_covered = true;
+        }
         out.extend_from_slice(key);
         out.extend_from_slice(b": ");
         out.extend_from_slice(bytes);
         out.extend_from_slice(b"\r\n");
     }
-    Ok(())
 }
 
 fn log_conflict(message: &str) {
@@ -269,16 +279,30 @@ pub fn decimal(buffer: &mut [u8; 20], value: i64) -> &[u8] {
     buffer.get(start..).unwrap_or_default()
 }
 
+/// A cache must distinguish compressed and identity representations even when
+/// the request omitted Accept-Encoding. HEAD and 304 describe a representation.
+pub(crate) fn vary_on_encoding(state: &State, body_length: Option<usize>) -> bool {
+    enabled_codecs() != 0
+        && state.enable_compression
+        && !state.send_chunked
+        && !state.upgrade
+        && (state.parser.method == HEAD
+            || state.response.status == swoole_rs_http::status::NOT_MODIFIED
+            || body_length.is_some_and(|len| len >= state.compression_min_length as usize))
+}
+
 /// The state is borrowed per step through `ctx`, never across a header
 /// value's `__toString`, which may reach the same context.
 fn build(
     mut ctx: crate::context::Ctx,
-    body: &[u8],
+    body: Option<&[u8]>,
     mut length: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), bailout::Bailout> {
     let compression = enabled_codecs() != 0;
     let state = ctx.state();
+    let mut vary = vary_on_encoding(state, body.map(<[u8]>::len));
+    let mut vary_covered = !vary;
     // http status line
     out.extend_from_slice(b"HTTP/1.1 ");
     if let Some(reason) = &state.response.reason {
@@ -300,17 +324,23 @@ fn build(
         let mut content_type: Option<ZString> = None;
         let walked = each(header, |key, value_| {
             let (key, flag) = header_key(key);
+            let mut captured = None;
             if flag > 0 {
                 if compression {
-                    if flag == CONTENT_TYPE && ctx.state().accept_compression && typed {
-                        content_type = Some(to_string(value_)?.into_owned());
+                    if flag == CONTENT_TYPE && (ctx.state().accept_compression || vary) && typed {
+                        captured =
+                            Some(content_type.insert(to_string(value_)?.into_owned()).bytes());
                     }
                     if flag == CONTENT_ENCODING && value_.str().is_some() {
                         ctx.state().accept_compression = false;
+                        vary = false;
                     }
                     // https://github.com/swoole/swoole-src/issues/4857
                     // https://github.com/swoole/swoole-src/issues/5026
-                    if flag == CONTENT_LENGTH && ctx.state().accept_compression {
+                    if flag == CONTENT_LENGTH
+                        && ctx.state().accept_compression
+                        && (length > 0 || ctx.state().parser.method != HEAD)
+                    {
                         log_conflict(
                             "The client has set 'Accept-Encoding', 'Content-Length' will be ignored",
                         );
@@ -329,17 +359,26 @@ fn build(
                 }
             }
             if let Some(items) = value_.array() {
-                each(items, |_, item| add_custom_header(out, &key, item))
+                each(items, |_, item| {
+                    add_custom_header(out, &key, item, &mut vary_covered)
+                })
+            } else if let Some(bytes) = captured {
+                if !value_.is_null() {
+                    append_header(out, &key, bytes, &mut vary_covered);
+                }
+                Ok(())
             } else {
-                add_custom_header(out, &key, value_)
+                add_custom_header(out, &key, value_, &mut vary_covered)
             }
         });
         let state = ctx.state();
-        if walked.is_ok() && compression && state.accept_compression && typed {
+        if walked.is_ok() && compression && (state.accept_compression || vary) && typed {
             let kind = content_type
                 .as_ref()
                 .map_or(&b"text/html"[..], |text| text.bytes());
-            state.accept_compression = crate::context::compression_type(state, Some(kind));
+            let compressible = crate::context::compression_type(state, Some(kind));
+            state.accept_compression &= compressible;
+            vary &= compressible;
         }
         walked?;
     }
@@ -394,7 +433,7 @@ fn build(
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
     } else if length > 0 || state.parser.method != HEAD {
-        if compression && compress(state, body) {
+        if compression && compress(state, body.unwrap_or_default()) {
             length = compressed(state).len();
             let codecs = enabled_codecs();
             let label = encoding(state.compression_method, codecs);
@@ -409,6 +448,9 @@ fn build(
             out.extend_from_slice(b"\r\n");
         }
     }
+    if vary && !vary_covered {
+        out.extend_from_slice(b"Vary: Accept-Encoding\r\n");
+    }
     out.extend_from_slice(b"\r\n");
     state.send_header = true;
     Ok(())
@@ -422,7 +464,7 @@ fn build(
 /// A header value's `__toString` bailed out.
 pub(crate) fn header<R>(
     ctx: crate::context::Ctx,
-    body: &[u8],
+    body: Option<&[u8]>,
     length: usize,
     f: impl FnOnce(&mut Vec<u8>) -> R,
 ) -> Result<R, bailout::Bailout> {

@@ -69,7 +69,7 @@ fn file_type(mut ctx: Ctx, file: &ZStr) {
 
 /// Send a header without borrowing context state across the IO.
 fn send_header(ctx: Ctx, length: usize) -> Result<bool, Bailout> {
-    header::header(ctx, &[], length, |head| send(ctx, head))
+    header::header(ctx, None, length, |head| send(ctx, head))
 }
 
 /// The bytes of an optional string argument.
@@ -171,7 +171,7 @@ fn body(mut ctx: Ctx, data: Option<&ZStr>) -> Result<bool, Bailout> {
         }
     }
     let raw = of(data);
-    let (large, sent) = header::header(ctx, raw, raw.len(), |out| {
+    let (large, sent) = header::header(ctx, data.map(ZStr::bytes), raw.len(), |out| {
         let body = sent_body(ctx.state(), raw);
         let large = body.len() > MAX_APPEND_DATA;
         if !large {
