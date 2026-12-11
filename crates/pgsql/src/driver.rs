@@ -811,8 +811,8 @@ swoole_rs_zend::exports! {
     }
 }
 
-/// Send borrowed input to COPY, appending a missing newline for array rows.
-fn send_copy_data(handle: &Handle, bytes: &[u8], array_row: bool) -> bool {
+/// Send a complete COPY row or file chunk.
+fn send_copy_data(handle: &Handle, bytes: &[u8]) -> bool {
     let send = |data: &[u8]| {
         crate::put_copy(handle.server, || {
             lend_in(data, |buffer, count| {
@@ -821,7 +821,6 @@ fn send_copy_data(handle: &Handle, bytes: &[u8], array_row: bool) -> bool {
         })
     };
     bytes.chunks(c_int::MAX as usize).all(send)
-        && (!array_row || bytes.is_empty() || bytes.ends_with(b"\n") || send(b"\n"))
 }
 
 /// Clear pending results before COPY starts or after aborting a row producer.

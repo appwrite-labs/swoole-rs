@@ -1587,7 +1587,12 @@ fn udp_connect(
         if !this.event(EventOp::Add, Events::READ) {
             return false;
         }
+        let socket = this.socket();
         this.on_connect();
+        // The callback may have closed and released the client.
+        if !socket.read(SocketFields::has_object) || this.flag(Flag::Closed) {
+            return true;
+        }
     }
     !this.flag(Flag::OpenSsl) || ssl_handshake(this)
 }
@@ -2164,9 +2169,13 @@ fn resolved(this: Handle<'_>, error: c_int, address: &CStr) {
     this.set(Flag::DnsCompleted, true);
     if error == 0 {
         // The application can't see connect's result here, so onError reports it.
-        let timeout = this.socket().read(SocketFields::connect_timeout);
+        let socket = this.socket();
+        let timeout = socket.read(SocketFields::connect_timeout);
         let (port, flags) = (this.get().server_port.get(), this.get().sock_flags.get());
-        if connect(this, address, port, timeout, flags) || this.flag(Flag::OnerrorCalled) {
+        if connect(this, address, port, timeout, flags)
+            || !socket.read(SocketFields::has_object)
+            || this.flag(Flag::OnerrorCalled)
+        {
             return;
         }
     } else {

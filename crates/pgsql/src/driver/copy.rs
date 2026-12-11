@@ -4,6 +4,7 @@ use super::{
     pgsql_fatal_error, raise,
 };
 use std::{
+    borrow::Cow,
     ffi::{CStr, c_int, c_void},
     ptr::NonNull,
 };
@@ -50,7 +51,24 @@ extern "C" fn pdo_pgsql_send_copy_data(
     let Some(text) = row.and_then(swoole_rs_zend::Value::try_string) else {
         return false;
     };
-    leaf(|| super::send_copy_data(handle, text.bytes(), true)).unwrap_or(false)
+    let row = copy_row(text.bytes());
+    leaf(|| super::send_copy_data(handle, &row)).unwrap_or(false)
+}
+
+/// Keep the terminator in the same CopyData message as the array row.
+fn copy_row(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let mut row = Cow::Borrowed(bytes);
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        row.to_mut().push(b'\n');
+    }
+    row
+}
+
+#[test]
+fn copy_row_terminator() {
+    assert_eq!(copy_row(b"abc").as_ref(), b"abc\n");
+    assert_eq!(copy_row(b"abc\n").as_ref(), b"abc\n");
+    assert_eq!(copy_row(b"").as_ref(), b"");
 }
 
 impl CopyFile {
@@ -311,7 +329,7 @@ impl Source {
                 let Some(bytes) = line.bytes() else {
                     return false;
                 };
-                if leaf(|| super::send_copy_data(handle, bytes, false)) != Some(true) {
+                if leaf(|| super::send_copy_data(handle, bytes)) != Some(true) {
                     return false;
                 }
             },

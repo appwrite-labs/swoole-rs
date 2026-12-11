@@ -99,7 +99,6 @@ unsafe extern "C" {
     safe fn SSL_set_shutdown(ssl: Ssl<'_>, mode: c_int);
     safe fn SSL_get_verify_result(ssl: Ssl<'_>) -> c_long;
     safe fn SSL_version(ssl: Ssl<'_>) -> c_int;
-    safe fn SSL_has_pending(ssl: Ssl<'_>) -> c_int;
     safe fn SSL_pending(ssl: Ssl<'_>) -> c_int;
     safe fn SSL_set_accept_state(ssl: Ssl<'_>);
     safe fn SSL_set_connect_state(ssl: Ssl<'_>);
@@ -549,7 +548,10 @@ impl<'a> Ssl<'a> {
     /// OpenSSL holds unread bytes, including unprocessed read-ahead records.
     #[must_use]
     pub fn has_pending(self) -> bool {
-        SSL_has_pending(self) != 0
+        unsafe extern "C" {
+            safe fn SSL_has_pending(ssl: NonNull<SSL>) -> c_int;
+        }
+        SSL_has_pending(self.0) != 0
     }
 
     /// `SSL_pending`: the decrypted bytes buffered to read.
