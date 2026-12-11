@@ -79,7 +79,7 @@ impl Co {
         reason = "the last I/O unbind wakes the stream closer after cancellation"
     )]
     #[must_use]
-    pub fn close_stream(self) -> bool {
+    pub fn close_stream(self, release: bool) -> bool {
         use swoole_rs_corebase::coroutine::{current, park};
         use swoole_rs_corebase::timer::Deadline;
         let co = current().cast::<core::ffi::c_void>();
@@ -90,16 +90,34 @@ impl Co {
             set_err(self, libc::EDEADLK);
             return false;
         }
-        if self.close() {
-            return true;
-        }
-        if self.is_closed() || co.is_null() {
+        if self.is_closed() {
+            set_err(self, libc::EBADF);
             return false;
         }
+        self.net(SocketFields::defer_close);
+        let (reader, writer) =
+            self.with_state(|s| (s.bound_co(Events::READ), s.bound_co(Events::WRITE)));
+        self.cancel(Events::WRITE);
+        if reader != writer {
+            self.cancel(Events::READ);
+        }
         while self.has_bound(Events::RDWR) {
+            if co.is_null() {
+                #[cfg(feature = "iouring")]
+                if self.with_extra(|extra| extra.uring.is_some()) == Some(true)
+                    && crate::iouring::drain(self)
+                {
+                    break;
+                }
+                return false;
+            }
             _ = park(co, Deadline::never(), |waker| {
                 self.with_state(|s| s.drain.set(Some(waker)));
             });
+        }
+        if !release {
+            self.move_fd();
+            return true;
         }
         self.close()
     }

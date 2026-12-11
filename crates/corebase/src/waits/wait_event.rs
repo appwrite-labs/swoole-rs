@@ -1,5 +1,5 @@
 //! `System::wait_event(fd, events, timeout)`: wait until `fd` is readable and/or
-//! writable. A zero timeout is one `poll(2)` here; otherwise the coroutine parks on
+//! writable. Probe once with `poll(2)` before parking the coroutine on
 //! the reactor as an `EventWaiter`, whose reactor socket and coroutine `EventWaitOps`
 //! drive (the reactor's [`Watch`] and the coroutine's under `System::wait_event`, fakes
 //! in tests).
@@ -16,6 +16,8 @@ pub use native::Watch;
 /// The reactor's and the coroutine's side of an `EventWaiter`; `S` is its reactor
 /// socket, which dropping takes off the reactor and releases, not its fd.
 pub struct EventWaitOps<S> {
+    /// Probe readiness without changing the reactor registration.
+    pub(crate) probe: fn(i32, Events, f64) -> Result<Events, i32>,
     /// The current coroutine.
     pub(crate) current: extern "C" fn() -> *mut c_void,
     /// `make_socket(fd, SW_FD_CO_EVENT)` carrying `waiter`, added to the reactor for
@@ -149,15 +151,15 @@ pub(crate) fn from_poll(revents: i16) -> Events {
 /// Invalid events, immediate polling, reactor registration, or the suspended wait.
 pub fn wait_event(fd: i32, events: Events, timeout: f64) -> Result<Events, WaitError> {
     let ops = EventWaitOps {
+        probe,
         current: native::current,
         add: |fd, events, waiter| Watch::add(fd, events, FdType::SW_FD_CO_EVENT, waiter.as_ptr()),
         park: native::park,
     };
     let waited = wait_with(fd, events, timeout, &ops);
-    match waited {
-        Err(WaitError::Poll(code)) if code != 0 => crate::log::set_last_error(code),
-        Err(WaitError::Coroutine(code)) if code != 0 => crate::set_errno(code),
-        _ => {}
+    if let Err(WaitError::Poll(code) | WaitError::Coroutine(code)) = waited {
+        crate::log::set_last_error(code);
+        crate::set_errno(code);
     }
     waited
 }
@@ -225,12 +227,49 @@ pub(crate) mod native {
     }
 
     pub(super) fn park(deadline: super::Deadline, waker: &super::WakerSlot) -> Result<(), i32> {
-        if crate::offload::park_for_armed(deadline, waker) {
-            Ok(())
-        } else {
-            Err(log::last_error())
+        use crate::coroutine::{Resume, current_safe, yield_timed_armed};
+        match yield_timed_armed(current_safe(), deadline, |park| waker.set(Some(park))) {
+            Resume::Ok => Ok(()),
+            Resume::Canceled => Err(libc::ECANCELED),
+            Resume::TimedOut => Err(libc::ETIMEDOUT),
         }
     }
+}
+
+fn ready(fired: Events, requested: Events) -> Events {
+    if fired.intersects(Events::ERROR) {
+        requested
+    } else {
+        fired & requested
+    }
+}
+
+fn probe(fd: i32, events: Events, timeout: f64) -> Result<Events, i32> {
+    use crate::reactor::event_api;
+    if fd < 0 {
+        return Err(libc::EBADF);
+    }
+    if timeout != 0.0 && !event_api::swoole_event_get_socket(fd).is_null() {
+        return Err(libc::EBUSY);
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: to_poll(events),
+        revents: 0,
+    };
+    crate::sys::poll(core::slice::from_mut(&mut pfd), 0)
+        .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
+    if pfd.revents & libc::POLLNVAL != 0 {
+        return Err(libc::EBADF);
+    }
+    let fired = ready(from_poll(pfd.revents), events);
+    if fired.is_empty()
+        && timeout != 0.0
+        && (crate::coroutine::current().is_null() || event_api::available().is_none())
+    {
+        return Err(libc::EINVAL);
+    }
+    Ok(fired)
 }
 
 /// Waits for `events` (only `SW_EVENT_READ`/`WRITE` count) on `fd`.
@@ -240,27 +279,20 @@ pub(crate) fn wait_with<S>(
     timeout: f64,
     ops: &EventWaitOps<S>,
 ) -> Result<Events, WaitError> {
+    use crate::CCast;
     let events = events & Events::RDWR;
-    if events.is_empty() {
+    if events.is_empty()
+        || !timeout.is_finite()
+        || timeout >= libc::c_long::MAX.c_cast::<f64>() / 1000.0
+    {
         return Err(WaitError::Poll(libc::EINVAL));
     }
+    let now = (ops.probe)(fd, events, timeout).map_err(WaitError::Poll)?;
+    if !now.is_empty() {
+        return Ok(now);
+    }
     if timeout == 0.0 {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: to_poll(events),
-            revents: 0,
-        };
-        let ready = crate::sys::poll(core::slice::from_mut(&mut pfd), 0);
-        if matches!(ready, Ok(1)) {
-            if pfd.revents & libc::POLLNVAL != 0 {
-                return Err(WaitError::Poll(libc::EBADF));
-            }
-            return Ok(from_poll(pfd.revents));
-        }
-        let error = ready
-            .err()
-            .map_or(libc::ETIMEDOUT, |error| error.raw_os_error().unwrap_or(0));
-        return Err(WaitError::Poll(error));
+        return Err(WaitError::Poll(libc::ETIMEDOUT));
     }
     #[expect(
         clippy::disallowed_methods,
@@ -268,13 +300,10 @@ pub(crate) fn wait_with<S>(
     )]
     let deadline = Deadline::from_timeout(timeout);
     let fired = park(fd, events, deadline, ops).map_err(WaitError::Coroutine)?;
-    // Error readiness becomes the requested read/write bits.
-    let result = if fired.intersects(Events::ERROR) {
-        fired.without(Events::ERROR) | events
-    } else {
-        fired
-    };
-    Ok(result)
+    if fired.is_empty() {
+        return Err(WaitError::Coroutine(libc::ECANCELED));
+    }
+    Ok(ready(fired, events))
 }
 
 #[cfg(test)]
@@ -381,7 +410,18 @@ mod tests {
         timeout: f64,
         park: fn(Deadline, &WakerSlot) -> Result<(), i32>,
     ) -> WaitEvent {
-        let ops = EventWaitOps { current, add, park };
+        let ops = EventWaitOps {
+            probe: |fd, events, timeout| {
+                if timeout == 0.0 {
+                    probe(fd, events, timeout)
+                } else {
+                    Ok(Events::NONE)
+                }
+            },
+            current,
+            add,
+            park,
+        };
         match wait_with(fd, events, timeout, &ops) {
             Ok(events) => WaitEvent {
                 result: events.bits(),
@@ -414,6 +454,11 @@ mod tests {
         assert_eq!(
             wait(writer, Events::WRITE | Events::ERROR, 0.0, unused),
             ok(Events::WRITE)
+        );
+        assert_eq!(wait_event(writer, Events::WRITE, 1.0), Ok(Events::WRITE));
+        assert_eq!(
+            wait_event(reader, Events::READ, f64::NAN),
+            Err(WaitError::Poll(libc::EINVAL))
         );
         assert_eq!(unsafe { libc::write(writer, b"x".as_ptr().cast(), 1) }, 1);
         assert_eq!(

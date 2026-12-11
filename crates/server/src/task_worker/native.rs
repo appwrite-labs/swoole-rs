@@ -196,14 +196,13 @@ fn on_start(pool: PoolRef<'_>, worker: Worker<'_>) {
     worker_start_callback(serv, worker);
 }
 
-/// `Server::worker_signal_init`, leaving SIGPIPE to a task's own code; none in
+/// `Server::worker_signal_init`, none in
 /// thread mode, where the process's signals are the master's.
 fn signal_init(serv: view::Server<'_>) {
     if serv.config().mode_ == Mode::Thread {
         return;
     }
-    let none = crate::event_worker::SignalHandler::None;
-    for (signo, handler) in crate::event_worker::signals(none) {
+    for (signo, handler) in crate::event_worker::signals() {
         if handler == crate::event_worker::SignalHandler::Own && signo != libc::SIGTERM {
             use swoole_rs_corebase::process::signal_upstream::{self, Handler};
             _ = signal_upstream::set(signo, Handler::new(worker_signal_handler), true);

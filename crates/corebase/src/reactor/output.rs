@@ -59,13 +59,7 @@ pub fn handle_send(hooks: &impl OutputEffects, data: &[u8], offset: u32) -> Outp
         return result;
     }
     let Some(sent) = hooks.send(rest) else {
-        match classify(hooks) {
-            Caught::Error => result.warn = true,
-            Caught::Close => (result.close_wait, result.failed) = (true, true),
-            Caught::Wait => (result.send_wait, result.failed) = (true, true),
-            Caught::Invalid | Caught::ReduceSize => {}
-        }
-        return result;
+        return send_error(hooks);
     };
     if sent == rest.len() {
         result.pop = true;
@@ -75,6 +69,18 @@ pub fn handle_send(hooks: &impl OutputEffects, data: &[u8], offset: u32) -> Outp
     (result.set_offset, result.offset) = (true, advanced);
     if sent < rest.len() {
         (result.send_wait, result.failed) = (true, true);
+    }
+    result
+}
+
+fn send_error(hooks: &impl OutputEffects) -> OutputResult {
+    let mut result = OutputResult::default();
+    let error = crate::sys::errno();
+    match hooks.catch_error(error) {
+        Caught::Close => (result.close_wait, result.failed) = (true, true),
+        Caught::Wait => (result.send_wait, result.failed) = (true, true),
+        _ if error == libc::EINTR => {}
+        _ => (result.close_wait, result.failed, result.warn) = (true, true, true),
     }
     result
 }
@@ -173,6 +179,29 @@ pub fn handle_send_owned(
             return output;
         }
     };
+    // Never coalesce datagrams. TLS writes go through the SSL engine.
+    if queue.stats().1 > 1 && socket.read(|record| record.is_stream() && record.ssl().is_null()) {
+        let mut vectors = [std::io::IoSlice::new(&[]); 16];
+        let count = queue.batch(&mut vectors);
+        if let Some(batch) = vectors.get(..count).filter(|_| count > 1) {
+            let requested = batch.iter().map(|v| v.len()).sum::<usize>();
+            if let Some(sent) = crate::reactor::record_write(
+                socket,
+                |fd| crate::sys::socket_writev(fd, batch),
+                crate::reactor::steady_ms,
+            ) {
+                output.status = queue.advance_batch(sent);
+                if sent < requested {
+                    output.result.send_wait = true;
+                    output.result.failed = true;
+                }
+            } else {
+                output.result = send_error(hooks);
+            }
+            socket.edit(|record| output.result.publish(record));
+            return output;
+        }
+    }
     output.result = handle_send(hooks, queue.front_data(), front.offset);
     // The effect has returned, so the observed front identity is committed only now,
     // and the socket's flags are not part of the queue.
@@ -404,9 +433,12 @@ mod tests {
                 ..Default::default()
             }
         );
+        assert_eq!(run(-1, libc::EINTR, 10, 0), OutputResult::default());
         assert_eq!(
             run(-1, libc::EINVAL, 10, 0),
             OutputResult {
+                failed: true,
+                close_wait: true,
                 warn: true,
                 ..Default::default()
             }

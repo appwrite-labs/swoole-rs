@@ -609,7 +609,7 @@ pub fn worker_signal_init(serv: view::Server<'_>) {
     if serv.config().mode_ == Mode::Thread {
         return;
     }
-    for (signo, handler) in super::signals(SignalHandler::Ignore) {
+    for (signo, handler) in super::signals() {
         swr_workers_signal_set(signo, handler, worker_signal_handler);
     }
 }
@@ -623,7 +623,6 @@ pub(crate) fn swr_workers_signal_set(
 ) {
     use swoole_rs_corebase::process::signal_upstream::{self, Handler};
     let handler = match handler {
-        SignalHandler::None => Handler::NONE,
         SignalHandler::Ignore => Handler::IGNORE,
         SignalHandler::Own => Handler::new(own),
     };

@@ -144,6 +144,49 @@ impl Buffer {
         }
     }
 
+    /// Gather only contiguous data, stopping before any control record.
+    pub(crate) fn batch<'a>(&'a self, vectors: &mut [std::io::IoSlice<'a>]) -> usize {
+        let mut left = 64 * 1024;
+        let mut offset = self.cursor.offset as usize;
+        let mut count = 0;
+        for (entry, vector) in self.entries.iter().zip(vectors) {
+            let Entry::Data(bytes) = entry else { break };
+            let Some(rest) = bytes.get(offset..) else {
+                break;
+            };
+            let n = rest.len().min(left);
+            if n == 0 {
+                break;
+            }
+            *vector = std::io::IoSlice::new(rest.get(..n).unwrap_or_default());
+            count += 1;
+            left -= n;
+            offset = 0;
+        }
+        count
+    }
+
+    /// Commit a successful gather write, retaining the unsent suffix.
+    pub(crate) fn advance_batch(&mut self, mut sent: usize) -> Result<(), Error> {
+        while sent > 0 {
+            let front = self.front()?;
+            if front.kind != Kind::Data {
+                return Err(Error::Invalid);
+            }
+            let remaining = (front.length - front.offset) as usize;
+            if sent < remaining {
+                return self.consume(
+                    front.generation,
+                    front.offset,
+                    u32::try_from(sent).map_err(|_| Error::Invalid)?,
+                );
+            }
+            self.pop()?.dispose();
+            sent -= remaining;
+        }
+        Ok(())
+    }
+
     /// Commit a positive ordinary DATA send against the observed front identity.
     /// This updates only the cursor, retaining full queued-byte accounting until pop.
     /// # Errors
@@ -192,6 +235,25 @@ impl Buffer {
 mod tests {
     use super::*;
     use std::{cell::Cell, mem, ptr, rc::Rc, slice};
+
+    #[test]
+    fn batch_respects_cursor_partial_write_and_close() {
+        let mut queue = Buffer::new(3);
+        queue.append(b"abcdefg").unwrap();
+        queue.push_close().unwrap();
+        queue.append(b"tail").unwrap();
+        queue.advance_batch(1).unwrap();
+        let mut vectors = [std::io::IoSlice::new(&[]); 16];
+        assert_eq!(queue.batch(&mut vectors), 3);
+        assert_eq!(&*vectors[0], b"bc");
+        assert_eq!(&*vectors[1], b"def");
+        assert_eq!(&*vectors[2], b"g");
+        queue.advance_batch(4).unwrap();
+        assert_eq!(queue.front().unwrap().offset, 2);
+        assert_eq!(queue.front_data(), b"def");
+        queue.advance_batch(2).unwrap();
+        assert_eq!(queue.front().unwrap().kind, Kind::Close);
+    }
 
     /// A queued request that counts its drops.
     struct Payload(u32, Rc<Cell<u32>>);

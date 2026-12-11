@@ -687,9 +687,21 @@ impl Uring {
 /// The ring fd is readable: harvest completions, move waiting requests into the
 /// freed slots, then resume each completed request's coroutine.
 pub fn wakeup(engine: &Uring) -> bool {
-    // A resumed coroutine can re-enter wakeup and use its own completion list.
-    while engine.ready.with_taken(|ready| harvest(engine, ready)) {}
-    true
+    // A resumed coroutine can itself wait for a completion from this batch.
+    // Publish the queue before resuming and take only the next entry at a time.
+    loop {
+        if let Some((id, result)) = engine.ready.with_taken(Vec::pop) {
+            let waker = engine.slots.with_taken(|slots| slots.complete(id, result));
+            engine.task_num.set(engine.task_num.get() - 1);
+            // The coroutine suspended in that event's operation, which may re-enter
+            // the engine.
+            if let Some(waker) = waker {
+                (engine.host.resume)(waker);
+            }
+        } else if !engine.ready.with_taken(|ready| harvest(engine, ready)) {
+            return true;
+        }
+    }
 }
 
 fn harvest(engine: &Uring, ready: &mut Vec<(u64, isize)>) -> bool {
@@ -706,7 +718,14 @@ fn harvest(engine: &Uring, ready: &mut Vec<(u64, isize)>) -> bool {
     if harvested != Some(true) {
         return false;
     }
-    for _ in 0..ready.len() {
+    promote(engine, ready.len());
+    // Pop completions in CQ order, including during a nested wakeup.
+    ready.reverse();
+    true
+}
+
+fn promote(engine: &Uring, limit: usize) {
+    for _ in 0..limit {
         let waiting = engine.waiting.with_taken(|queue| {
             if queue.is_empty() || engine.sq_space_left() == 0 {
                 return None;
@@ -718,16 +737,17 @@ fn harvest(engine: &Uring, ready: &mut Vec<(u64, isize)>) -> bool {
         };
         engine.dispatch(waiting);
     }
-    for (id, result) in ready.drain(..) {
-        let waker = engine.slots.with_taken(|slots| slots.complete(id, result));
-        engine.task_num.set(engine.task_num.get() - 1);
-        // The coroutine suspended in that event's operation, which may re-enter
-        // the engine.
-        if let Some(waker) = waker {
-            (engine.host.resume)(waker);
-        }
+}
+
+/// A synchronous close cannot rely on the reactor's next end-of-loop submit.
+/// A partial submit can free space for cancellation even without a completion.
+pub(crate) fn submit_drain(engine: &Uring) -> bool {
+    engine.submit_queued();
+    if engine.waiting_num() > 0 {
+        promote(engine, engine.waiting_num());
+        engine.submit_queued();
     }
-    true
+    engine.sq().0 > 0 || engine.waiting_num() > 0
 }
 
 /// Cancel the request numbered `event`, as a coroutine cancelling a suspended one

@@ -96,13 +96,25 @@ unsafe extern "C" {
 
 fn argument<'a>(call: &'a Call<'_>) -> Option<PhpMulti<'a>> {
     let value = call.value(1)?.referred();
-    let handle = value
-        .object_ref()
-        .and_then(|object| swoole_curl_multi_object(object));
-    if handle.is_none() {
+    let Some(object) = value.object_ref().filter(|object| {
+        swoole_coroutine_curl_multi_handle_ce
+            .is_some_and(|ce| ce.as_ptr() == object.class_entry().as_ptr())
+    }) else {
         call.wrong_class(1, c"CurlMultiHandle", value);
+        return None;
+    };
+    // A handle created before hooking has the same PHP class. Its public
+    // in_coroutine property cannot establish ownership of the native storage.
+    if !std::ptr::eq(
+        object.handlers(),
+        swoole_curl_multi_handlers(object.class_entry()),
+    ) {
+        wrong_operation(c"The given object is not a valid coroutine CurlMultiHandle object");
+        return None;
     }
-    handle
+    let handle = swoole_curl_multi_object(object)?;
+    engine(handle)?;
+    Some(handle)
 }
 
 swoole_rs_zend::handlers! {

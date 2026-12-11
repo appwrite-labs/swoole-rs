@@ -111,8 +111,6 @@ struct Published {
 
 impl Published {
     fn new(slot: &'static AtomicPtr<Listener>, listener: &Rc<Listener>) -> Self {
-        // A later wait displaces an earlier one, as upstream's overwrite does.
-        drop(take(slot, None));
         let listener = Rc::into_raw(Rc::clone(listener));
         slot.store(listener.cast_mut(), Relaxed);
         Self { slot, listener }
@@ -196,12 +194,18 @@ fn wait_signal(
     {
         return Err(SignalWaitError::InvalidSignal);
     }
+    if signals
+        .clone()
+        .any(|signo| listener(signo).is_some_and(|slot| !slot.load(Relaxed).is_null()))
+    {
+        return Err(SignalWaitError::Busy);
+    }
     // Deferred registrations reach these only while the wait holds them.
     let previous: Rc<Records> = Rc::new([const { Cell::new(Previous::NONE) }; SIGNO_MAX as usize]);
     let mut published = Vec::new();
     let mut listening = true;
     for signo in signals.clone() {
-        if let Some(slot) = listener(signo) {
+        if let Some(slot) = listener(signo).filter(|slot| slot.load(Relaxed).is_null()) {
             published.push(Published::new(slot, &waiting));
             listening = (ops.listen)(signo, &previous, true);
             if !listening {

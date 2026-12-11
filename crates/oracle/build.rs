@@ -172,6 +172,7 @@ fn http_frame() {
     let text = fs::read_to_string("upstream/src/protocol/http.cc").expect("vendored http.cc");
     let mut parts = vec![slice(&text, "static const char *method_strings[]", "\n};") + "\n};"];
     parts.push(include_str!("shim/http_frame_v630.inc").to_owned());
+    parts.push(include_str!("shim/http_frame_v631.inc").to_owned());
     for signature in [
         "int Request::get_header_length(",
         "static bool is_http_token_char(",
