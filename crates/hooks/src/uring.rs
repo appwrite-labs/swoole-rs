@@ -689,19 +689,21 @@ impl Uring {
 pub fn wakeup(engine: &Uring) -> bool {
     // A resumed coroutine can itself wait for a completion from this batch.
     // Publish the queue before resuming and take only the next entry at a time.
-    loop {
-        if let Some((id, result)) = engine.ready.with_taken(Vec::pop) {
-            let waker = engine.slots.with_taken(|slots| slots.complete(id, result));
-            engine.task_num.set(engine.task_num.get() - 1);
-            // The coroutine suspended in that event's operation, which may re-enter
-            // the engine.
-            if let Some(waker) = waker {
-                (engine.host.resume)(waker);
+    while let Some((id, result)) = engine.ready.with_taken(|ready| {
+        while ready.is_empty() {
+            if !harvest(engine, ready) {
+                return None;
             }
-        } else if !engine.ready.with_taken(|ready| harvest(engine, ready)) {
-            return true;
+        }
+        ready.pop()
+    }) {
+        let waker = engine.slots.with_taken(|slots| slots.complete(id, result));
+        engine.task_num.set(engine.task_num.get() - 1);
+        if let Some(waker) = waker {
+            (engine.host.resume)(waker);
         }
     }
+    true
 }
 
 fn harvest(engine: &Uring, ready: &mut Vec<(u64, isize)>) -> bool {

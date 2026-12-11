@@ -126,9 +126,11 @@ impl Conn {
 
     /// `cli->socket->check_liveness()` of a client that has a socket.
     fn alive(&self) -> bool {
-        self.cli()
-            .net()
-            .is_some_and(swoole_rs_corebase::tls::upstream::check_liveness)
+        self.cli().net().is_some_and(|net| {
+            // A quiet descriptor can still have a partially consumed TLS record.
+            !swoole_rs_corebase::tls::Ssl::of(net).is_some_and(|ssl| ssl.get().has_pending())
+                && swoole_rs_corebase::tls::upstream::check_liveness(net)
+        })
     }
 
     pub(crate) fn fd(&self) -> c_int {
@@ -1510,7 +1512,15 @@ fn enable_ssl_method(call: &Call) {
     if !enable_ssl(call, &conn) {
         return call.set_bool(false);
     }
-    call.set_bool(bailed(conn.cli().run(state::ssl_handshake)) == Some(true));
+    let Some(ready) = bailed(conn.cli().run(state::ssl_handshake)) else {
+        return call.set_bool(false);
+    };
+    if !ready {
+        let object = Obj::this(call);
+        set_err_code(object, last_error());
+        bailed(release(object, conn));
+    }
+    call.set_bool(ready);
 }
 
 /// `getPeerCert(): string|false`.

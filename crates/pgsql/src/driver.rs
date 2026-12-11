@@ -812,15 +812,12 @@ swoole_rs_zend::exports! {
 }
 
 /// Send borrowed input to COPY, appending a missing newline for array rows.
-#[unsafe(no_mangle)]
-pub extern "C" fn pdo_pgsql_send_copy_data(
-    handle: &Handle,
-    bytes: std::io::IoSlice<'_>,
-    array_row: bool,
-) -> bool {
+fn send_copy_data(handle: &Handle, bytes: &[u8], array_row: bool) -> bool {
     let send = |data: &[u8]| {
-        lend_in(data, |buffer, count| {
-            PQputCopyData(handle.server, buffer, count) == 1
+        crate::put_copy(handle.server, || {
+            lend_in(data, |buffer, count| {
+                PQputCopyData(handle.server, buffer, count)
+            })
         })
     };
     bytes.chunks(c_int::MAX as usize).all(send)
@@ -902,7 +899,9 @@ fn start_copy(
 
 /// Roll back an incomplete COPY when a PHP row producer stops with an error.
 fn abort_copy_in(handle: &Handle) {
-    if PQputCopyEnd(handle.server, Some(c"client aborted COPY".into())) == 1 {
+    if crate::put_copy(handle.server, || {
+        PQputCopyEnd(handle.server, Some(c"client aborted COPY".into()))
+    }) {
         drain_copy_results(handle);
     }
 }
@@ -912,7 +911,7 @@ fn end_copy_in(dbh: &Dbh) -> bool {
     let Some(handle) = handle(dbh) else {
         return false;
     };
-    if PQputCopyEnd(handle.server, None) != 1 {
+    if !crate::put_copy(handle.server, || PQputCopyEnd(handle.server, None)) {
         pgsql_fatal_error(dbh, None);
         return false;
     }

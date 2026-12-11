@@ -97,6 +97,10 @@ impl TlsSettings {
         self.fields.protocols
     }
     #[must_use]
+    pub fn sni_enabled(&self) -> bool {
+        !self.fields.disable_tls_host_name
+    }
+    #[must_use]
     pub fn verify_peer(&self) -> bool {
         self.fields.verify_peer
     }

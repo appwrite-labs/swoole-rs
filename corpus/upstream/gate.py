@@ -124,10 +124,6 @@ PENDING_PORTS = {
         'swoole_http_server_coro/websocket_auto_close.phpt',
         'swoole_websocket_server/push_before_handshake.phpt',
     ],
-    6201: [
-        'swoole_pdo_pgsql/copy_cancel.phpt',
-        'swoole_pdo_pgsql/copy_send_async.phpt',
-    ],
     6202: [
         'swoole_server/admin_get_all_unix_sockets_task_ipc_modes.phpt',
         'swoole_server/command_base_shutdown.phpt',
@@ -149,14 +145,6 @@ PENDING_PORTS = {
     6205: [
         'swoole_ssh2/ssh2_shell_wrapper_terminal.phpt',
         'swoole_ssh2/ssh2_wrapper_terminal_options.phpt',
-    ],
-    6206: [
-        'swoole_client_async/buffer_full_late_bind.phpt',
-        'swoole_client_async/proxy_initial_send_failure.phpt',
-    ],
-    6207: [
-        'swoole_client_sync/keep_tls_unread_data.phpt',
-        'swoole_client_sync/ssl_verify_peer_name.phpt',
     ],
     6208: [
         'swoole_coroutine/serialize_context_isolation.phpt',

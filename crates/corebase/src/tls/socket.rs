@@ -1040,6 +1040,23 @@ mod shutdown_tests {
         }
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore = "calls OpenSSL, which Miri cannot execute")]
+    fn partial_tls_read_leaves_buffered_data() {
+        let pair = Pair::new(false);
+        let ssl = unsafe { Ssl::new(pair.client) }.unwrap();
+        let mut bytes = [0u8; 2];
+        unsafe {
+            assert_eq!(SSL_write(pair.server, b"abc".as_ptr().cast(), 3), 3);
+            assert_eq!(SSL_read(pair.client, bytes.as_mut_ptr().cast(), 1), 1);
+            assert_eq!(bytes[0], b'a');
+            assert!(ssl.has_pending());
+            assert_eq!(SSL_read(pair.client, bytes.as_mut_ptr().cast(), 2), 2);
+            assert_eq!(&bytes, b"bc");
+            assert!(!ssl.has_pending());
+        }
+    }
+
     /// `Socket::ssl_sendfile` reads each try of a chunk into a new buffer, so a write
     /// retried after `WANT_WRITE` comes from another address with the same bytes. The
     /// socket's SSL takes it; without `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER` OpenSSL fails

@@ -14,6 +14,7 @@ struct Mock {
     replies: Vec<Vec<u8>>,
     sent: Vec<Vec<u8>>,
     ssl_connect_ready: bool,
+    reject_peer_name: bool,
     socket_error: c_int,
     /// The callback that releases the client's socket object (as a PHP close would).
     releases: Option<ClientEvent>,
@@ -189,10 +190,18 @@ pub(super) fn socket_sendfile_async(_: Socket<'_>, _: &CStr, _: i64, _: usize) -
     true
 }
 /// `corebase::reactor`'s, which reads the thread's reactor.
-pub(super) fn event_write(_: swoole_rs_corebase::reactor::Heap<'_>, data: &[u8]) -> Option<usize> {
+pub(super) fn event_write(
+    socket: swoole_rs_corebase::reactor::Heap<'_>,
+    data: &[u8],
+) -> Option<usize> {
     let length = data.len();
     mock(|m| m.sent.push(data.to_vec()));
     log(format!("write {length}"));
+    let limit = socket.read(SocketFields::output_limit) as usize;
+    if limit != 0 && length > limit {
+        log::set_last_error(ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as c_int);
+        return None;
+    }
     (log::last_error() != ERROR_OUTPUT_BUFFER_OVERFLOW).then_some(length)
 }
 /// `corebase::tls`'s `Reactor::_writable_callback`.
@@ -263,7 +272,7 @@ pub(super) fn socket_ssl_verify(_: Socket<'_>, allow_self_signed: bool) -> bool 
 }
 pub(super) fn socket_ssl_check_host(_: Socket<'_>, _: &CStr) -> bool {
     log("ssl host");
-    true
+    !mock(|m| m.reject_peer_name)
 }
 fn socket_ssl_close(_: Socket<'_>) {
     log("ssl close");
@@ -630,6 +639,60 @@ fn async_send_raises_buffer_full_at_the_high_watermark() {
 }
 
 #[test]
+fn buffer_callbacks_bound_after_connect_use_the_live_socket_limit() {
+    let client = client(1, true, false);
+    let handle = Handle::raw(client);
+    listen(
+        handle.client(),
+        ClientEvent::Connect.bit(),
+        Listener::new(TrustedAllocator::STD, listener),
+    );
+    handle.set(Flag::Active, true);
+    sock().limit_output(10);
+    sock().open_output_queue(1024);
+    handle.client().listen_buffer(true);
+    sock().queue_output(b"1234567");
+    assert_eq!(send(handle, b"x", 0), Some(1));
+    assert_eq!(taken(), ["write 1"]);
+    sock().queue_output(b"8");
+    assert_eq!(send(handle, b"y", 0), Some(1));
+    assert_eq!(taken(), ["write 1", "call BufferFull 0"]);
+    handle.client().set_watermark(true, 5);
+    handle.client().listen_buffer(true);
+    handle.client().listen_buffer(false);
+    assert_eq!(handle.client().high_watermark.get(), 5);
+    assert!(handle.has(ClientEvent::Connect) && handle.has(ClientEvent::BufferEmpty));
+    free(client);
+}
+
+#[test]
+fn failed_initial_proxy_write_releases_the_client_and_reports_only_error() {
+    for http in [false, true] {
+        let client = client(1, true, true);
+        set_proxy(client, http);
+        sock().limit_output(1);
+        assert_eq!(connect(client, c"example.test", 0.0, 0), OK);
+        taken();
+        assert!(writable(client));
+        let error = ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as c_int;
+        let written = mock(|m| m.sent[0].len());
+        assert!(written > 1);
+        assert_eq!(
+            taken(),
+            [
+                "event Set 512".to_owned(),
+                format!("write {written}"),
+                "event Del 0".to_owned(),
+                format!("call Error {error}")
+            ]
+        );
+        assert!(flag(client, Flag::Closed) && flag(client, Flag::OnerrorCalled));
+        assert!(!flag(client, Flag::Active));
+        free(client);
+    }
+}
+
+#[test]
 fn writable_after_connect_starts_the_socks5_handshake() {
     let client = client(1, true, true);
     set_proxy(client, false);
@@ -949,6 +1012,65 @@ fn tls_handshake_names_the_host_and_verifies_the_peer() {
         ]
     );
     free(client);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no OPENSSL_init_ssl")]
+fn tls_peer_name_defaults_to_target_and_sni_excludes_ip_literals() {
+    for (host, explicit, expected, sni) in [
+        (c"localhost", None, c"localhost", true),
+        (c"localhost", Some(c""), c"localhost", false),
+        (c"localhost", Some(c"127.0.0.1"), c"127.0.0.1", false),
+        (c"127.0.0.1", None, c"127.0.0.1", false),
+        (c"::1", None, c"::1", false),
+    ] {
+        let raw = client(1, false, false);
+        let handle = Handle::raw(raw);
+        handle.get().server_host.set(Some(host.to_owned()));
+        assert!(enable_ssl(handle).is_some());
+        let owner = handle.get().tls_context().unwrap().clone();
+        {
+            let mut loan = owner.borrow_configuration();
+            if let Some(name) = explicit {
+                assert!(loan.set_text(swoole_rs_corebase::tls::Text::HostName, name.to_bytes()));
+            }
+            loan.set_value(swoole_rs_corebase::tls::Value::VerifyPeer(true));
+        }
+        mock(|m| m.ssl_connect_ready = true);
+        assert!(ssl_handshake(handle));
+        assert_eq!(handle.tls_peer_name().as_deref(), Some(expected));
+        let calls = taken();
+        assert_eq!(calls.iter().any(|event| event == "ssl ctrl 55"), sni);
+        assert!(calls.iter().any(|event| event == "ssl host"));
+        free(raw);
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no OPENSSL_init_ssl")]
+fn tls_peer_name_rejects_mismatch_at_proxy_target() {
+    for http in [false, true] {
+        let raw = client(1, false, false);
+        let handle = Handle::raw(raw);
+        set_proxy(raw, http);
+        assert!(inet_addr(handle, c"origin.test", 443));
+        assert!(enable_ssl(handle).is_some());
+        let owner = handle.get().tls_context().unwrap().clone();
+        owner
+            .borrow_configuration()
+            .set_value(swoole_rs_corebase::tls::Value::VerifyPeer(true));
+        mock(|m| {
+            m.ssl_connect_ready = true;
+            m.reject_peer_name = true;
+        });
+        assert!(!ssl_handshake(handle));
+        assert_eq!(
+            log::last_error(),
+            ErrorCode::SW_ERROR_SSL_VERIFY_FAILED as c_int
+        );
+        assert_eq!(handle.tls_peer_name().as_deref(), Some(c"origin.test"));
+        free(raw);
+    }
 }
 
 #[test]

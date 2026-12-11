@@ -22,11 +22,10 @@
 #ifdef SW_USE_PGSQL
 #include <libpq-fe.h>
 #include "ext/pdo/php_pdo_driver.h"
-#include <sys/uio.h>
 
 typedef struct pdo_pgsql_db_handle pdo_pgsql_db_handle;
 
-bool pdo_pgsql_send_copy_data(pdo_pgsql_db_handle *handle, struct iovec bytes, bool array_row);
+bool pdo_pgsql_send_copy_data(pdo_pgsql_db_handle *handle, const zval *row);
 
 extern const php_stream_ops pdo_pgsql_lob_stream_ops;
 

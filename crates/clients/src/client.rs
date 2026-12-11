@@ -320,6 +320,25 @@ impl Client {
         });
     }
 
+    /// Bind a buffer callback registered after the async stream started connecting.
+    pub fn listen_buffer(&self, full: bool) {
+        let event = if full {
+            self.init_high_watermark();
+            ClientEvent::BufferFull
+        } else {
+            ClientEvent::BufferEmpty
+        };
+        self.events.set(self.events.get() | event.bit());
+    }
+
+    fn init_high_watermark(&self) {
+        if self.high_watermark.get() == 0 {
+            let limit = self.socket.socket().read(SocketFields::output_limit);
+            self.high_watermark
+                .set((f64::from(limit) * 0.8).c_cast::<u32>());
+        }
+    }
+
     /// `buffer_high_watermark` (`high`) or `buffer_low_watermark`.
     pub fn set_watermark(&self, high: bool, value: u32) {
         if high {
@@ -447,6 +466,33 @@ impl Handle<'_> {
         let tls = self.get().tls.get();
         swoole_rs_corebase::tls::owner_host_c_str(
             tls.unwrap_or_else(|| swoole_rs_corebase::fatal("a TLS client has no TLS context")),
+        )
+    }
+
+    /// An explicit name wins. When verifying a tunnel, authenticate its target,
+    /// never the proxy that carried the TCP connection.
+    fn tls_peer_name(self) -> Option<CString> {
+        let name = self.tls_host_name();
+        if !name.is_empty() {
+            return Some(name);
+        }
+        if !self
+            .get()
+            .tls_settings
+            .get()
+            .is_some_and(|settings| settings.verify_peer())
+        {
+            return None;
+        }
+        for which in [Proxy::Socks5, Proxy::Http] {
+            if let Some(target) = self.with_proxy(which, |proxy| proxy.string(3)) {
+                return Some(CString::new(target).unwrap_or_default());
+            }
+        }
+        Some(
+            self.get()
+                .server_host
+                .with_taken(|host| host.clone().unwrap_or_default()),
         )
     }
 
@@ -1118,10 +1164,16 @@ pub fn ssl_handshake(this: Handle<'_>) -> bool {
             log::set_last_error(ERROR_SSL_CREATE_SESSION_FAILED);
             return false;
         }
-        let name = this.tls_host_name();
-        if !name.is_empty() {
-            // On the new session; OpenSSL copies the name.
-            (this.get().socket_ops.tls_set_host_name)(this.socket(), &name);
+        if settings.sni_enabled()
+            && let Some(name) = this.tls_peer_name()
+            && !name.is_empty()
+            && !name
+                .to_str()
+                .is_ok_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+            && !(this.get().socket_ops.tls_set_host_name)(this.socket(), &name)
+        {
+            log::set_last_error(ERROR_SSL_CREATE_SESSION_FAILED);
+            return false;
         }
     }
     if !(this.get().socket_ops.tls_connect)(this.socket()) {
@@ -1141,8 +1193,13 @@ pub fn ssl_verify(this: Handle<'_>, allow_self_signed: bool) -> bool {
     if !(this.get().socket_ops.tls_verify)(this.socket(), allow_self_signed) {
         return false;
     }
-    let name = this.tls_host_name();
-    name.is_empty() || (this.get().socket_ops.tls_check_host)(this.socket(), &name)
+    if let Some(name) = this.tls_peer_name()
+        && (name.is_empty() || !(this.get().socket_ops.tls_check_host)(this.socket(), &name))
+    {
+        log::set_last_error(ErrorCode::SW_ERROR_SSL_VERIFY_FAILED as c_int);
+        return false;
+    }
+    true
 }
 
 /// `Client_inet_addr`: the first call routes through the proxies and records the
@@ -1423,10 +1480,8 @@ fn tcp_connect_async(this: Handle<'_>, host: &CStr, port: c_int, timeout: f64) -
     }
     this.set_timeout(timeout);
     this.input_init();
-    if this.has(ClientEvent::BufferFull) && this.get().high_watermark.get() == 0 {
-        let mark =
-            (f64::from(this.socket().read(SocketFields::output_limit)) * 0.8).c_cast::<u32>();
-        this.get().high_watermark.set(mark);
+    if this.has(ClientEvent::BufferFull) {
+        this.get().init_high_watermark();
     }
     if !inet_addr(this, host, port) {
         return false;
@@ -1624,7 +1679,9 @@ impl SocketOps {
         tls_connect: swoole_rs_corebase::tls::upstream::socket_ssl_connect,
         tls_set_host_name: swoole_rs_corebase::tls::upstream::socket_ssl_set_host_name,
         tls_verify: swoole_rs_corebase::tls::upstream::socket_ssl_verify,
-        tls_check_host: swoole_rs_corebase::tls::upstream::socket_ssl_check_host,
+        tls_check_host: |socket, name| {
+            swoole_rs_corebase::tls::upstream::check_peer_name(socket, name, true)
+        },
     };
 }
 
@@ -2038,16 +2095,16 @@ fn on_write(this: Handle<'_>, reactor: Running<'_>, event: &mut Event) -> bool {
     this.set(Flag::Active, true);
     if this.proxy_state(Proxy::Socks5) == Some(SOCKS5_WAIT) {
         let Some(length) = this.socks5_negotiate() else {
-            return false;
+            return write_failed(this);
         };
         this.set_proxy_state(Proxy::Socks5, SOCKS5_HANDSHAKE);
-        return this.socks5_send(length).is_some();
+        return this.socks5_send(length).is_some() || write_failed(this);
     }
     if this.proxy_state(Proxy::Http) == Some(HTTP_PROXY_WAIT) {
         // A copy: the async send may raise `onBufferFull`, whose callback may
         // reuse the shared buffer the request was packed into.
         let request = this.with_buffer(|shared| this.http_pack(shared).to_vec());
-        return send(this, &request, 0).is_some();
+        return (!request.is_empty() && send(this, &request, 0).is_some()) || write_failed(this);
     }
     if this.flag(Flag::OpenSsl) {
         if !ssl_handshake(this) {
@@ -2063,9 +2120,11 @@ fn on_write(this: Handle<'_>, reactor: Running<'_>, event: &mut Event) -> bool {
 
 /// The write handler's failure: unlike the read handler's, `onError` is required.
 fn write_failed(this: Handle<'_>) -> bool {
+    let error = log::last_error().unsigned_abs();
     this.set(Flag::Active, false);
     close(this);
-    this.call(Notification::Error(log::last_error().unsigned_abs()));
+    this.set(Flag::OnerrorCalled, true);
+    this.call(Notification::Error(error));
     true
 }
 
