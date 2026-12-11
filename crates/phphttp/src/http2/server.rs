@@ -192,12 +192,31 @@ fn goaway_frame(last_stream_id: u32, code: u32, data: &[u8]) -> Vec<u8> {
 
 // --- the response header block ---
 
+/// Only ephemeral header bytes need space in the arena.
+enum HeaderSlot {
+    Fixed(&'static [u8], &'static [u8]),
+    Named(&'static [u8], std::ops::Range<usize>),
+    Folded(std::ops::Range<usize>, std::ops::Range<usize>),
+}
+
+impl HeaderSlot {
+    fn slices<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        match self {
+            Self::Fixed(name, value) => (name, value),
+            Self::Named(name, value) => (name, bytes.get(value.clone()).unwrap_or_default()),
+            Self::Folded(name, value) => (
+                bytes.get(name.clone()).unwrap_or_default(),
+                bytes.get(value.clone()).unwrap_or_default(),
+            ),
+        }
+    }
+}
+
 /// A header block's buffers, kept between responses (`POOL`).
 #[derive(Default)]
 struct Buffers {
     bytes: Vec<u8>,
-    /// Each header's start, name length and value length in `bytes`.
-    slots: Vec<(usize, usize, usize)>,
+    slots: Vec<HeaderSlot>,
     /// The frame: nine header bytes, then the HPACK block.
     frame: Vec<u8>,
 }
@@ -239,21 +258,30 @@ impl Headers {
 
     /// A header the script named: its name lowercased.
     fn add_folded(&mut self, name: &[u8], value: &[u8]) {
-        let start = self.buffers.bytes.len();
-        self.add(name, value);
-        if let Some(added) = self.buffers.bytes.get_mut(start..start + name.len()) {
-            added.make_ascii_lowercase();
-        }
+        self.push(name, |bytes| {
+            let start = bytes.len();
+            bytes.extend(name.iter().map(u8::to_ascii_lowercase));
+            let split = bytes.len();
+            bytes.extend_from_slice(value);
+            HeaderSlot::Folded(start..split, split..bytes.len())
+        });
     }
 
-    /// A header whose name is already lowercase.
-    fn add(&mut self, name: &[u8], value: &[u8]) {
-        let buffers = &mut self.buffers;
-        if buffers.slots.len() < self.size {
-            let start = buffers.bytes.len();
-            buffers.bytes.extend_from_slice(name);
-            buffers.bytes.extend_from_slice(value);
-            buffers.slots.push((start, name.len(), value.len()));
+    fn add(&mut self, name: &'static [u8], value: &[u8]) {
+        self.push(name, |bytes| {
+            let start = bytes.len();
+            bytes.extend_from_slice(value);
+            HeaderSlot::Named(name, start..bytes.len())
+        });
+    }
+
+    fn add_fixed(&mut self, name: &'static [u8], value: &'static [u8]) {
+        self.push(name, |_| HeaderSlot::Fixed(name, value));
+    }
+
+    fn push(&mut self, name: &[u8], slot: impl FnOnce(&mut Vec<u8>) -> HeaderSlot) {
+        if self.buffers.slots.len() < self.size {
+            self.buffers.slots.push(slot(&mut self.buffers.bytes));
         } else {
             let mut message = b"unexpect http2 header [".to_vec();
             message.extend_from_slice(name);
@@ -271,16 +299,9 @@ impl Headers {
             frame,
         } = &mut self.buffers;
         frame.resize(FRAME_HEADER, 0);
-        let field = |start: usize, length: usize| bytes.get(start..start + length);
         session.with_deflater(|deflater| {
             let encoder = deflater.get_or_insert_with(|| Encoder::new(session.remote[0].get()));
-            encoder.encode(
-                slots.iter().map(|&(start, name, value)| {
-                    let value = field(start + name, value).unwrap_or_default();
-                    (field(start, name).unwrap_or_default(), value)
-                }),
-                frame,
-            );
+            encoder.encode(slots.iter().map(|slot| slot.slices(bytes)), frame);
         });
         let length = frame.len() - FRAME_HEADER;
         let limit = session.remote[MAX_FRAME_SIZE].get();
@@ -540,7 +561,7 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
 
     let missing = sw_rs_http2_header_defaults(header_flags);
     if missing & MISSING_SERVER != 0 {
-        headers.add(
+        headers.add_fixed(
             b"server",
             swoole_rs_corebase::constants::SW_HTTP_SERVER_SOFTWARE.as_bytes(),
         );
@@ -549,7 +570,7 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
         crate::http2::date(|date| headers.add(b"date", date));
     }
     if missing & MISSING_CONTENT_TYPE != 0 {
-        headers.add(b"content-type", b"text/html");
+        headers.add_fixed(b"content-type", b"text/html");
     }
     for (_, value) in entries(zcookie.as_ref()) {
         if let Some(cookie) = value.bytes() {
@@ -560,7 +581,7 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
         .and_then(|body| body.data)
         .and_then(|data| ctx.compress(data));
     let length = if let Some((encoding, length)) = compressed {
-        headers.add(b"content-encoding", encoding.to_bytes());
+        headers.add_fixed(b"content-encoding", encoding.to_bytes());
         if explicit_lengths.is_some() {
             log(
                 LOG_WARNING,
@@ -587,7 +608,7 @@ fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Opti
         );
     }
     if vary && !vary_covered {
-        headers.add(b"vary", b"Accept-Encoding");
+        headers.add_fixed(b"vary", b"Accept-Encoding");
     }
     let headers = headers.deflate(session)?;
     set(ctx, Field::SendHeader, 1);
