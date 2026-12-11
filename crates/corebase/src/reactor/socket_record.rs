@@ -394,6 +394,44 @@ impl SocketRecord {
     }
 }
 
+/// A plain socket parked outside its reactor. No request-owned pointers cross threads.
+pub struct IdleSocket(c_int);
+
+impl Drop for IdleSocket {
+    fn drop(&mut self) {
+        _ = sys::close(self.0);
+    }
+}
+
+impl IdleSocket {
+    /// Readability includes pending bytes, EOF and errors. None are reusable.
+    #[must_use]
+    pub fn quiet(fd: c_int) -> bool {
+        let mut event = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        fd >= 0 && matches!(sys::poll(&mut event, 0), Ok(0))
+    }
+
+    /// Transfer the descriptor from an idle synchronous socket.
+    #[must_use]
+    pub fn take(socket: &mut SocketFields) -> Self {
+        Self(std::mem::replace(&mut socket.fd, -1))
+    }
+
+    /// Replace a fresh socket, closing its unused descriptor on return.
+    #[must_use]
+    pub fn resume(mut self, socket: &mut SocketFields) -> bool {
+        if !Self::quiet(self.0) {
+            return false;
+        }
+        std::mem::swap(&mut self.0, &mut socket.fd);
+        true
+    }
+}
+
 /// The receive buffer a readable event holds out of the socket, the WebSocket message
 /// and HTTP request its connection holds, and what the connection is charged for them
 /// (#5704): only these operations see `lent_recv`, `fragment` and `request`. Each

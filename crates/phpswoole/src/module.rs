@@ -241,6 +241,7 @@ pub struct Families {
     /// MSHUTDOWN's server step: the servers this process kept past their objects.
     pub server_mshutdown: Hook,
     pub coroutine_rshutdown: [Hook; 2],
+    pub client_rshutdown: Hook,
     pub thread_rshutdown: Hook,
     pub tracer_rshutdown: Hook,
     /// `sw_php_print_backtrace(cid)`, on the PHP thread.
@@ -697,6 +698,7 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
     let mut steps = vec![
         Step::Hook(families.server_rshutdown),
         Step::Hook(families.http.server_rshutdown),
+        Step::Hook(families.client_rshutdown),
         Step::Hook(families.redis_rshutdown),
         Step::Hook(families.process.rshutdown),
         Step::Hook(families.http.response_rshutdown),
