@@ -20,6 +20,16 @@ use swoole_rs_zend::{
 };
 
 use swoole_rs_corebase::reactor::TimeoutKind;
+pub(crate) fn invalid_length_type(kind: u8) {
+    let message = [
+        b"Unknown package_length_type name '".as_slice(),
+        &[kind],
+        b"', see pack(). Link: https://php.net/pack",
+    ]
+    .concat();
+    invalid_setting(&text(&message));
+}
+
 /// `SW_DATA_EOF_MAXLEN`.
 const EOF_MAXLEN: usize = swoole_rs_corebase::constants::SW_DATA_EOF_MAXLEN as usize;
 /// `open_fastcgi_protocol`'s length: the record's content and padding lengths
@@ -197,13 +207,7 @@ fn set_protocol(s: &Array, socket: Co) -> Result<bool, Stop> {
             p.package_length_size = width;
         });
         if width == 0 {
-            let message = [
-                b"Unknown package_length_type name '".as_slice(),
-                &[kind],
-                b"', see pack(). Link: https://php.net/pack",
-            ]
-            .concat();
-            invalid_setting(&text(&message));
+            invalid_length_type(kind);
             return Ok(false);
         }
     }

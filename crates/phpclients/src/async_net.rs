@@ -134,7 +134,9 @@ fn execute(object: Obj, slot: Slot) -> Result<(), Bailout> {
     let class = object.class_name().to_string_lossy();
     let name = slot.name().to_string_lossy();
     let Some(callable) = callback(object.data(), slot) else {
-        warn(ErrorKind::Fatal, &format!("{class} has no {name} callback"));
+        if !matches!(slot, Slot::Close | Slot::Error) {
+            warn(ErrorKind::Fatal, &format!("{class} has no {name} callback"));
+        }
         return Ok(());
     };
     if !object
@@ -150,11 +152,7 @@ fn execute(object: Obj, slot: Slot) -> Result<(), Bailout> {
 /// and drop the reference `connect()` took.
 fn execute_and_release(object: Obj, slot: Slot) -> Result<(), Bailout> {
     execute(object, slot)?;
-    if let Some(conn) = object.data().conn() {
-        net::release(object, conn)?;
-    }
-    unhold(object);
-    Ok(())
+    release(object)
 }
 
 /// `zval_addref_p`: the client holds its object from `connect()` until its
@@ -164,12 +162,15 @@ fn hold(object: Obj) {
     object.data().held.set(Some(held));
 }
 
-/// `zval_delref_p`: drop [`hold`]'s reference without destroying the object,
-/// as upstream does.
-fn unhold(object: Obj) {
-    if let Some(held) = object.data().held.take() {
-        held.delref();
+/// Drop the connection and the object reference taken by `connect()`.
+fn release(object: Obj) -> Result<(), Bailout> {
+    if let Some(conn) = object.data().conn() {
+        // Keep the PHP object alive until its connection has been released.
+        let _held = object.data().held.take();
+        object.props().long(c"sock", -1);
+        net::release(object, conn)?;
     }
+    Ok(())
 }
 
 fn receive(object: Obj, payload: Owned) -> Result<(), Bailout> {
@@ -256,9 +257,7 @@ fn destruct(call: &Call) {
         return;
     }
     // A close callback may have freed it already.
-    if let Some(conn) = net::this(call).conn() {
-        bailed(net::release(Obj::this(call), conn));
-    }
+    bailed(release(Obj::this(call)));
 }
 
 /// `php_swoole_client_async_new`: an async client for the object's type.
@@ -279,7 +278,6 @@ fn connection(object: Obj, port: i64) -> Option<Rc<Conn>> {
         }
     };
     let conn = Conn::new(cli);
-    object.props().long(c"sock", i64::from(conn.fd()));
     if kind & crate::net::SOCK_SSL != 0 {
         // The async client factory also returns the client after requesting TLS.
         let _context = conn.cli().handle().enable_ssl();
@@ -336,7 +334,8 @@ fn connect(call: &Call) {
         );
         return call.set_bool(false);
     }
-    let mut events = ClientEvent::Receive.bit();
+    // Close releases the connection even when a datagram client has no PHP close handler.
+    let mut events = ClientEvent::Receive.bit() | ClientEvent::Close.bit();
     if fresh.is_stream() {
         for slot in [Slot::Connect, Slot::Error, Slot::Close] {
             if !set(slot) {
@@ -349,7 +348,7 @@ fn connect(call: &Call) {
                 return call.set_bool(false);
             }
         }
-        events |= ClientEvent::Connect.bit() | ClientEvent::Close.bit() | ClientEvent::Error.bit();
+        events |= ClientEvent::Connect.bit() | ClientEvent::Error.bit();
         if set(Slot::BufferFull) {
             events |= ClientEvent::BufferFull.bit();
         }
@@ -359,7 +358,6 @@ fn connect(call: &Call) {
     } else {
         for (slot, event) in [
             (Slot::Connect, ClientEvent::Connect),
-            (Slot::Close, ClientEvent::Close),
             (Slot::Error, ClientEvent::Error),
         ] {
             if set(slot) {
@@ -372,6 +370,7 @@ fn connect(call: &Call) {
         return call.set_bool(false);
     };
     state::listen(fresh.cli().get(), events, listener(weak));
+    object.props().long(c"sock", i64::from(fresh.fd()));
     net::this(call).set_conn(Some(fresh.clone()));
     hold(object);
 
@@ -388,8 +387,6 @@ fn connect(call: &Call) {
     let Some(connected) = bailed(fresh.cli().run(connect)) else {
         return call.set_bool(false);
     };
-    // Only the object holds the connection now, so a release below destroys it.
-    drop(fresh);
     if connected {
         return call.set_bool(true);
     }
@@ -410,12 +407,9 @@ fn connect(call: &Call) {
         warn_sys(&format!("connect to server[{host}:{port}] failed"), failure);
         object.props().long(c"errCode", i64::from(failure));
     }
-    // The object's connection, if an error callback did not free it.
-    if let Some(remaining) = net::this(call).conn()
-        && events & ClientEvent::Error.bit() == 0
-        && bailed(net::release(object, remaining)).is_some()
-    {
-        unhold(object);
+    // A callback or warning handler may already have released this connection.
+    if data.conn().is_some_and(|conn| Rc::ptr_eq(&conn, &fresh)) {
+        bailed(release(object));
     }
     call.set_bool(false);
 }
