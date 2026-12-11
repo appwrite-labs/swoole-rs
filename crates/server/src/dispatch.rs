@@ -29,10 +29,11 @@ const SYSTEMD_FDS_START: c_int = 3;
 pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> Result<u32, c_int> {
     let state = serv.state();
     let key = c_long::from(fd);
+    let is_datagram = send.is_some_and(|send| send.info().kind == ServerEvent::RecvDgram.code());
     let dispatch_func = state.callbacks.slot(CallbackKind::DispatchFunc);
     if dispatch_func.is_set() {
         // A datagram's routing key may coincide with a live stream descriptor.
-        let conn = if send.is_some_and(|send| send.info().kind == ServerEvent::RecvDgram.code()) {
+        let conn = if is_datagram {
             None
         } else {
             state.connection(key, Lookup::ByFd)
@@ -50,6 +51,7 @@ pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> 
         DispatchMode::ROUND => state.next_round(),
         DispatchMode::FD_MOD => fd_key,
         DispatchMode::IP_MOD => ip_key(state, fd, send),
+        mode if is_datagram && mode != DispatchMode::IDLE_WORKER => fd_key,
         DispatchMode::UID_MOD => match conn().map_or(0, crate::Connection::uid) {
             0 => fd_key,
             uid => uid,
@@ -619,6 +621,18 @@ mod tests {
             Err(USERFUNC_FALLBACK)
         }));
         assert_eq!(w.schedule(10), 2, "user function falls back");
+    }
+
+    #[test]
+    fn datagram_fallback_preserves_stream_uid_routing() {
+        let w = Workers::new(4, DispatchMode::UID_MOD);
+        connect(&w, 10, 9, -1);
+        let packet = SendData::empty(swoole_rs_corebase::DataHead {
+            kind: ServerEvent::RecvDgram.code(),
+            ..Default::default()
+        });
+        assert_eq!(schedule_worker(w.serv(), 10, Some(&packet)), Ok(2));
+        assert_eq!(w.schedule(10), 1, "stream still uses uid 9");
     }
 
     #[test]
