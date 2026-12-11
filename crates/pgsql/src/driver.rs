@@ -827,7 +827,7 @@ pub extern "C" fn pdo_pgsql_send_copy_data(
         && (!array_row || bytes.is_empty() || bytes.ends_with(b"\n") || send(b"\n"))
 }
 
-/// Clear pending results before COPY starts or after COPY TO has sent its last row.
+/// Clear pending results before COPY starts or after aborting a row producer.
 fn drain_copy_results(handle: &Handle) {
     while let Some(result) = crate::PQgetResult(handle.server) {
         PQclear(result);
@@ -916,15 +916,26 @@ fn end_copy_in(dbh: &Dbh) -> bool {
         pgsql_fatal_error(dbh, None);
         return false;
     }
+    complete_copy(dbh, handle.server)
+}
+
+/// COPY data and the final command status can arrive in separate packets.
+fn complete_copy(dbh: &Dbh, conn: Conn) -> bool {
     let mut complete = true;
-    while let Some(result) = crate::PQgetResult(handle.server) {
+    loop {
+        if crate::has_io_error(conn) || (crate::coroutine_io() && !crate::wait_result(conn)) {
+            pgsql_fatal_error(dbh, None);
+            return false;
+        }
+        let Some(result) = crate::PQgetResult(conn) else {
+            return complete;
+        };
         if PQresultStatus(result.get()) != ExecStatusType::PGRES_COMMAND_OK {
             pgsql_fatal_error(dbh, sqlstate(Some(&result)));
             complete = false;
         }
         PQclear(result);
     }
-    complete
 }
 
 // Access flags from libpq/libpq-fs.h.

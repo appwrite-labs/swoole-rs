@@ -27,10 +27,10 @@
 
 /* Stays C (allocator): ZVAL_STRINGL. */
 /* Transfer counted COPY bytes to a Zend string before freeing libpq's buffer. */
-int pdo_pgsql_copy_row(PGconn *conn, zval *row)
+int pdo_pgsql_copy_row(PGconn *conn, zval *row, bool async)
 {
     char *data = NULL;
-    int count = PQgetCopyData(conn, &data, 0);
+    int count = PQgetCopyData(conn, &data, async);
     if (count > 0) {
         ZVAL_STRINGL(row, data, count);
         PQfreemem(data);
