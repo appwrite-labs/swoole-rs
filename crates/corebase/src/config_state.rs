@@ -161,7 +161,6 @@ pub(crate) fn init() {
 }
 
 use crate::constants::{SW_SESSION_LIST_SIZE, SW_TASK_TMP_DIR};
-use crate::log::LogLevel::SW_LOG_WARNING as LOG_WARNING;
 
 /// Why a task directory was refused.
 #[derive(Debug, PartialEq)]
@@ -169,11 +168,13 @@ enum TaskDir {
     Relative,
     /// `swoole_mkdir_recursive` failed; the failing prefix is in `scratch`.
     Mkdir(crate::MkdirError),
+    Stat,
     TooLong,
+    NotDirectory,
+    Inaccessible,
 }
 
-/// Validate, create and publish `dir`'s task file. A path too long for
-/// `SW_TASK_TMP_PATH_SIZE` is published before it is refused, as upstream does.
+/// Publish the task-file template only after its directory is usable.
 fn set_task_path(
     slot: &mut Option<Arc<CStr>>,
     dir: &CStr,
@@ -183,11 +184,24 @@ fn set_task_path(
     if bytes.first() != Some(&b'/') {
         return Err(TaskDir::Relative);
     }
-    if crate::sys::access(dir, libc::R_OK).is_err() {
-        crate::mkdir_recursive(bytes, scratch).map_err(TaskDir::Mkdir)?;
+    let suffix = crate::constants::SW_TASK_TMP_FILE.as_bytes();
+    if bytes.len() >= crate::constants::SW_TASK_TMP_PATH_SIZE as usize - 1 - suffix.len() {
+        return Err(TaskDir::TooLong);
     }
-    let path = [bytes, b"/", crate::constants::SW_TASK_TMP_FILE.as_bytes()].concat();
-    let length = path.len();
+    let status = if let Some(status) = crate::sys::stat(dir) {
+        status
+    } else {
+        if crate::sys::errno() != libc::ENOENT {
+            return Err(TaskDir::Stat);
+        }
+        crate::mkdir_recursive(bytes, scratch).map_err(TaskDir::Mkdir)?;
+        crate::sys::stat(dir).ok_or(TaskDir::Stat)?
+    };
+    if status.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(TaskDir::NotDirectory);
+    }
+    crate::sys::access(dir, libc::W_OK | libc::X_OK).map_err(|_| TaskDir::Inaccessible)?;
+    let path = [bytes, b"/", suffix].concat();
     // Every thread's RINIT sets the same directory. Upstream assigns it into a
     // std::string that keeps its buffer; replacing the Arc each time instead
     // grew a thread-mode process by about 73 bytes a thread when TMPDIR named a
@@ -195,46 +209,26 @@ fn set_task_path(
     if slot.as_deref().map(CStr::to_bytes) != Some(&path[..]) {
         *slot = task_path(path);
     }
-    if length >= crate::constants::SW_TASK_TMP_PATH_SIZE as usize {
-        return Err(TaskDir::TooLong);
-    }
     Ok(())
-}
-
-/// `swoole_mkdir_recursive`'s warning for a `dir` too long to create: `PATH_MAX` holds the
-/// trailing NUL and the separator it appends when `dir` doesn't end in one (v6.3.0
-/// `src/core/base.cc`).
-fn warn_too_long(dir: &[u8]) {
-    let limit = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX)
-        - if dir.last() == Some(&b'/') { 1 } else { 2 };
-    crate::log::error_log(
-        LOG_WARNING,
-        NAME_TOO_LONG,
-        c"swoole_mkdir_recursive",
-        format_args!("mkdir() failed. Path exceeds the limit of {limit} characters"),
-    );
 }
 
 /// `bool swoole_set_task_tmpdir(const std::string &dir)` under its lock, with
 /// upstream's warnings.
-#[expect(
-    clippy::must_use_candidate,
-    reason = "PHP's setters ignore it, as upstream's do"
-)]
+#[must_use]
 pub fn set_task_tmpdir(dir: &CStr) -> bool {
     let mut slot = task_slot();
     let mut scratch = [0u8; libc::PATH_MAX as usize];
     let result = set_task_path(&mut slot, dir, &mut scratch);
     drop(slot);
-    let mkdir = c"swoole_mkdir_recursive";
-    match result {
-        Err(TaskDir::Mkdir(crate::MkdirError::Io(code))) => {
-            let failed = CStr::from_bytes_until_nul(&scratch).unwrap_or_default();
-            let failed = failed.to_string_lossy();
-            crate::log::sys_warning_errno(code, mkdir, format_args!("mkdir('{failed}') failed"));
-        }
-        Err(TaskDir::Mkdir(_)) => warn_too_long(dir.to_bytes()),
-        _ => {}
+    if let Err(TaskDir::Mkdir(crate::MkdirError::Io(code))) = result {
+        let failed = CStr::from_bytes_until_nul(&scratch)
+            .unwrap_or_default()
+            .to_string_lossy();
+        crate::log::sys_warning_errno(
+            code,
+            c"swoole_mkdir_recursive",
+            format_args!("mkdir('{failed}') failed"),
+        );
     }
     let origin = c"swoole_set_task_tmpdir";
     let dir = dir.to_string_lossy();
@@ -243,8 +237,20 @@ pub fn set_task_tmpdir(dir: &CStr) -> bool {
         Err(TaskDir::Relative) => {
             crate::log::warning(origin, format_args!("wrong absolute path '{dir}'"));
         }
-        Err(TaskDir::Mkdir(_)) => {
+        Err(TaskDir::Mkdir(_) | TaskDir::Stat) => {
             crate::log::warning(origin, format_args!("create task tmp dir('{dir}') failed"));
+        }
+        Err(TaskDir::NotDirectory) => {
+            crate::log::warning(
+                origin,
+                format_args!("task tmp dir('{dir}') is not a directory"),
+            );
+        }
+        Err(TaskDir::Inaccessible) => {
+            crate::log::warning(
+                origin,
+                format_args!("task tmp dir('{dir}') is not writable or searchable"),
+            );
         }
         Err(TaskDir::TooLong) => crate::log::warning(
             origin,
@@ -257,40 +263,23 @@ pub fn set_task_tmpdir(dir: &CStr) -> bool {
     false
 }
 
-/// `SW_LOG_WARNING` and `SW_ERROR_NAME_TOO_LONG`.
-const NAME_TOO_LONG: i32 = swoole_rs_error::ErrorCode::SW_ERROR_NAME_TOO_LONG as i32;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A task directory mkdir refuses for length warns with v6.3.0's limit, which counts
-    /// the separator mkdir appends to a path without a trailing slash (#6058). This module
-    /// sorts before `global`, whose record test runs in its own process (#6066).
     #[test]
-    #[cfg_attr(miri, ignore = "Miri has no access")]
-    fn a_too_long_task_dir_warns_with_upstreams_limit() {
+    fn oversized_template_warns_before_mkdir() {
         crate::process::methods::tests::install();
-        let path_max = crate::c_cast::CCast::c_cast::<usize>(libc::PATH_MAX);
-        // Without a trailing slash mkdir appends one, so PATH_MAX - 1 bytes are too many;
-        // with one, PATH_MAX bytes are.
-        let name = "a".repeat(path_max - 2);
-        for dir in [format!("/{name}"), format!("/{name}/")] {
-            assert!(!set_task_tmpdir(&CString::new(dir).unwrap()));
-        }
-        let expected = [path_max - 2, path_max - 1].map(|limit| {
-            (
-                swoole_rs_error::ErrorCode::SW_ERROR_NAME_TOO_LONG as i32,
-                format!("mkdir() failed. Path exceeds the limit of {limit} characters"),
-            )
-        });
-        let warned = crate::process::methods::tests::logged("swoole_mkdir_recursive");
+        let dir = CString::new(format!("/{}", "a".repeat(libc::PATH_MAX as usize))).unwrap();
+        assert!(!set_task_tmpdir(&dir));
+        let warnings = crate::process::methods::tests::logged("swoole_set_task_tmpdir");
         assert_eq!(
-            warned
-                .into_iter()
-                .map(|entry| (entry.2, entry.3))
-                .collect::<Vec<_>>(),
-            expected
+            warnings.last().unwrap().3,
+            "task tmp_dir is too large, the max size is '255'"
+        );
+        assert_eq!(
+            crate::process::methods::tests::logged("swoole_mkdir_recursive").len(),
+            0
         );
     }
 
@@ -349,6 +338,14 @@ mod tests {
             Err(TaskDir::Relative)
         );
         assert_eq!(path(), expected);
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let child = CString::new(file.join("child").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            set_task_path(&mut task_slot(), &child, &mut scratch),
+            Err(TaskDir::Stat)
+        );
+        assert_eq!(path(), expected);
         let long = root
             .join("a".repeat(100))
             .join("b".repeat(100))
@@ -358,7 +355,8 @@ mod tests {
             set_task_path(&mut task_slot(), &long, &mut scratch),
             Err(TaskDir::TooLong)
         );
-        assert!(path().len() >= 256);
+        assert!(!root.join("a".repeat(100)).exists());
+        assert_eq!(path(), expected);
 
         // A reader's handle outlives any number of replacements on other threads.
         let other = CString::new(root.as_os_str().as_encoded_bytes()).unwrap();
@@ -380,7 +378,7 @@ mod tests {
                 });
             }
         });
-        assert!(held.to_bytes().len() >= 256);
+        assert_eq!(held.to_bytes(), expected);
         std::fs::remove_dir_all(root).unwrap();
 
         SWOOLE_G

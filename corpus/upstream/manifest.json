@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/swoole/swoole-src",
-  "tag": "v6.3.0",
-  "commit": "e0d606594e13cecd7790baafc5f1e1ead816b77c",
+  "tag": "v6.3.1",
+  "commit": "16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c",
   "tests": [
     {
       "path": "tests/swoole_http_server/create_request.phpt",
@@ -1015,7 +1015,7 @@
     },
     {
       "path": "tests/swoole_timer/call_private.phpt",
-      "sha256": "9c72da616c0223057578b7b82ab984f6885968363539ab815478d5c3e6c3fd7b",
+      "sha256": "5d1a8c81a8d0f57bb5b4b2cd194559f63542a11e6a233e524d33b3639def9c7c",
       "module": "timers",
       "requires": [
         "upstream_test_bootstrap",

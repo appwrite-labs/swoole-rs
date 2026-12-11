@@ -76,12 +76,9 @@ struct Pending {
 struct Endpoint {
     stream: UnixStream,
     writer: Mutex<()>,
-    retirement: Mutex<Option<usize>>,
     pending: Mutex<Pending>,
     idle: Condvar,
 }
-
-static DEFAULT_ENDPOINT: Mutex<Weak<Endpoint>> = Mutex::new(Weak::new());
 
 impl Endpoint {
     fn new(fd: c_int) -> Option<Arc<Self>> {
@@ -92,7 +89,6 @@ impl Endpoint {
         Some(Arc::new(Self {
             stream,
             writer: Mutex::new(()),
-            retirement: Mutex::new(None),
             pending: Mutex::new(Pending::default()),
             idle: Condvar::new(),
         }))
@@ -122,28 +118,6 @@ impl Endpoint {
             );
         }
         sent
-    }
-
-    fn retire(&self, key: usize) -> bool {
-        // The pool allows one retirement at a time. Zero is never a job pointer.
-        let mut retirement = lock(&self.retirement);
-        if !self.write(0) {
-            return false;
-        }
-        *retirement = Some(key);
-        true
-    }
-
-    fn join_retired(&self, pool: &Pool) {
-        let key = lock(&self.retirement).take();
-        if let Some(key) = key
-            && !pool.join(key)
-        {
-            log::warning(
-                c"ThreadPool::release_thread",
-                format_args!("AIO thread#{key} is missing"),
-            );
-        }
     }
 
     /// Claims a completion before invoking a callback that may dispatch or yield.
@@ -191,7 +165,6 @@ impl Endpoint {
         // Wake writers before waiting: a full completion pipe needs no reader.
         _ = self.stream.shutdown(Shutdown::Both);
         if let Some(pool) = pool {
-            self.join_retired(pool);
             pool.discard_pending(&tokens);
         }
         let pending = lock(&self.pending);
@@ -346,13 +319,6 @@ extern "C" fn discard(token: usize) {
     }
 }
 
-/// Ask the default reactor to join an idle worker. Its teardown also consumes
-/// an accepted notice if the reactor exits before reading it.
-extern "C" fn retire(key: usize) -> bool {
-    let endpoint = lock(&DEFAULT_ENDPOINT).upgrade();
-    endpoint.is_some_and(|endpoint| endpoint.retire(key))
-}
-
 extern "C" fn thread_init() {
     swoole_thread_init(false);
 }
@@ -376,7 +342,6 @@ static HOOKS: PoolHooks = PoolHooks {
     thread_clean,
     execute,
     discard,
-    retire,
     spawn_failed,
 };
 
@@ -395,14 +360,8 @@ fn destroyed(reactor: Running<'_>) {
 
 /// The reactor's exit condition: in-flight events keep it running.
 fn pending(event_num: &mut usize) -> bool {
-    if with_current(|threads| {
-        threads.task_num == 0
-            && threads
-                .pool
-                .is_some_and(|pool| pool.pending_release_worker_num() == 0)
-    }) == Some(true)
-    {
-        *event_num -= 1;
+    if with_current(|threads| threads.task_num == 0) == Some(true) {
+        *event_num = event_num.saturating_sub(1);
     }
     true
 }
@@ -468,16 +427,15 @@ fn create_with(
         .pipe
         .master_end()
         .and_then(|write| Endpoint::new(write.fd()));
-    let Some(endpoint) = threads.endpoint.as_ref() else {
+    if threads.endpoint.is_none() {
         log::set_last_error(SYSTEM_CALL_FAIL);
         return ptr::null_mut();
-    };
+    }
     let Some(pool) = acquire() else {
         log::set_last_error(SYSTEM_CALL_FAIL);
         return ptr::null_mut();
     };
     threads.pool = Some(pool);
-    *lock(&DEFAULT_ENDPOINT) = Arc::downgrade(endpoint);
     on_destroy(destroyed);
     crate::reactor::swr_v1_event_set_exit_condition(
         crate::reactor::ExitCondition::AioTask,
@@ -520,9 +478,9 @@ pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
     let mut events = [0; 128 * size_of::<usize>()];
     let tokens = with_current(|threads| {
         let tokens = pool_complete(event.fd(), &mut threads.completed_bytes, &mut events)?;
-        Some((tokens, threads.endpoint.clone()?, threads.pool?))
+        Some((tokens, threads.endpoint.clone()?))
     });
-    let Some(Some((tokens, endpoint, pool))) = tokens else {
+    let Some(Some((tokens, endpoint))) = tokens else {
         if crate::sys::errno() == libc::EPIPE {
             log::set_last_error(swoole_rs_error::ErrorCode::SW_ERROR_SOCKET_CLOSED as c_int);
         }
@@ -537,11 +495,7 @@ pub fn callback(reactor: Running<'_>, event: &mut Event) -> bool {
     // mutable borrow before running any of them.
     for token in tokens {
         let token = usize::from_ne_bytes(*token);
-        if token == 0 {
-            endpoint.join_retired(pool);
-        } else {
-            endpoint.complete(token);
-        }
+        endpoint.complete(token);
     }
     true
 }
@@ -558,7 +512,7 @@ pub fn stats() -> Option<(usize, usize, usize)> {
     })
 }
 
-/// Pool lifecycle counters, including previous runs in the same process.
+/// Lifecycle counters for the current shared pool.
 #[must_use]
 pub fn pool_activity() -> crate::ossupport::PoolActivity {
     with_current(|threads| threads.pool.map(Pool::activity))
@@ -572,7 +526,7 @@ pub fn idle_worker_num() -> usize {
     with_current(|threads| threads.pool.map_or(0, Pool::idle_worker_num)).unwrap_or_default()
 }
 
-/// Retiring workers whose notices still need to be consumed by the reactor.
+/// Retiring workers that the pool has yet to join.
 #[must_use]
 pub fn pending_release_worker_num() -> usize {
     with_current(|threads| threads.pool.map_or(0, Pool::pending_release_worker_num))

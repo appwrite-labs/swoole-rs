@@ -82,13 +82,6 @@ bool pdo_pgsql_check_rows(zval *rows)
     return true;
 }
 
-/* Stays C (budget): try_convert_to_string over the raw row. */
-static bool send_row(pdo_pgsql_db_handle *handle, zval *row)
-{
-    return row && try_convert_to_string(row)
-        && pdo_pgsql_send_copy_data(handle, (struct iovec){Z_STRVAL_P(row), Z_STRLEN_P(row)}, true);
-}
-
 /* Stays C (version, globals, budget): 8.5's iterator, EG(exception) and ZEND_HASH_FOREACH. */
 bool pdo_pgsql_send_rows(pdo_pgsql_db_handle *handle, zval *rows)
 {
@@ -105,7 +98,7 @@ bool pdo_pgsql_send_rows(pdo_pgsql_db_handle *handle, zval *rows)
         bool sent = true;
         while (!EG(exception) && iter->funcs->valid(iter) == SUCCESS && !EG(exception)) {
             row = iter->funcs->get_current_data(iter);
-            if (EG(exception) || !send_row(handle, row)) {
+            if (EG(exception) || !pdo_pgsql_send_copy_data(handle, row)) {
                 sent = false;
                 break;
             }
@@ -116,7 +109,7 @@ bool pdo_pgsql_send_rows(pdo_pgsql_db_handle *handle, zval *rows)
     }
 #endif
     ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(rows), row) {
-        if (!send_row(handle, row)) {
+        if (!pdo_pgsql_send_copy_data(handle, row)) {
             return false;
         }
     } ZEND_HASH_FOREACH_END();

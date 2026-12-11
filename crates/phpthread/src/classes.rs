@@ -459,7 +459,7 @@ fn list_set(call: &Call) {
     if !swoole_rs_zend::host::exception().is_null() || swoole_rs_zend::bailout::pending() {
         return;
     }
-    if !list.index_set(index, value) {
+    if !list.index_set(index, value) && !crate::host::stopped() {
         out_of_range(call);
     }
 }

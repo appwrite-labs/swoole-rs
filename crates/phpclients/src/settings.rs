@@ -136,6 +136,23 @@ fn bind(cli: Cli<'_>, address: &[u8], port: i64) -> bool {
     cli.handle().bind(&crate::native::c_text(address), port)
 }
 
+/// A pooled client retains its framing, but PHP callbacks are request-local.
+pub(crate) fn rebind_length(cli: Cli<'_>, settings: Option<&Array>) -> Option<bool> {
+    let Some(function) = settings.and_then(|array| array.get(b"package_length_func")) else {
+        swoole_rs_phpswoole::invalid_setting(
+            c"package_length_func is required for this pooled client",
+        );
+        return Some(false);
+    };
+    let Some(callable) = swoole_rs_phpswoole::setting_callable(function) else {
+        return Some(false);
+    };
+    bailed(native::free_owner(
+        cli.get().replace_length_owner(Some(callable)),
+    ))?;
+    Some(setting_ok())
+}
+
 /// `php_swoole_client_check_setting(cli, settings)`: false on an invalid
 /// option, None after a bailout.
 pub(crate) fn apply(cli: Cli<'_>, settings: &Array) -> Option<bool> {

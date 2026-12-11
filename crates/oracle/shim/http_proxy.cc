@@ -91,7 +91,7 @@ int swr_oracle_http_proxy_create(const uint8_t *host, size_t host_length, int po
     return result;
 }
 
-// get_auth_str over these credentials, copied into output (capacity 512), with
+// get_auth_str over these credentials, copied into output (capacity for the full Base64 result), with
 // errno set to EINTR before and stored in *error after; returns its length.
 size_t swr_oracle_http_proxy_auth(const uint8_t *user, size_t user_length, const uint8_t *password,
                                   size_t password_length, uint8_t *output, int *error) {

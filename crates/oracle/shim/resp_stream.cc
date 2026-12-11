@@ -1,6 +1,7 @@
 // redis::recv_packet from the pinned redis.cc behind a C entry point: build.rs
-// copies its body into resp_stream_upstream.inc unchanged, with its Request. The
+// copies its body into resp_stream_upstream.inc unchanged, with its length decoder. The
 // facade's Socket returns a fuzzer-chosen chunk per recv; onPackage is the facade's.
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -49,8 +50,9 @@ struct String {
     size_t size = 0;
     off_t offset = 0;
     char *str = nullptr;
-    void clear() {
-        length = 0;
+    void reduce(size_t consumed) {
+        length -= consumed;
+        memmove(str, str + consumed, length);
         offset = 0;
     }
     void extend(size_t new_size) {
@@ -72,6 +74,8 @@ namespace network {
 // The fields recv_packet reads, and a recv that hands out the queued chunks.
 struct Socket {
     unsigned removed : 1;
+    bool skip_recv = false;
+    String *recv_buffer = nullptr;
     std::deque<std::string> chunks;
     bool close_at_end = false;
     Socket() : removed(0) {}
@@ -106,7 +110,7 @@ struct Protocol {
 struct Connection {
     int fd;
     network::Socket *socket;
-    void *object;
+    bool can_receive() const { return true; }
 };
 
 namespace redis {
@@ -131,12 +135,9 @@ static int on_package(const Protocol *, network::Socket *, const RecvData *data)
 }  // namespace upstream
 
 // Runs recv_packet until it fails or the chunks are drained, logging each call's
-// result (R<n>), each package (P<len>:bytes) and, while the connection stays open,
-// the request state (,<state>,<lines>/<total>,<bytes>/<total>) and the final buffer
-// length and offset. On SW_ERR the server closes the connection, freeing both.
-// A trace starts each call with errno at EDOM and also logs errno at each package
-// and after each call (E<n>), the buffer's length and offset after each call, and
-// the request state with its offset after a failed call too.
+// result (R<n>), each package (P<len>:bytes), and the final buffer length and offset.
+// Traces include errno at each package and after each call, plus the buffer's
+// length and offset even on failure.
 // Returns the log's full length; at most capacity bytes are written to out.
 static size_t run(const SwrOracleResp *stream, char *out, size_t capacity, bool traced) {
     using namespace upstream::resp_stream;
@@ -152,8 +153,9 @@ static size_t run(const SwrOracleResp *stream, char *out, size_t capacity, bool 
         socket.chunks.emplace_back(reinterpret_cast<const char *>(stream->data) + at, n);
         at += n;
     }
-    Connection conn{0, &socket, nullptr};
+    Connection conn{0, &socket};
     String buffer;
+    socket.recv_buffer = &buffer;
     buffer.extend(stream->buffer_size);
     for (int call = 0; call < 4096; call++) {
         bool drained = socket.chunks.empty();
@@ -169,15 +171,6 @@ static size_t run(const SwrOracleResp *stream, char *out, size_t capacity, bool 
         } else if (result == SW_ERR) {
             break;
         }
-        if (conn.object) {
-            const redis::Request &r = *static_cast<const redis::Request *>(conn.object);
-            log += "," + std::to_string(r.state) + "," + std::to_string(r.n_lines_received) + "/" +
-                   std::to_string(r.n_lines_total) + "," + std::to_string(r.n_bytes_received) + "/" +
-                   std::to_string(r.n_bytes_total);
-            if (traced) {
-                log += "," + std::to_string(r.offset);
-            }
-        }
         log += ";";
         if (result == SW_ERR) {
             break;
@@ -187,7 +180,6 @@ static size_t run(const SwrOracleResp *stream, char *out, size_t capacity, bool 
             break;
         }
     }
-    free(conn.object);
     free(buffer.str);
     size_t n = log.size() < capacity ? log.size() : capacity;
     memcpy(out, log.data(), n);

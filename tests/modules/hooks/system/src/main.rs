@@ -534,8 +534,8 @@ fn wait_event_readable() {
         // timeout
         let pipe_sock_2 = p.get_socket(true);
         assert_eq!(wait_event(pipe_sock_2, SW_EVENT_READ, 0.1), -1);
-        assert_eq!(errno(), SW_ERROR_CO_TIMEDOUT);
-        assert_eq!(last_error(), SW_ERROR_CO_TIMEDOUT);
+        assert_eq!(errno(), ETIMEDOUT);
+        assert_eq!(last_error(), ETIMEDOUT);
     });
 }
 

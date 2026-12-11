@@ -71,6 +71,77 @@ impl Co {
         close(self, SYS)
     }
 
+    /// Close a PHP socket or stream whose caller retains the owner
+    /// throughout this call. Ring cancellation can return before the kernel
+    /// releases the pending operation's borrowed buffers.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the last I/O unbind wakes the stream closer after cancellation"
+    )]
+    #[must_use]
+    pub fn close_stream(self, release: bool) -> bool {
+        use swoole_rs_corebase::coroutine::{current, park};
+        use swoole_rs_corebase::timer::Deadline;
+        let co = current().cast::<core::ffi::c_void>();
+        if !co.is_null()
+            && self
+                .with_state(|s| s.bound_co(Events::READ) == co || s.bound_co(Events::WRITE) == co)
+        {
+            set_err(self, libc::EDEADLK);
+            return false;
+        }
+        if self.is_closed() {
+            set_err(self, libc::EBADF);
+            return false;
+        }
+        if !self.with_state(|s| s.begin_close(co)) {
+            set_err(
+                self,
+                if self.is_closed() {
+                    libc::EBADF
+                } else {
+                    CLOSE_WAIT_ERROR
+                },
+            );
+            return false;
+        }
+        self.net(SocketFields::defer_close);
+        let (reader, writer) =
+            self.with_state(|s| (s.bound_co(Events::READ), s.bound_co(Events::WRITE)));
+        self.cancel(Events::WRITE);
+        if reader != writer {
+            self.cancel(Events::READ);
+        }
+        while self.has_bound(Events::RDWR) {
+            if co.is_null() {
+                #[cfg(feature = "iouring")]
+                if self.with_extra(|extra| extra.uring.is_some()) == Some(true)
+                    && crate::iouring::drain(self)
+                {
+                    break;
+                }
+                self.with_state(crate::shutdown::SocketState::finish_close);
+                set_err(
+                    self,
+                    swoole_rs_error::ErrorCode::SW_ERROR_CO_CANNOT_CANCEL as c_int,
+                );
+                return false;
+            }
+            _ = park(co, Deadline::never(), |waker| {
+                self.with_state(|s| s.arm_close(waker));
+            });
+        }
+        let closed = if release {
+            self.close()
+        } else {
+            self.move_fd();
+            true
+        };
+        // PHP retains the owner even if the close hook detached the client.
+        self.with_state(crate::shutdown::SocketState::finish_close);
+        closed
+    }
+
     /// A hooked fd leaves the map before its number can be reused. The map
     /// keeps the socket alive until all nested closes return.
     pub(crate) fn close_mapped(self) -> bool {

@@ -2,7 +2,7 @@
 
 [`migration/modules.json`](../migration/modules.json) lists the migration
 modules. Its top level holds `schema_version`, the pinned `upstream` (Swoole
-v6.3.0, commit `e0d606594e13cecd7790baafc5f1e1ead816b77c`, fetched at
+v6.3.1, commit `16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c`, fetched at
 `target/upstream/src/`) and `modules`. Each module entry has:
 
 | Field | Meaning |

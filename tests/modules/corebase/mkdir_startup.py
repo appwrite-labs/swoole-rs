@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Check real PHP startup mkdir, native logging and global last_error behavior."""
 import argparse
-import errno
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -67,7 +66,9 @@ echo "\nM19_STARTUP ", json_encode(['exists' => $exists, 'last_error' => swoole_
                     entry.update(result=result, normalized_messages=normalized)
                     assert result['exists'] == (name != 'file-parent')
                     if name == 'file-parent':
-                        assert result['last_error'] == errno.ENOTDIR and len(normalized) == 2
+                        # stat reports ENOTDIR before mkdir, so only a plain warning is emitted.
+                        assert result['last_error'] == 0 and len(normalized) == 1
+                        assert "create task tmp dir('{root}/file/child') failed" in normalized[0]
                         assert (root / 'file').read_text() == 'untouched'
                     else:
                         assert not normalized

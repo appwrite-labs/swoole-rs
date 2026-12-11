@@ -199,8 +199,9 @@ pub struct Uring {
     fd: c_int,
     host: &'static Host,
     task_num: Cell<u32>,
-    /// The requests in flight, which their user data numbers.
-    slots: Cell<Slots>,
+    /// Each request takes the slot table to open, park, complete and close.
+    /// Move a single pointer each time and keep both vectors in place.
+    slots: Cell<Option<Box<Slots>>>,
     /// Requests waiting for room in the ring.
     waiting: Cell<VecDeque<Request>>,
     /// Completed requests' user data and results.
@@ -209,7 +210,9 @@ pub struct Uring {
 
 impl Drop for Uring {
     fn drop(&mut self) {
-        let slots = self.slots.get_mut();
+        let Some(slots) = self.slots.get_mut() else {
+            return;
+        };
         if !slots.slots.iter().any(|slot| slot.futex.is_some()) {
             return;
         }
@@ -403,10 +406,13 @@ impl Event {
         let Some(engine) = (host.instance)() else {
             return Err(io::Error::last_os_error());
         };
-        let id = engine.slots.with_taken(|slots| {
+        let id = engine.with_slots(|slots| {
             let id = slots.open()?;
-            if let Some(slot) = slots.slot(id) {
-                slot.futex = futex;
+            // New and recycled slots already have no futex owner.
+            if let Some(word) = futex
+                && let Some(slot) = slots.slot(id)
+            {
+                slot.futex = Some(word);
             }
             Ok::<_, io::Error>(id)
         })?;
@@ -427,9 +433,7 @@ impl Event {
         let mut engine = Some(engine);
         (host.suspend)(self.coroutine, id, &mut |waker| {
             if let Some(engine) = engine.take() {
-                engine
-                    .slots
-                    .with_taken(|slots| slots.slot(id).map(|slot| slot.waker = Some(waker)));
+                engine.with_slots(|slots| slots.slot(id).map(|slot| slot.waker = Some(waker)));
             }
         });
         // The wakeup handler stored the result before resuming this coroutine.
@@ -442,15 +446,24 @@ impl Event {
 }
 
 impl Uring {
+    /// Allocate the slot table on first use. Like the ring itself, the table
+    /// is restored before invoking any coroutine or reactor callback.
+    fn with_slots<R>(&self, f: impl FnOnce(&mut Slots) -> R) -> R {
+        let mut slots = self.slots.take().unwrap_or_default();
+        let result = f(&mut slots);
+        self.slots.restore_box(slots);
+        result
+    }
+
     pub(crate) fn parked_request(&self, index: u32) -> Option<u64> {
-        self.slots.with_taken(|slots| {
+        self.with_slots(|slots| {
             let slot = slots.slots.get(index as usize)?;
             slot.waker.map(|_| slot.id)
         })
     }
 
     fn close_request(&self, id: u64) -> Option<isize> {
-        let result = self.slots.with_taken(|slots| slots.close(id));
+        let result = self.with_slots(|slots| slots.close(id));
         if result.is_none() {
             // Only this queue is private to the engine. The kernel can already
             // see entries in the submission ring when SQPOLL is active.
@@ -462,7 +475,7 @@ impl Uring {
             });
             if removed.is_some() {
                 // Both SQEs were discarded, so no completion can arrive.
-                self.slots.with_taken(|slots| slots.release(id));
+                self.with_slots(|slots| slots.release(id));
                 self.task_num.set(self.task_num.get() - 1);
             }
         }
@@ -687,8 +700,22 @@ impl Uring {
 /// The ring fd is readable: harvest completions, move waiting requests into the
 /// freed slots, then resume each completed request's coroutine.
 pub fn wakeup(engine: &Uring) -> bool {
-    // A resumed coroutine can re-enter wakeup and use its own completion list.
-    while engine.ready.with_taken(|ready| harvest(engine, ready)) {}
+    // A resumed coroutine can itself wait for a completion from this batch.
+    // Publish the queue before resuming and take only the next entry at a time.
+    while let Some((id, result)) = engine.ready.with_taken(|ready| {
+        while ready.is_empty() {
+            if !harvest(engine, ready) {
+                return None;
+            }
+        }
+        ready.pop()
+    }) {
+        let waker = engine.with_slots(|slots| slots.complete(id, result));
+        engine.task_num.set(engine.task_num.get() - 1);
+        if let Some(waker) = waker {
+            (engine.host.resume)(waker);
+        }
+    }
     true
 }
 
@@ -706,7 +733,14 @@ fn harvest(engine: &Uring, ready: &mut Vec<(u64, isize)>) -> bool {
     if harvested != Some(true) {
         return false;
     }
-    for _ in 0..ready.len() {
+    promote(engine, ready.len());
+    // Pop completions in CQ order, including during a nested wakeup.
+    ready.reverse();
+    true
+}
+
+fn promote(engine: &Uring, limit: usize) {
+    for _ in 0..limit {
         let waiting = engine.waiting.with_taken(|queue| {
             if queue.is_empty() || engine.sq_space_left() == 0 {
                 return None;
@@ -718,16 +752,17 @@ fn harvest(engine: &Uring, ready: &mut Vec<(u64, isize)>) -> bool {
         };
         engine.dispatch(waiting);
     }
-    for (id, result) in ready.drain(..) {
-        let waker = engine.slots.with_taken(|slots| slots.complete(id, result));
-        engine.task_num.set(engine.task_num.get() - 1);
-        // The coroutine suspended in that event's operation, which may re-enter
-        // the engine.
-        if let Some(waker) = waker {
-            (engine.host.resume)(waker);
-        }
+}
+
+/// A synchronous close cannot rely on the reactor's next end-of-loop submit.
+/// A partial submit can free space for cancellation even without a completion.
+pub(crate) fn submit_drain(engine: &Uring) -> bool {
+    engine.submit_queued();
+    if engine.waiting_num() > 0 {
+        promote(engine, engine.waiting_num());
+        engine.submit_queued();
     }
-    true
+    engine.sq().0 > 0 || engine.waiting_num() > 0
 }
 
 /// Cancel the request numbered `event`, as a coroutine cancelling a suspended one
@@ -1578,7 +1613,7 @@ mod tests {
                 let owner = Arc::downgrade(&word);
                 assert_eq!(futex_wait(&early, &word, -1.0).unwrap(), 0);
                 drop(word);
-                let id = engine.slots.with_taken(|slots| {
+                let id = engine.with_slots(|slots| {
                     slots
                         .slots
                         .iter()
@@ -1611,9 +1646,7 @@ mod tests {
                     "{results:?}"
                 );
                 assert_eq!(owner.strong_count(), 1);
-                engine
-                    .slots
-                    .with_taken(|slots| slots.complete(id, -(libc::ECANCELED as isize)));
+                engine.with_slots(|slots| slots.complete(id, -(libc::ECANCELED as isize)));
                 assert_eq!(owner.strong_count(), 0, "the original CQE released it");
             },
         );
@@ -1626,7 +1659,7 @@ mod tests {
         testing::with_engine(|| {
             let engine = (testing::HOST.instance)().unwrap();
             let slot = |word: &Arc<LockWord>| {
-                engine.slots.with_taken(|slots| {
+                engine.with_slots(|slots| {
                     let id = slots.open().unwrap();
                     slots.slot(id).unwrap().futex = Some(Arc::clone(word));
                     id
@@ -1671,8 +1704,8 @@ mod tests {
     fn closing_a_waiting_request_discards_only_its_unpublished_entries() {
         testing::with_engine(|| {
             let engine = (testing::HOST.instance)().unwrap();
-            let queued = engine.slots.with_taken(Slots::open).unwrap();
-            let published = engine.slots.with_taken(Slots::open).unwrap();
+            let queued = engine.with_slots(Slots::open).unwrap();
+            let published = engine.with_slots(Slots::open).unwrap();
             engine.waiting.with_taken(|queue| {
                 queue.push_back(Request {
                     entry: opcode::Nop::new().build().user_data(queued),
@@ -1687,7 +1720,7 @@ mod tests {
             assert!(engine.close_request(queued).is_none());
             assert_eq!(engine.waiting_num(), 0);
             assert_eq!(engine.task_num(), 1);
-            let reused = engine.slots.with_taken(Slots::open).unwrap();
+            let reused = engine.with_slots(Slots::open).unwrap();
             assert_eq!(reused.c_cast::<u32>(), queued.c_cast::<u32>());
             assert_ne!(reused, queued, "a pending cancel still targets the old id");
             engine
@@ -1701,11 +1734,7 @@ mod tests {
                 0,
                 "only the original CQE retires the published operation"
             );
-            assert!(
-                engine
-                    .slots
-                    .with_taken(|slots| slots.slot(published).is_none())
-            );
+            assert!(engine.with_slots(|slots| slots.slot(published).is_none()));
         });
     }
 

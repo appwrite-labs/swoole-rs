@@ -14,10 +14,6 @@ const char *swr_zend_sapi_name(void);
 const char *swr_zend_temporary_directory(void);
 /* Whether CG(compiler_options) has ZEND_COMPILE_PRELOAD (RINIT of the preloader). */
 int swr_zend_compiling_preload(void);
-/* zend_execute_ex = execute_ex, returning the hook it replaced (NULL if none),
- * and the restore. */
-void *swr_zend_execute_ex_reset(void);
-void swr_zend_execute_ex_restore(void *hook);
 /* SIGG(check) = false, where ZEND_SIGNALS is built. */
 void swr_zend_signals_uncheck(void);
 /* Under LeakSanitizer (tools/asan.py), its check, at MSHUTDOWN rather than at exit,

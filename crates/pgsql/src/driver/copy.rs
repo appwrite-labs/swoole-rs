@@ -4,6 +4,7 @@ use super::{
     pgsql_fatal_error, raise,
 };
 use std::{
+    borrow::Cow,
     ffi::{CStr, c_int, c_void},
     ptr::NonNull,
 };
@@ -39,6 +40,35 @@ fn leaf<T>(call: impl FnOnce() -> T) -> Option<T> {
     let mut value = None;
     bailout::defer(contain_with(|| value = Some(call())));
     value
+}
+
+/// Retain the string across yields even if a producer replaces its current row.
+#[unsafe(no_mangle)]
+extern "C" fn pdo_pgsql_send_copy_data(
+    handle: &super::Handle,
+    row: Option<&swoole_rs_zend::Value>,
+) -> bool {
+    let Some(text) = row.and_then(swoole_rs_zend::Value::try_string) else {
+        return false;
+    };
+    let row = copy_row(text.bytes());
+    leaf(|| super::send_copy_data(handle, &row)).unwrap_or(false)
+}
+
+/// Keep the terminator in the same `CopyData` message as the array row.
+fn copy_row(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let mut row = Cow::Borrowed(bytes);
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        row.to_mut().push(b'\n');
+    }
+    row
+}
+
+#[test]
+fn copy_row_terminator() {
+    assert_eq!(copy_row(b"abc").as_ref(), b"abc\n");
+    assert_eq!(copy_row(b"abc\n").as_ref(), b"abc\n");
+    assert_eq!(copy_row(b"").as_ref(), b"");
 }
 
 impl CopyFile {
@@ -103,7 +133,9 @@ fn error(dbh: &Dbh, message: &CStr) {
 }
 
 fn finish_error(call: &Call<'_>, dbh: &Dbh) {
-    bailout::defer(contain_with(|| pdo_pgsql_handle_method_error(dbh)));
+    if swoole_rs_zend::host::exception().is_null() {
+        bailout::defer(contain_with(|| pdo_pgsql_handle_method_error(dbh)));
+    }
     call.set_bool(false);
 }
 
@@ -297,10 +329,7 @@ impl Source {
                 let Some(bytes) = line.bytes() else {
                     return false;
                 };
-                if leaf(|| {
-                    super::pdo_pgsql_send_copy_data(handle, std::io::IoSlice::new(bytes), false)
-                }) != Some(true)
-                {
+                if leaf(|| super::send_copy_data(handle, bytes)) != Some(true) {
                     return false;
                 }
             },
@@ -355,7 +384,12 @@ fn copy_in(call: &Call<'_>, file: bool) {
     let mut sent = false;
     if started {
         sent = source.send(handle);
-        if !sent && !bailout::pending() && (file || swoole_rs_zend::host::exception().is_null()) {
+        if !sent
+            && !bailout::pending()
+            && (file
+                || crate::has_io_error(handle.server)
+                || swoole_rs_zend::host::exception().is_null())
+        {
             pgsql_fatal_error(dbh, None);
         }
     }
@@ -372,7 +406,9 @@ fn copy_in(call: &Call<'_>, file: bool) {
     let mut complete = false;
     let end = contain_with(|| {
         complete = sent && super::end_copy_in(dbh);
-        pdo_pgsql_handle_method_error(dbh);
+        if swoole_rs_zend::host::exception().is_null() {
+            pdo_pgsql_handle_method_error(dbh);
+        }
     });
     bailout::defer(end);
     call.set_bool(complete);

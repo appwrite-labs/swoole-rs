@@ -86,6 +86,13 @@ pub fn wait_pid(
     deadline: crate::timer::Deadline,
     ops: &Coroutines,
 ) -> Waited {
+    // Do not reap or replace a child already reserved by a parked waiter.
+    if pid > 0 && waits(|waits| waits.by_pid.contains_key(&pid)) {
+        return Waited {
+            pid: Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+            timed_out: false,
+        };
+    }
     let exited = waits(|waits| {
         if pid < 0 {
             waits.exited.pop_first()

@@ -1,7 +1,7 @@
 # Original upstream Swoole tests
 
-The default selection (`manifest.json`) runs original PHPT tests from Swoole **v6.3.0**, commit
-`e0d606594e13cecd7790baafc5f1e1ead816b77c`. The manifest records each source path,
+The default selection (`manifest.json`) runs original PHPT tests from Swoole **v6.3.1**, commit
+`16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c`. The manifest records each source path,
 SHA-256, subsystem, and required PHP APIs. The PHPT files are extracted with
 `git archive` from the pinned Git object and checked against these hashes before
 execution. Local checkout edits cannot silently change the selected tests.

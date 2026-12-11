@@ -271,6 +271,37 @@ fn current() -> Option<Rc<Uring>> {
     with_instance(|iouring| iouring?.engine.clone())
 }
 
+/// An event callback has no coroutine to park. Drive only the ring until
+/// cancellation has returned the socket's borrowed buffers.
+pub(crate) fn drain(socket: crate::co_socket::Co) -> bool {
+    let Some(engine) = current() else {
+        return false;
+    };
+    let mut fds = [libc::pollfd {
+        fd: engine.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        uring::wakeup(&engine);
+        if !socket.has_bound(Events::RDWR) {
+            return true;
+        }
+        if engine.task_num() == 0 {
+            return false;
+        }
+        let timeout = if uring::submit_drain(&engine) { 1 } else { -1 };
+        match swoole_rs_corebase::sys::poll(&mut fds, timeout) {
+            Ok(_) if fds[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 => {
+                return false;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// `f` over the thread's engine once it has one.
 fn with_engine<R>(f: impl FnOnce(&Uring) -> R) -> Option<R> {
     current().map(|engine| f(&engine))

@@ -405,6 +405,7 @@ fn write(stream: Stream<'_>, data: &[u8]) -> Result<isize, Bailout> {
     let Some(net) = stream.net() else {
         return Ok(-1);
     };
+    let owner = ptr::from_ref(net).cast_mut().cast();
     let (socket, blocking) = (Rc::clone(&net.socket), net.blocking());
     let count = data.len();
     if !vm_active() {
@@ -418,6 +419,9 @@ fn write(stream: Stream<'_>, data: &[u8]) -> Result<isize, Bailout> {
         write_once(&socket, data, blocking)
     };
     let mut written = sent.map_or(-1, usize::cast_signed);
+    if stream.fields(|s| s.abstract_ != owner) {
+        return Ok(written);
+    }
     // PHP retries a positive short write. A canceled blocking send must stop that retry.
     if blocking
         && written > 0
@@ -491,6 +495,7 @@ fn read(stream: Stream<'_>, out: &mut [MaybeUninit<u8>]) -> Result<isize, Bailou
     let Some(net) = stream.net() else {
         return Ok(-1);
     };
+    let owner = ptr::from_ref(net).cast_mut().cast();
     let socket = Rc::clone(&net.socket);
     if !vm_active() {
         return Ok(socket
@@ -509,6 +514,9 @@ fn read(stream: Stream<'_>, out: &mut [MaybeUninit<u8>]) -> Result<isize, Bailou
         socket.set_error(if read < 0 { errno() } else { 0 });
         read
     };
+    if stream.fields(|s| s.abstract_ != owner) {
+        return Ok(read);
+    }
     if read > 0 {
         progress(stream, read)?;
     }
@@ -539,13 +547,9 @@ extern "C" fn swr_v1_phpruntime_socket_close(stream: Stream<'_>, close_handle: c
         // this takes its unique owner back.
         let net = unsafe { Box::from_raw(net) };
         // PHP keeps the CLI's standard descriptors open through resource shutdown.
-        let result = if close_handle == 0 {
-            net.socket.release_fd()
-        } else {
-            net.socket.close().map(|_| ())
-        };
+        let result = net.socket.close(close_handle != 0);
         drop(net);
-        result.map_err(Bailout::defer).is_ok()
+        result.map_err(Bailout::defer).unwrap_or(false)
     };
     // This is a native callback boundary: the Box/Rc owners have already dropped.
     status(closed)
@@ -1060,12 +1064,22 @@ fn accept(
         return Ok(false);
     };
     let stream_timeout = listener.native.get().timeout;
+    let closed =
+        || socket.co().is_closed() || socket.co().net(|r| r.close_deferred()).unwrap_or(true);
     let mut client = socket.accept(time.map_or(0.0, seconds));
+    if closed() {
+        socket.set_error_code(libc::ECANCELED);
+        client = None;
+    }
     if let Some(connection) = &client
         && connection.ssl_enabled()
         && !connection.ssl_handshake()
     {
         socket.set_error_code(connection.error());
+        client = None;
+    }
+    if client.is_some() && closed() {
+        socket.set_error_code(libc::ECANCELED);
         client = None;
     }
     let Some(client) = client else {

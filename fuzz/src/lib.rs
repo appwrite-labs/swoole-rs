@@ -902,7 +902,7 @@ pub fn http_header_info(bytes: &[u8]) {
     // what the head before it gave and its scan unfinished.
     let left_out = [
         multipart_nul(bytes, line + 2, end),
-        ambiguous_message_length(bytes, line + 2, end),
+        conflicting_framing(bytes, line + 2, end),
     ]
     .into_iter()
     .flatten()
@@ -919,8 +919,8 @@ pub fn http_header_info(bytes: &[u8]) {
     assert_eq!(got, info(&UPSTREAM, bytes, end), "header info for {bytes:?}");
 }
 
-/// The first repeated or conflicting message-length header in the head.
-fn ambiguous_message_length(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+/// The first header combining Content-Length with Transfer-Encoding.
+fn conflicting_framing(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
     let starts = |at: usize, prefix: &[u8]| {
         bytes.get(at..end).is_some_and(|rest| {
             rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
@@ -932,7 +932,7 @@ fn ambiguous_message_length(bytes: &[u8], start: usize, end: usize) -> Option<us
             continue;
         }
         if starts(at, b"Content-Length:") {
-            if content_length || transfer_encoding {
+            if transfer_encoding {
                 return Some(at);
             }
             content_length = true;

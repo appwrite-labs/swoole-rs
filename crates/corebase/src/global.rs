@@ -25,6 +25,7 @@ macro_rules! record {
         struct Record {
             init: AtomicBool,
             cpu_num: AtomicU16,
+            cpu_limit: AtomicU16,
             dns_tries: AtomicI32,
             $($field: $store,)*
         }
@@ -32,6 +33,7 @@ macro_rules! record {
         static RECORD: Record = Record {
             init: AtomicBool::new(false),
             cpu_num: AtomicU16::new(0),
+            cpu_limit: AtomicU16::new(0),
             dns_tries: AtomicI32::new(0),
             $($field: <$store>::new($zero),)*
         };
@@ -39,6 +41,7 @@ macro_rules! record {
         fn reset_record() {
             RECORD.init.store(false, Ordering::Relaxed);
             RECORD.cpu_num.store(0, Ordering::Relaxed);
+            RECORD.cpu_limit.store(0, Ordering::Relaxed);
             RECORD.dns_tries.store(0, Ordering::Relaxed);
             $(RECORD.$field.store($zero, Ordering::Release);)*
         }
@@ -302,7 +305,10 @@ pub fn swr_v1_core_init() -> bool {
     swr_v1_core_set_running(true);
     swr_v1_core_set_enable_coroutine(true);
     let page = crate::sys::sysconf(libc::_SC_PAGESIZE);
-    let cpus = crate::ossupport::available_cpu();
+    let (cpus, limit) = crate::ossupport::available_cpu();
+    RECORD
+        .cpu_limit
+        .store(limit.c_cast::<u16>(), Ordering::Relaxed);
     {
         swr_v1_core_set_pagesize(page.c_cast::<u32>());
         RECORD
@@ -340,6 +346,11 @@ pub fn swr_v1_core_initialized() -> bool {
 #[must_use]
 pub fn swr_v1_core_cpu_num() -> u16 {
     RECORD.cpu_num.load(Ordering::Relaxed)
+}
+
+#[must_use]
+pub fn cpu_num_for_limits() -> u16 {
+    RECORD.cpu_limit.load(Ordering::Relaxed)
 }
 
 pub fn swr_v1_core_dns_tries() -> c_int {

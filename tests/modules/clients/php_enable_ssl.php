@@ -13,8 +13,12 @@ foreach($cases as $name=>$settings){
     $client=new Swoole\Client(SWOOLE_SOCK_TCP);$client->set($settings);
     check($client->connect('127.0.0.1',$port,3),"sync $name connect");
     $sync[$name]=$client->enableSSL();
-    if($sync[$name]){check($client->send("ping")===4&&$client->recv()==='ping',"sync $name echo");}
-    $client->close();
+    if($sync[$name]){
+        check($client->send("ping")===4&&$client->recv()==='ping',"sync $name echo");
+        $client->close();
+    }else{
+        check(!$client->isConnected()&&$client->errCode!==0,"sync $name failed handshake cleanup");
+    }
 }
 $async=[];
 foreach($cases as $name=>$settings){

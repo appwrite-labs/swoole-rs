@@ -224,7 +224,12 @@ mod tests {
                 handler(fd_type, events);
             }
         }
-        let ops = EventWaitOps { current, add, park };
+        let ops = EventWaitOps {
+            probe: |_, _, _| Ok(Events::NONE),
+            current,
+            add,
+            park,
+        };
         let waited = wait_with(7, Events::READ | Events::WRITE, 1.0, &ops);
         assert_eq!(
             (waited.unwrap_or(Events::NONE).bits(), WOKEN.get()),

@@ -8,14 +8,14 @@ description = "Swoole's coroutine libpq calls for its bundled pdo_pgsql (--enabl
 
 [features]
 # MINIT's PDO registration, which needs PHP headers (swoole-rs-zend).
-php = ["dep:swoole-rs-zend", "swoole-rs-zend/php"]
+php = ["dep:swoole-rs-error", "dep:swoole-rs-zend", "swoole-rs-zend/php"]
 
 [dependencies]
 libc = "=0.2.191"
 # The system libpq, as upstream links it.
 pq-sys = "=0.7.10"
 swoole-rs-corebase = { path = "../corebase" }
-swoole-rs-error = { path = "../error" }
+swoole-rs-error = { path = "../error", optional = true }
 swoole-rs-hooks = { path = "../hooks" }
 swoole-rs-zend = { path = "../zend", optional = true }
 

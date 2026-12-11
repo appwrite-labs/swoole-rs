@@ -230,7 +230,7 @@ pub fn swr_v1_socket_iov_owned(
                 (Descriptors::Write(vectors), plain) => {
                     let vectors = vectors.get(left..).unwrap_or_default();
                     match plain {
-                        Plain::Fd(fd) => sys::writev(*fd, vectors),
+                        Plain::Fd(fd) => sys::socket_writev(*fd, vectors),
                         Plain::Ring(ring) => ring.writev(vectors),
                     }
                 }

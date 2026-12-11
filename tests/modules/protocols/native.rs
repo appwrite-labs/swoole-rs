@@ -16,7 +16,7 @@ use swoole_rs_clients::resp_recv::{Dispatched, Received, RespConnection, recv_pa
 use swoole_rs_corebase::{ProxyState, net_types::PacketLength, set_errno, sys::errno};
 use swoole_rs_oracle::{protocols as pinned, resp_stream, socks5};
 use swoole_rs_protocols::{
-    ConnectRefusal, Malformed, RespKind, RespPhpState, RespRequest, resp_format, resp_handler_key,
+    ConnectRefusal, Malformed, RespKind, RespPhpState, resp_format, resp_handler_key,
     resp_php_next, resp_spans, socks_auth, socks_connect,
 };
 
@@ -27,7 +27,6 @@ struct Model {
     content: Vec<u8>,
     size: usize,
     offset: i64,
-    request: RespRequest,
     log: Vec<u8>,
 }
 
@@ -45,12 +44,8 @@ impl RespConnection for Model {
         Received::Bytes(count)
     }
 
-    fn view(&mut self) -> (&[u8], usize, &mut RespRequest) {
-        (&self.content, self.size, &mut self.request)
-    }
-
-    fn set_offset(&mut self, offset: i64) {
-        self.offset = offset;
+    fn view(&self) -> (&[u8], usize) {
+        (&self.content, self.size)
     }
 
     fn extend(&mut self, size: usize) -> bool {
@@ -58,17 +53,20 @@ impl RespConnection for Model {
         true
     }
 
-    fn dispatch(&mut self) -> Dispatched {
+    fn dispatch(&mut self, frame: std::ops::Range<usize>) -> Dispatched {
         let error = errno();
         self.log
-            .extend_from_slice(format!("P{}:", self.content.len()).as_bytes());
-        self.log.extend_from_slice(&self.content);
+            .extend_from_slice(format!("P{}:", frame.len()).as_bytes());
+        let Some(payload) = self.content.get(frame) else {
+            return Dispatched::Failed;
+        };
+        self.log.extend_from_slice(payload);
         self.log.extend_from_slice(format!("E{error}").as_bytes());
         Dispatched::Kept
     }
 
-    fn clear(&mut self) {
-        self.content.clear();
+    fn reduce(&mut self, consumed: usize) {
+        self.content.drain(..consumed);
         self.offset = 0;
     }
 }
@@ -86,7 +84,6 @@ fn rust_trace(command: &[u8], split: usize, buffer_size: usize, maximum: u32) ->
         content: Vec::new(),
         size: buffer_size,
         offset: 0,
-        request: RespRequest::default(),
         log: Vec::new(),
     };
     for _ in 0..4096 {
@@ -99,16 +96,8 @@ fn rust_trace(command: &[u8], split: usize, buffer_size: usize, maximum: u32) ->
             -1
         };
         let error = errno();
-        let (length, offset, r) = (model.content.len(), model.offset, model.request);
-        let call = format!(
-            "R{result}E{error}L{length}O{offset},{},{}/{},{}/{},{};",
-            r.state as u8,
-            r.lines_received,
-            r.lines_total,
-            r.bytes_received,
-            r.bytes_total,
-            r.offset
-        );
+        let (length, offset) = (model.content.len(), model.offset);
+        let call = format!("R{result}E{error}L{length}O{offset};");
         model.log.extend_from_slice(call.as_bytes());
         if result != 0 {
             break;
@@ -144,16 +133,18 @@ fn reference_trace(command: &[u8], split: usize, buffer_size: u32, maximum: u32)
     out
 }
 
-/// `native.cc`'s receive states: every split of eight commands at three package
+/// `native.cc`'s receive states: every split of ten commands at three package
 /// limits, into a 64-byte buffer. Each call's result, errno (at every package and on
-/// return), packages, buffer length and offset, and request state must match.
+/// return), packages, buffer length and offset must match.
 #[test]
 fn receive_states() {
     let mut receives = 0;
-    let commands: [&[u8]; 8] = [
+    let commands: [&[u8]; 10] = [
         b"*1\r\n$3\r\nGET\r\n",
         b"*2\r\n$3\r\nSET\r\n$3\r\nabc\r\n",
         b"*1\r\n$10\r\nabc\r\n",
+        b"*1\r\n$3\r\nGET\r\n*1\r\n$4\r\nPING\r\n",
+        b"*3\r\n$-1\r\n:17\r\n$4\r\nECHO\r\n",
         b":1\r\n",
         b"*1\r\n$-1\r\n",
         b"*1\r\n:9223372036854775808\r\n",

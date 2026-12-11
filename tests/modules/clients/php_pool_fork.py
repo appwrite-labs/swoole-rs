@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual PHP persistent pool fork inheritance and independent removal with real socket IO."""
+"""Actual PHP persistent pool fork isolation and parent reuse with real socket IO."""
 import argparse
 from datetime import datetime, timezone
 import json

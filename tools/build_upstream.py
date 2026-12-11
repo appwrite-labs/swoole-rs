@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.harness import ROOT
 from tools.private_copy import copy_private
 
-VERSION = 'v6.3.0'
-COMMIT = 'e0d606594e13cecd7790baafc5f1e1ead816b77c'
+VERSION = 'v6.3.1'
+COMMIT = '16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c'
 
 
 def require_build_space(path):

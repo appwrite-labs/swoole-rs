@@ -87,11 +87,15 @@ pub(crate) fn start(serv: view::Server<'_>) -> bool {
 /// before any other thread or process exists, so the configuration and tables it
 /// writes have no other reader.
 pub(crate) fn create(serv: view::Server<'_>) -> bool {
-    create_on(serv, u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()))
+    create_on(
+        serv,
+        u32::from(swoole_rs_corebase::swr_v1_core_cpu_num()),
+        u32::from(swoole_rs_corebase::cpu_num_for_limits()),
+    )
 }
 
 /// [`create`] on `cpu` cores.
-fn create_on(serv: view::Server<'_>, cpu: u32) -> bool {
+fn create_on(serv: view::Server<'_>, cpu: u32, limit: u32) -> bool {
     let state = serv.state();
     let (tables, config) = (state.tables_ref(), state.config_ref());
     if !crate::local_addr::init(state) {
@@ -120,7 +124,7 @@ fn create_on(serv: view::Server<'_>, cpu: u32) -> bool {
     if let Some(max) = max_connection(state, swoole_rs_corebase::max_sockets()) {
         tables.set_max_connection(max);
     }
-    bound_workers(state.config_ref(), cpu);
+    bound_workers(state.config_ref(), cpu, limit);
     let worker_num = state.config_ref().worker_num.get();
     let workers = Table::<WorkerRecord>::calloc(worker_num as usize);
     if workers.is_null() {
@@ -193,8 +197,8 @@ fn max_connection(state: &crate::ServerState, max_sockets: u32) -> Option<u32> {
 }
 
 /// Reactor and worker counts within what `cpu` cores can run.
-fn bound_workers(config: &crate::ServerConfig, cpu: u32) {
-    let max_reactors = cpu.saturating_mul(SW_MAX_THREAD_NCPU);
+fn bound_workers(config: &crate::ServerConfig, cpu: u32, limit: u32) {
+    let max_reactors = limit.saturating_mul(SW_MAX_THREAD_NCPU);
     let reactors = u32::from(config.reactor_num.get());
     if reactors > max_reactors {
         let m = format_args!(
@@ -208,7 +212,7 @@ fn bound_workers(config: &crate::ServerConfig, cpu: u32) {
     if config.single_thread.get() {
         config.reactor_num.set(1);
     }
-    let max_workers = cpu.saturating_mul(SW_MAX_WORKER_NCPU);
+    let max_workers = limit.saturating_mul(SW_MAX_WORKER_NCPU);
     let workers = config.worker_num.get();
     if workers > max_workers {
         let m = format_args!(
@@ -665,19 +669,24 @@ mod tests {
         let config = state.config_ref();
         config.reactor_num.set(100);
         config.worker_num.set(8);
-        bound_workers(config, 4);
+        bound_workers(config, 4, 4);
         assert_eq!(config.reactor_num.get(), 8, "16 then bounded by 8 workers");
 
         config.reactor_num.set(0);
         config.worker_num.set(5000);
         config.task_worker_num.set(5000);
-        bound_workers(config, 4);
+        bound_workers(config, 4, 4);
         assert_eq!(config.worker_num.get(), 4000, "workers bounded");
         assert_eq!(config.task_worker_num.get(), 4000, "task workers bounded");
         assert_eq!(config.reactor_num.get(), 4, "default reactors");
 
+        config.reactor_num.set(0);
+        bound_workers(config, 1, 4);
+        assert_eq!(config.worker_num.get(), 4000);
+        assert_eq!(config.reactor_num.get(), 1);
+
         config.single_thread.set(true);
-        bound_workers(config, 4);
+        bound_workers(config, 4, 4);
         assert_eq!(config.reactor_num.get(), 1, "a single thread");
     }
 
@@ -710,7 +719,7 @@ mod tests {
         let state = live.state();
         config(&live).worker_num.set(2);
         calls();
-        assert!(create_on(live.server(), 4), "process mode");
+        assert!(create_on(live.server(), 4, 4), "process mode");
         assert_eq!(calls(), [Call::ProcessFactory]);
         assert_eq!(config(&live).reactor_num.get(), 1, "the reactor stays");
         let free = |live: &LiveServer| {
@@ -726,7 +735,7 @@ mod tests {
         free(&live);
 
         set_mode(&live, Mode::Base);
-        assert!(create_on(live.server(), 4), "base mode");
+        assert!(create_on(live.server(), 4, 4), "base mode");
         assert_eq!(calls(), [Call::FactoryNew]);
         assert_eq!(config(&live).reactor_num.get(), 2, "a reactor per worker");
         assert!(
@@ -752,7 +761,7 @@ mod tests {
         let second = state.ports.push(crate::port_config::PortConfig::boxed(0));
         assert!(second.config().counters().is_none(), "none before create");
         calls();
-        assert!(create_on(live.server(), 4));
+        assert!(create_on(live.server(), 4, 4));
         // The stand-in factory is not a real allocation.
         config(&live).factory_.set(core::ptr::null_mut());
         assert_eq!(calls(), [Call::ProcessFactory]);
@@ -775,7 +784,7 @@ mod tests {
         tables.workers.fill(Table::calloc(1));
         config(&live).worker_num.set(4);
         calls();
-        let created = create_on(live.server(), 4);
+        let created = create_on(live.server(), 4, 4);
         config(&live).factory_.set(core::ptr::null_mut());
         assert!(!created, "a retained one-worker map cannot serve four");
         assert_eq!(calls(), [], "no factory started");
@@ -1035,7 +1044,7 @@ mod tests {
             live.forget_tables(true);
             set_mode(&live, mode);
             config(&live).worker_num.set(2);
-            assert!(create_on(live.server(), 4), "mode {mode:?}");
+            assert!(create_on(live.server(), 4, 4), "mode {mode:?}");
             if mode == Mode::Process {
                 // What the process factory's create maps, which the stand-in doesn't.
                 let max = live.server().max_connection() as usize;
@@ -1095,7 +1104,7 @@ mod tests {
         let mut live = LiveServer::new();
         live.forget_tables(true);
         set_mode(&live, Mode::Base);
-        assert!(create_on(live.server(), 4));
+        assert!(create_on(live.server(), 4, 4));
         calls();
         release_abandoned_base(live.server());
         assert_eq!(calls(), steps(&[DeleteFactory]), "no shutdown steps");

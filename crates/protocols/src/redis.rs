@@ -188,54 +188,71 @@ pub fn resp_php_next(
     Ok(event)
 }
 
-/// `swRedis_receive_state`: what the parser reads next. Zero is the first state, so a
-/// zeroed request starts a message.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum RespState {
-    /// The `*N` line count.
-    #[default]
-    TotalLine = 0,
-    /// A `$N` length or an `:N` integer.
-    Length = 1,
-    /// A bulk string's bytes.
-    String = 2,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RespRequest {
-    pub state: RespState,
-    pub lines_total: i32,
-    pub lines_received: i32,
-    pub bytes_total: i32,
-    pub bytes_received: i32,
-    pub offset: i32,
-}
-
-/// What the receive loop does with its buffer next.
+/// One RESP array's byte length, including the trailing CRLF of each bulk.
+/// A partial frame needs more input. Invalid or oversized frames close the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RespAction {
-    Malformed,
-    /// Read again, growing the buffer if it is full.
-    ReadAgain,
-    /// Wait for the next readable event.
-    Wait,
-    /// Dispatch the whole buffer.
-    Dispatch,
-    TooBig,
+pub enum RespFrame {
+    Incomplete,
+    Invalid,
+    Complete(usize),
 }
 
-/// Legacy receive-state policy, and whether the request's offset moved. The caller
-/// does the I/O, growth and callbacks.
-pub fn resp_receive(
-    bytes: &[u8],
-    capacity: usize,
-    maximum: usize,
-    request: &mut RespRequest,
-) -> (RespAction, bool) {
-    resp_receive_range(bytes, capacity, maximum, request, &mut false)
+#[must_use]
+pub fn resp_frame(bytes: &[u8], maximum: usize) -> RespFrame {
+    let incomplete = if bytes.len() >= maximum {
+        RespFrame::Invalid
+    } else {
+        RespFrame::Incomplete
+    };
+    let mut position = 0;
+    let mut remaining = None;
+    while let Some(rest) = bytes.get(position..)
+        && let Some(&kind) = rest.first()
+    {
+        if !rest.contains(&b'\n') {
+            return incomplete;
+        }
+        let Some(field) = number(rest) else {
+            return RespFrame::Invalid;
+        };
+        position += field.consumed;
+        if position > maximum {
+            return RespFrame::Invalid;
+        }
+        if let Some(count) = remaining {
+            match (kind, field.value) {
+                (b':', _) | (b'$', -1) => {}
+                (b'$', length) if length >= 0 => {
+                    let Some(end) = position.checked_add(length.unsigned_abs() as usize + 2) else {
+                        return RespFrame::Invalid;
+                    };
+                    if end > maximum {
+                        return RespFrame::Invalid;
+                    }
+                    let Some(body) = bytes.get(position..end) else {
+                        return RespFrame::Incomplete;
+                    };
+                    if !body.ends_with(b"\r\n") {
+                        return RespFrame::Invalid;
+                    }
+                    position = end;
+                }
+                _ => return RespFrame::Invalid,
+            }
+            remaining = Some(count - 1);
+        } else if kind == b'*' && field.value >= 0 {
+            remaining = Some(field.value);
+        } else {
+            return RespFrame::Invalid;
+        }
+        if remaining == Some(0) {
+            return RespFrame::Complete(position);
+        }
+    }
+    incomplete
 }
-/// Size to extend a RESP receive buffer to after [`RespAction::ReadAgain`] (upstream 0c954199e):
+
+/// Size to extend a RESP receive buffer to before a read (upstream 0c954199e):
 /// 0 unless it is full and below the maximum; the maximum once it is half way;
 /// otherwise double, then `swoole_size_align` (which always adds up to a whole
 /// page, even to an aligned value) and cap.
@@ -253,96 +270,6 @@ pub fn resp_extend_size(length: usize, size: usize, maximum: usize, page: usize)
             doubled.saturating_add(page - doubled % page)
         };
         aligned.min(maximum)
-    }
-}
-
-/// [`resp_receive`] with the legacy errno output, unchanged by the v6.3 decoder.
-pub fn resp_receive_range(
-    bytes: &[u8],
-    capacity: usize,
-    maximum: usize,
-    request: &mut RespRequest,
-    _range: &mut bool,
-) -> (RespAction, bool) {
-    if !bytes.ends_with(b"\r\n") {
-        return (
-            if capacity >= maximum && bytes.len() == capacity {
-                RespAction::TooBig
-            } else {
-                RespAction::ReadAgain
-            },
-            false,
-        );
-    }
-    *request = RespRequest::default();
-    let mut position = 0;
-    let mut set_offset = false;
-    loop {
-        let Some(rest) = bytes.get(position..) else {
-            return (RespAction::Malformed, set_offset);
-        };
-        let Some(&first) = rest.first() else {
-            return (RespAction::Malformed, set_offset);
-        };
-        if request.state == RespState::TotalLine && first == b'*' {
-            let Some(value) = number(rest) else {
-                return (RespAction::Malformed, set_offset);
-            };
-            position += value.consumed;
-            if value.value < 0 {
-                return (RespAction::Malformed, set_offset);
-            }
-            request.lines_total = value.value;
-            request.state = RespState::Length;
-        } else if request.state <= RespState::Length && first == b'$' {
-            let Some(value) = number(rest) else {
-                return (RespAction::Malformed, set_offset);
-            };
-            position += value.consumed;
-            if value.value < 0 {
-                if position == bytes.len() {
-                    return (RespAction::Wait, set_offset);
-                }
-                continue;
-            }
-            if (value.value.unsigned_abs() as usize)
-                .checked_add(position)
-                .is_none_or(|n| n > maximum)
-            {
-                return (RespAction::TooBig, set_offset);
-            }
-            request.bytes_total = value.value;
-            request.state = RespState::String;
-        } else if request.state <= RespState::Length && first == b':' {
-            let Some(value) = number(rest) else {
-                return (RespAction::Malformed, set_offset);
-            };
-            position += value.consumed;
-        } else {
-            let Some(next) = usize::try_from(request.bytes_total)
-                .ok()
-                .and_then(|n| position.checked_add(n + 2))
-            else {
-                return (RespAction::Malformed, set_offset);
-            };
-            if next > bytes.len() {
-                return (RespAction::Wait, set_offset);
-            }
-            position = next;
-            request.bytes_total = 0;
-            let Some(lines) = request.lines_received.checked_add(1) else {
-                return (RespAction::Malformed, set_offset);
-            };
-            request.lines_received = lines;
-            request.state = RespState::Length;
-            set_offset = true;
-            if request.lines_received == request.lines_total {
-                return (RespAction::Dispatch, set_offset);
-            }
-        }
-        if position >= bytes.len() {
-            return (RespAction::Wait, set_offset);
-        }
     }
 }
 
@@ -446,33 +373,40 @@ mod tests {
         assert_eq!(scan(b"$99\r\nx\r\n", |_| {}), Some(0));
     }
     #[test]
-    fn full_request_and_partial_receive_state() {
-        let mut request = RespRequest::default();
+    fn frame_boundaries_and_partial_receive() {
+        let command = b"*3\r\n$3\r\nGET\r\n$-1\r\n:7\r\n";
+        for split in 0..command.len() {
+            assert_eq!(
+                resp_frame(&command[..split], command.len()),
+                RespFrame::Incomplete
+            );
+        }
         assert_eq!(
-            resp_receive(b"*1\r\n$3\r\nGET\r\n", 64, 64, &mut request),
-            (RespAction::Dispatch, true)
+            resp_frame(&command.repeat(2), command.len()),
+            RespFrame::Complete(command.len())
         );
-        let mut request = RespRequest::default();
+        assert_eq!(resp_frame(command, command.len() - 1), RespFrame::Invalid);
         assert_eq!(
-            resp_receive(b"*1\r\n$10\r\nabc\r\n", 64, 64, &mut request),
-            (RespAction::Wait, false)
+            resp_frame(b"*1\r\n$3\r\nGET\r\n", 64),
+            RespFrame::Complete(13)
         );
-        assert_eq!(request.state, RespState::String);
-        assert_eq!(request.bytes_received, 0);
         assert_eq!(
-            resp_receive(b"abcd", 4, 4, &mut RespRequest::default()),
-            (RespAction::TooBig, false)
+            resp_frame(b"*1\r\n$10\r\nabc\r\n", 64),
+            RespFrame::Incomplete
         );
+        assert_eq!(resp_frame(b"abcd", 4), RespFrame::Invalid);
+        assert_eq!(resp_frame(b"*0\r\n", 4), RespFrame::Complete(4));
     }
+
     #[test]
-    fn last_line_waits_for_its_complete_crlf() {
-        assert_eq!(
-            resp_receive(b"*2\r\n\n\r\n", 64, 64, &mut RespRequest::default()),
-            (RespAction::Wait, true)
-        );
-        assert_eq!(
-            resp_receive(b"*3\r\n\n\r\n", 64, 64, &mut RespRequest::default()),
-            (RespAction::Wait, true)
-        );
+    fn malformed_argument_or_bulk_terminator_closes() {
+        for wire in [
+            "*2\r\n\n\r\n",
+            "*3\r\n\n\r\n",
+            "*1\r\n$-2\r\n",
+            "*1\r\n$1\r\nx!!",
+        ] {
+            assert_eq!(resp_frame(wire.as_bytes(), 64), RespFrame::Invalid);
+        }
     }
 }

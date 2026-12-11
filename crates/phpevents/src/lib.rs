@@ -330,39 +330,39 @@ fn set(call: &Call) {
         call.set_bool(false);
         return;
     }
-    if !SOCKETS.with_taken(php, |sockets| {
-        sockets.get(fd).is_some_and(|r| r.object.is_some())
-    }) {
+    let Some(id) = SOCKETS.with_taken(php, |sockets| {
+        sockets.get(fd).filter(|r| r.object.is_some()).map(|r| r.id)
+    }) else {
         not_found(fd);
         call.set_bool(false);
         return;
-    }
+    };
     let readable = callable(call.value(2), Some(c"readable_callback"), true);
-    if bailout::pending() {
+    if bailout::pending() || !swoole_rs_zend::host::exception().is_null() {
         return;
     }
     let writable = callable(call.value(3), Some(c"writable_callback"), true);
-    if bailout::pending() {
+    if bailout::pending() || !swoole_rs_zend::host::exception().is_null() {
         return;
     }
-    // The replaced callables, which the reactor may still be in.
-    let (has, replaced) = SOCKETS.with_taken(php, |sockets| {
-        let Some(object) = sockets.get_mut(fd).and_then(|r| r.object.as_mut()) else {
-            return ((false, false), [readable, writable]);
-        };
-        let replace = |new: Option<Rc<Callable>>, slot: &mut Option<Rc<Callable>>| {
-            new.and_then(|new| slot.replace(new))
-        };
-        let replaced = [
-            replace(readable, &mut object.readable),
-            replace(writable, &mut object.writable),
-        ];
-        (
-            (object.readable.is_some(), object.writable.is_some()),
-            replaced,
-        )
+    // Keep both callbacks live until the backend accepts the new interest mask.
+    let has = SOCKETS.with_taken(php, |sockets| {
+        sockets
+            .get(fd)
+            .filter(|r| r.id == id)
+            .and_then(|r| r.object.as_ref())
+            .map(|object| {
+                (
+                    readable.is_some() || object.readable.is_some(),
+                    writable.is_some() || object.writable.is_some(),
+                )
+            })
     });
-    replaced.into_iter().flatten().for_each(later);
+    let Some(has) = has else {
+        not_found(fd);
+        call.set_bool(false);
+        return;
+    };
     if events & READ != 0 && !has.0 {
         missing(fd, "readable");
         call.set_bool(false);
@@ -382,6 +382,16 @@ fn set(call: &Call) {
         fatal_warning(c"Swoole\\Event::set failed");
         call.set_bool(false);
         return;
+    }
+    let replaced = SOCKETS.with_taken(php, |sockets| {
+        let object = sockets.get_mut(fd)?.object.as_mut()?;
+        Some([
+            readable.and_then(|new| object.readable.replace(new)),
+            writable.and_then(|new| object.writable.replace(new)),
+        ])
+    });
+    if let Some(old) = replaced {
+        old.into_iter().flatten().for_each(later);
     }
     call.set_bool(true);
 }

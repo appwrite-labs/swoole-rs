@@ -22,7 +22,7 @@
 
 [Swoole](https://github.com/swoole/swoole-src)'s PHP extension, rewritten in Rust.
 `swoole.so` is built by Cargo from the crates in `crates/`. It presents the same PHP
-classes, functions and constants as upstream Swoole v6.3.0, and upstream is built only
+classes, functions and constants as upstream Swoole v6.3.1, and upstream is built only
 to compare against.
 
 This page quotes no measurements, because they go stale. The badges above are live, each
@@ -30,8 +30,7 @@ links to its details, and [Badges](#badges) says what each one means.
 
 ## Status
 
-Experimental. It passes upstream's own tests, every release is a pre-release, and nobody
-runs it in production.
+Experimental. Every release is a pre-release. The [v6.3.1 audit](https://github.com/appwrite-labs/swoole-rs/issues/6130) tracks remaining compatibility work.
 
 What is done:
 
@@ -44,9 +43,10 @@ What is done:
   allocator and private layouts. The rest of our own C is shims, most of them in
   `crates/zend-sys`, over the parts of PHP's C API that Rust can't call
   ([what stays C](docs/zend.md#what-stays-c)). TLS is OpenSSL, as it is upstream.
-- **Upstream's PHP tests pass wherever upstream passes them.** Every merge runs the pinned
-  PHPTs on both builds with their original assertions, and fails a change that fails a
-  test upstream passes. The PHPT badge counts what this build passes over the tests that
+- **Every merge compares the pinned PHP tests on both builds.** The gate uses the
+  original assertions. It reports [pending ports](corpus/upstream/gate.py) separately.
+  Those cases still run, but failures there do not block a merge. For the other cases,
+  a failure where upstream passes blocks the merge. The PHPT badge counts what this build passes over the tests that
   can apply ([those that can't, with reasons](corpus/upstream/not_applicable.json)).
 - **It uses fewer instructions than upstream on every benchmark workload.** Each workload
   has a limit that a merge can't exceed. See [the comparison](#compared-with-upstream-swoole).

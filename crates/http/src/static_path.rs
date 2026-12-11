@@ -106,6 +106,10 @@ pub(crate) fn path_step(
 ) -> Result<Action, i32> {
     match state.phase {
         StaticPhase::Root => {
+            if !url.starts_with(b"/") {
+                state.phase = StaticPhase::Done;
+                return Ok(Action::Done(false));
+            }
             let url_length = url
                 .iter()
                 .position(|&b| b == b'?')
@@ -331,11 +335,11 @@ mod tests {
         );
         state = HttpStaticPath::default();
         assert_eq!(
-            path_step(b"x", b"1234", &mut out, 4, &mut state, 0),
+            path_step(b"/", b"1234", &mut out, 4, &mut state, 0),
             Ok(Action::Locations)
         );
         assert_eq!(
-            path_step(b"x", b"1234", &mut out, 4, &mut state, 0),
+            path_step(b"/", b"1234", &mut out, 4, &mut state, 0),
             Ok(Action::Catch)
         );
         assert_eq!(out, []);

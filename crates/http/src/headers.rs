@@ -7,35 +7,20 @@ fn space(byte: u8) -> bool {
 fn starts(input: &[u8], expected: &[u8]) -> bool {
     super::case_prefix(input, expected)
 }
-fn number(input: &[u8]) -> (u64, u32) {
-    let mut at = 0;
-    while input.get(at).is_some_and(|&v| space(v)) {
-        at += 1;
+fn number(input: &[u8]) -> Result<u64, MalformedHead> {
+    let digits = super::trim_ows(input);
+    if digits.is_empty() {
+        return Err(MalformedHead);
     }
-    let negative = input.get(at) == Some(&b'-');
-    if negative || input.get(at) == Some(&b'+') {
-        at += 1;
-    }
-    let digits = at;
-    let mut value = Some(0u64);
-    while let Some(byte @ b'0'..=b'9') = input.get(at).copied() {
-        value = value.and_then(|n| n.checked_mul(10)?.checked_add(u64::from(byte - b'0')));
-        at += 1;
-    }
-    if at == digits {
-        return (0, 2);
-    }
-    match value {
-        Some(value) => (
-            if negative {
-                value.wrapping_neg()
-            } else {
-                value
-            },
-            0,
-        ),
-        None => (u64::MAX, 1),
-    }
+    digits.iter().try_fold(0u64, |value, &byte| {
+        if !byte.is_ascii_digit() {
+            return Err(MalformedHead);
+        }
+        value
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+            .ok_or(MalformedHead)
+    })
 }
 #[derive(Default)]
 pub struct HttpHeaderInfo {
@@ -44,9 +29,6 @@ pub struct HttpHeaderInfo {
     /// known1,keepalive2,chunked4,transfer-encoding8,parsed16,codings ending in
     /// chunked32,a coding after chunked64. Bits only become set.
     pub flags: u32,
-    /// Bit1=range error seen,bit2=last numeric error had no digits. Native
-    /// reproduces libc errno policy after return, before native allocation.
-    pub number_errors: u32,
     /// A non-multipart Content-Type superseded the previous form during this scan.
     pub clear_form: bool,
 }
@@ -66,7 +48,6 @@ pub fn header_info(
     state: &mut HttpHeaderInfo,
 ) -> Result<Option<HttpSpan>, MalformedHead> {
     let length = input.len();
-    state.number_errors = 0;
     state.clear_form = false;
     let Some(head) = input.get(..end) else {
         return Err(MalformedHead);
@@ -99,7 +80,7 @@ pub fn header_info(
                 None
             };
             if let Some((skip, kind)) = kind {
-                if (kind == 1 && state.flags & 9 != 0) || (kind == 3 && state.flags & 1 != 0) {
+                if (kind == 1 && state.flags & 8 != 0) || (kind == 3 && state.flags & 1 != 0) {
                     return Err(MalformedHead);
                 }
                 at += skip;
@@ -109,14 +90,14 @@ pub fn header_info(
                 state.cursor = at + 1;
                 match kind {
                     1 => {
-                        let (value, overflow) = number(tail(input, at));
+                        let line = tail(head, at);
+                        let end = memchr::memchr(b'\r', line).unwrap_or(line.len());
+                        let value = number(line.get(..end).ok_or(MalformedHead)?)?;
+                        if state.flags & 1 != 0 && state.content_length != value {
+                            return Err(MalformedHead);
+                        }
                         state.content_length = value;
                         state.flags |= 1;
-                        if overflow == 1 {
-                            state.number_errors = (state.number_errors | 1) & !2;
-                        } else if overflow == 2 {
-                            state.number_errors |= 2;
-                        }
                     }
                     2 => {
                         if starts(tail(head, at), b"keep-alive") {
@@ -249,15 +230,19 @@ pub fn cookie_next(data: &mut [u8], cursor: &mut usize) -> Result<Option<HttpCoo
 mod tests {
     use super::*;
     #[test]
-    fn decimal_matches_unsigned_legacy_policy_and_errno_signal() {
-        for (input, expected) in [
-            (&b" -1"[..], (u64::MAX, 0)),
-            (&b"+42\r"[..], (42, 0)),
-            (&b"x"[..], (0, 2)),
-            (&b"18446744073709551616"[..], (u64::MAX, 1)),
-            (&b"-18446744073709551615"[..], (1, 0)),
+    fn content_length_accepts_only_decimal_digits_and_optional_whitespace() {
+        assert_eq!(number(b" \t0042\t "), Ok(42));
+        assert_eq!(number(b"18446744073709551615"), Ok(u64::MAX));
+        for input in [
+            &b" -1"[..],
+            b"+42",
+            b"x",
+            b"42a",
+            b" ",
+            b"18446744073709551616",
+            b"-18446744073709551615",
         ] {
-            assert_eq!(number(input), expected);
+            assert_eq!(number(input), Err(MalformedHead));
         }
     }
     #[test]
@@ -308,7 +293,12 @@ mod tests {
         );
         assert_eq!(scan(input, 2, 25), (25, 16, 0), "the line starts at end");
         assert_eq!(scan(input, 2, 26), (26, 16, 0), "the name runs past end");
-        assert_eq!(scan(input, 2, 41), (42, 17, 12), "the name ends before end");
+        let mut truncated = HttpHeaderInfo {
+            cursor: 2,
+            ..Default::default()
+        };
+        assert_eq!(header_info(input, 41, &mut truncated), Err(MalformedHead));
+        assert_eq!(scan(input, 2, 43), (43, 17, 12), "digits finish at end");
     }
     #[test]
     fn cookie_tokens_keep_leading_trim_trailing_spaces_and_value_bytes() {

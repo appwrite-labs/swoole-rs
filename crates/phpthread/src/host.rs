@@ -124,10 +124,10 @@ pub(crate) fn deferred() -> bool {
     PENDING.with(|cell| cell.get().is_some())
 }
 
-/// Whether a store must stop: a bailout is pending, or a fatal error waits for
+/// Stop before publishing a value if conversion threw, bailed out or left a fatal error for
 /// [`finish`] (upstream raised it at the cast, so nothing after it ran).
 pub(crate) fn stopped() -> bool {
-    bailout::pending() || deferred()
+    bailout::pending() || deferred() || !swoole_rs_zend::host::exception().is_null()
 }
 
 /// The fatal "must call constructor first": Swoole's for an `ArrayList` (or a

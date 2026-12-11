@@ -107,6 +107,13 @@ impl Item {
 
     /// `new ArrayItem(zvalue)` (`ArrayItem::store`), in the value's request.
     pub(crate) fn store(value: &ZValue) -> Self {
+        Self::copy_value(value, &mut Vec::new())
+    }
+
+    pub(crate) fn copy_value<'a>(
+        value: &'a ZValue,
+        ancestors: &mut Vec<&'a swoole_rs_zend::Array>,
+    ) -> Self {
         match value.kind() {
             IS_LONG => Self::long(value.long()),
             IS_DOUBLE => Self::double(value.double()),
@@ -134,7 +141,7 @@ impl Item {
                     } else {
                         Kind::Map
                     },
-                    value: Value::Array(Array::from(table)),
+                    value: Value::Array(Array::copy_array(table, ancestors)),
                 },
                 None => bare(Kind::Undef),
             },

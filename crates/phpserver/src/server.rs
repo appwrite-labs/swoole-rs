@@ -494,6 +494,13 @@ pub(crate) fn no_payload() {
     }
 }
 
+pub(crate) fn unsupported(message: &CStr) {
+    set_last_error(swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT as c_int);
+    if display_errors() {
+        swoole_rs_zend::bailout::defer(report(E_WARNING, message));
+    }
+}
+
 /// `php_swoole_fatal_error(level, message)`.
 pub(crate) fn fatal(level: i32, message: &CStr) {
     set_last_error(SW_ERROR_PHP_FATAL_ERROR);
@@ -808,6 +815,10 @@ fn sendwait(call: &Call) {
     };
     if data.is_empty() {
         no_payload();
+        return call.set_bool(false);
+    }
+    if serv.config().mode_ == swoole_rs_server::Mode::Thread {
+        unsupported(c"sendwait() is not supported in THREAD mode; use send() instead");
         return call.set_bool(false);
     }
     if serv.config().mode_ == swoole_rs_server::Mode::Process

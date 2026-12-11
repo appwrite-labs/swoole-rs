@@ -66,7 +66,7 @@ def main():
         with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server, tempfile.TemporaryDirectory(prefix='swr-base64-callers-') as temporary:
             server.timeout = 0.1
             proxy_vectors = [(u, p) for u, p in vectors if u and p]
-            proxy_expected = [b'Basic ' + base64.b64encode((u.split(b'\0')[0] + b':' + p.split(b'\0')[0])[:255])
+            proxy_expected = [b'Basic ' + base64.b64encode(u + b':' + p)
                               for u, p in proxy_vectors]
             for mode, inputs_list, expected_headers in [('client', vectors, expected), ('proxy', proxy_vectors, proxy_expected)]:
                 received.clear()

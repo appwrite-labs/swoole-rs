@@ -155,7 +155,12 @@ fn join(manager: &ThreadManager, id: u32) {
 /// `ThreadFactory::spawn_*`: start slot `id`'s thread as a worker of `kind`.
 pub(crate) fn spawn(serv: view::Server<'_>, id: u32, kind: WorkerType) {
     let share = SharedServer::of(serv);
-    let body = move |fresh| body(&share, id, kind, fresh);
+    // ManagerStart can run before the new worker enters PHP.
+    let active = worker_thread_start().map(|_| swoole_rs_corebase::ActiveThread::reserve());
+    let body = move |fresh| {
+        body(&share, id, kind, fresh);
+        drop(active);
+    };
     // An uncaught `std::system_error` upstream: the process ends.
     if manager(serv).thread(id as usize).start(body).is_err() {
         swoole_rs_corebase::fatal("a worker thread can't start");

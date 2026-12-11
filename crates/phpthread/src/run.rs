@@ -8,7 +8,6 @@ use std::{
     cell::Cell,
     ffi::{CString, c_int, c_void},
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
 };
 use swoole_rs_corebase::CellExt;
 use swoole_rs_zend::{
@@ -16,26 +15,8 @@ use swoole_rs_zend::{
     thread::{Entered, ExitStatus, Prologue, Stdio, Steps},
 };
 
-/// PHP threads running, the main thread included.
-static THREADS: AtomicUsize = AtomicUsize::new(1);
-
-/// One PHP thread reserved in [`THREADS`]. Its creator owns the reservation
-/// before starting the OS thread, then transfers it to that thread.
-#[must_use = "dropping the reservation removes the active thread"]
-pub(crate) struct ActiveThread;
-
-impl ActiveThread {
-    pub(crate) fn reserve() -> Self {
-        THREADS.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for ActiveThread {
-    fn drop(&mut self) {
-        THREADS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+pub(crate) use swoole_rs_corebase::ActiveThread;
+pub use swoole_rs_corebase::sw_active_thread_count;
 
 thread_local! {
     /// The thread's arguments (`Thread::getArguments()`), if any, released by
@@ -53,12 +34,6 @@ struct Start<'a> {
     argv: Option<Arguments>,
 }
 
-/// `sw_active_thread_count()`: the PHP threads running.
-#[must_use]
-pub fn sw_active_thread_count() -> usize {
-    THREADS.load(Ordering::SeqCst)
-}
-
 /// A PHP thread's body: Swoole\Thread's (Rust starts the OS thread) and a
 /// thread-mode Server's workers: `file` as the primary script with `argv` as
 /// its arguments. `entered` and `left` (with the exit status) report its life
@@ -71,10 +46,8 @@ pub fn run(
     entered: impl FnOnce(),
     left: impl FnOnce(c_int),
 ) {
-    let active = ActiveThread::reserve();
     entered();
     let status = run_entry(fresh, file, false, argv, None, request::main_request);
-    drop(active);
     left(status.0);
 }
 

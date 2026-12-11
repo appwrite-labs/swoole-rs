@@ -43,9 +43,6 @@ const POLL_TIMEOUT: f64 = 0.1;
 
 static BLOCKING: AtomicBool = AtomicBool::new(true);
 
-/// `SW_ERROR_CO_TIMEDOUT`: the last error a timed-out wait leaves.
-const CO_TIMEDOUT: c_int = swoole_rs_error::ErrorCode::SW_ERROR_CO_TIMEDOUT as c_int;
-
 /// A connection the driver handed over: live, as libpq's own calls require,
 /// for as long as the value is used. The exports take it in place of
 /// `PGconn *`.
@@ -289,13 +286,16 @@ fn socket_poll(conn: Conn, event: Events) -> Option<bool> {
             Err(_) => None,
         };
     }
-    // The hook is on, so a coroutine runs the request, as upstream requires.
-    if wait_event(fd, event, POLL_TIMEOUT).is_ok() {
-        return Some(true);
+    coroutine_poll(conn, fd, event).map(|ready| ready != Events::NONE)
+}
+
+fn coroutine_poll(conn: Conn, fd: c_int, event: Events) -> Option<Events> {
+    if let Ok(ready) = wait_event(fd, event, POLL_TIMEOUT) {
+        return Some(ready);
     }
     let code = swoole_rs_corebase::log::last_error();
-    if code == CO_TIMEDOUT {
-        return Some(false);
+    if code == libc::ETIMEDOUT {
+        return Some(Events::NONE);
     }
     with_io_errors(|errors| {
         if !errors.iter().any(|(c, _, _)| *c == conn) {
@@ -303,6 +303,53 @@ fn socket_poll(conn: Conn, event: Events) -> Option<bool> {
         }
     });
     None
+}
+
+/// COPY can start on a blocking connection opened before hooks were enabled.
+/// Drain incoming notices during backpressure so neither peer stalls the other.
+#[cfg(feature = "php")]
+fn put_copy(conn: Conn, mut put: impl FnMut() -> c_int) -> bool {
+    if has_io_error(conn) {
+        return false;
+    }
+    if !coroutine_io() {
+        return put() == 1;
+    }
+    PQsetnonblocking(conn, 1) == 0
+        && send_copy(
+            put,
+            || PQflush(conn),
+            || {
+                coroutine_poll(conn, PQsocket(conn), Events::RDWR)
+                    .is_some_and(|ready| !ready.intersects(Events::READ) || conn.consume_input())
+            },
+        )
+}
+
+/// Only retry a submission libpq refused. An accepted row can still need flushing.
+#[cfg(any(feature = "php", test))]
+fn send_copy(
+    mut put: impl FnMut() -> c_int,
+    mut flush: impl FnMut() -> c_int,
+    mut wait: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        let accepted = match put() {
+            0 => false,
+            1 => true,
+            _ => return false,
+        };
+        loop {
+            match flush() {
+                0 => break,
+                1 if wait() => {}
+                _ => return false,
+            }
+        }
+        if accepted {
+            return true;
+        }
+    }
 }
 
 /// `swoole_pgsql_flush`: flush the outgoing request, waiting while it would block;
@@ -586,6 +633,32 @@ sent! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_retries_only_refused_rows_and_flushes_accepted_rows() {
+        let mut submissions = [0, 1].into_iter();
+        let mut flushes = [1, 0, 1, 1, 0].into_iter();
+        let mut waits = 0;
+        assert!(send_copy(
+            || submissions.next().unwrap(),
+            || flushes.next().unwrap(),
+            || {
+                waits += 1;
+                true
+            }
+        ));
+        assert_eq!(waits, 3);
+        assert_eq!(flushes.next(), None);
+    }
+
+    #[test]
+    fn copy_stops_on_cancellation_or_libpq_failure() {
+        for status in [0, 1] {
+            assert!(!send_copy(|| status, || 1, || false));
+            assert!(!send_copy(|| status, || -1, || unreachable!()));
+        }
+        assert!(!send_copy(|| -1, || unreachable!(), || unreachable!()));
+    }
 
     #[test]
     fn versions_print_as_libpq_numbers_them() {

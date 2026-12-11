@@ -261,7 +261,7 @@ impl ReactorState {
         });
         if !owner.open_backend(opened, count) {
             let (origin, call) = if opened == BackendKind::Epoll {
-                (c"ReactorEpoll::ReactorEpoll", "epoll_create")
+                (c"ReactorEpoll::ReactorEpoll", "epoll_create1")
             } else {
                 (c"ReactorKqueue::ReactorKqueue", "kqueue")
             };
@@ -275,7 +275,7 @@ impl ReactorState {
     fn open_backend(&mut self, kind: BackendKind, count: c_int) -> bool {
         #[cfg(target_os = "linux")]
         if kind == BackendKind::Epoll {
-            self.backend_fd = crate::sys::epoll_create1(0);
+            self.backend_fd = crate::sys::epoll_create1(libc::EPOLL_CLOEXEC);
         }
         #[cfg(any(
             target_os = "macos",
@@ -945,6 +945,7 @@ pub(crate) mod tests {
                 ));
                 #[cfg(target_os = "linux")]
                 if kind == 1 {
+                    assert_eq!(libc::fcntl(descriptor, libc::F_GETFD), libc::FD_CLOEXEC);
                     assert_eq!(
                         crate::reactor::registration::epoll_ctl(
                             descriptor,

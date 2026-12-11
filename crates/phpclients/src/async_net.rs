@@ -451,6 +451,13 @@ fn on(call: &Call) {
     };
     set_property(call, 2, slot.name());
     replace(object, slot, callable);
+    // Reacquire the connection after the old callback's destructor ran.
+    if matches!(slot, Slot::BufferFull | Slot::BufferEmpty)
+        && let Some(conn) = object.data().conn()
+        && conn.is_stream()
+    {
+        conn.cli().get().listen_buffer(slot == Slot::BufferFull);
+    }
     call.set_bool(true);
 }
 

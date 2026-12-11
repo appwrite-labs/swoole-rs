@@ -14,7 +14,7 @@ runtime. The original `swoole_thread/server` PHPTs also exercise this overlap.
 The process-pool fixture calls corebase's `swoole_system_random` directly, with
 the original range and draw timing; its C++ export is gone.
 
-Pin `e0d606594e13cecd7790baafc5f1e1ead816b77c`.
+Pin `16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c`.
 
 The socket fixtures borrow `corebase::buffer::string::StringBuffer` directly; client
 certificate buffers use `OwnedString`. Packet ownership transfer still uses

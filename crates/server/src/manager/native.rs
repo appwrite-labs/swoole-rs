@@ -124,7 +124,7 @@ fn main(serv: view::Server<'_>) {
         swoole_rs_corebase::timer::swoole_timer_free();
     }
     swoole_rs_corebase::reactor::swoole_event_free();
-    _ = signal_upstream::set(libc::SIGHUP, Handler::NONE, false);
+    _ = signal_upstream::set(libc::SIGHUP, Handler::IGNORE, false);
     for signo in [libc::SIGCHLD, libc::SIGTERM, libc::SIGIO] {
         _ = signal_upstream::set(signo, Handler::new(signal_handler), false);
     }

@@ -20,7 +20,7 @@ use swoole_rs_clients::{
 use swoole_rs_corebase::buffer::string::find_delimiter;
 use swoole_rs_corebase::constants::SocketType;
 use swoole_rs_corebase::net_types::SocketAddress;
-use swoole_rs_corebase::reactor::{Socket as Net, SocketFields};
+use swoole_rs_corebase::reactor::{IdleSocket, Socket as Net, SocketFields};
 use swoole_rs_corebase::{CCast, CellExt};
 use swoole_rs_phpruntime::Report;
 use swoole_rs_phpstubs::client;
@@ -66,7 +66,9 @@ pub(crate) struct Conn {
     /// [`release`] ran: the last holder's drop destroys the client.
     released: Cell<bool>,
     key: Vec<u8>,
-    keep: bool,
+    keep: Cell<bool>,
+    shared: bool,
+    needs_callback: bool,
     reuse_count: u32,
     /// `cli->buffer`: taken for the length of a framed `recv`.
     frame: Cell<Frame>,
@@ -86,7 +88,9 @@ impl Conn {
             owner,
             released: Cell::new(false),
             key: Vec::new(),
-            keep: false,
+            keep: Cell::new(false),
+            shared: false,
+            needs_callback: false,
             reuse_count: 0,
             frame: Cell::default(),
             ssl_wait: Cell::new(false),
@@ -122,9 +126,11 @@ impl Conn {
 
     /// `cli->socket->check_liveness()` of a client that has a socket.
     fn alive(&self) -> bool {
-        self.cli()
-            .net()
-            .is_some_and(swoole_rs_corebase::tls::upstream::check_liveness)
+        self.cli().net().is_some_and(|net| {
+            // A quiet descriptor can still have a partially consumed TLS record.
+            !swoole_rs_corebase::tls::Ssl::of(net).is_some_and(|ssl| ssl.get().has_pending())
+                && swoole_rs_corebase::tls::upstream::check_liveness(net)
+        })
     }
 
     pub(crate) fn fd(&self) -> c_int {
@@ -150,9 +156,8 @@ impl Conn {
 impl Drop for Conn {
     /// A released connection's last holder destroys the client; the handler
     /// or event that dropped it raises a bailout as its last step. A connection
-    /// dropped unreleased (its object freed without `close()`, or pooled at thread
-    /// exit) keeps its client, as upstream deletes neither; so does a destroy that
-    /// bailed out.
+    /// dropped unreleased (its object freed without `close()`) keeps its client,
+    /// as does a destroy that bailed out. Pooled clients are released at shutdown.
     fn drop(&mut self) {
         if !self.released.get() {
             return self.owner.keep();
@@ -279,13 +284,144 @@ static EXCEPTION: Class = Class::new();
 thread_local! {
     /// The persistent connections (`long_connections`), keyed by server id: a
     /// thread's own, as its connections' sockets belong to its reactor.
+    static POOL_PID: Cell<c_int> = const { Cell::new(0) };
     static POOL: Cell<Option<Pool<Box<Conn>>>> = const { Cell::new(None) };
 }
 
 /// `f` with this thread's pool, which is taken out meanwhile (`f` only
 /// pushes, takes or removes).
 fn long_connections<R>(f: impl FnOnce(&mut Option<Pool<Box<Conn>>>) -> R) -> R {
+    let pid = swoole_rs_corebase::sys::getpid();
+    if POOL_PID.replace(pid) != pid {
+        clear_local_clients();
+    }
     POOL.with(|cell| cell.with_taken(f))
+}
+
+/// Native framing survives checkout. The PHP callable and private pointers
+/// belong to the old request and must never be sent to the next VM.
+struct IdleClient {
+    socket: IdleSocket,
+    reuse: u32,
+    needs_callback: bool,
+    length: bool,
+    eof: bool,
+    split: bool,
+    delimiter: [u8; 8],
+    delimiter_len: u8,
+    kind: u8,
+    size: u8,
+    offset: u16,
+    body: u16,
+    max: u32,
+    measure: Option<swoole_rs_clients::protocol::GetPackageLength>,
+    header: Option<swoole_rs_clients::protocol::GetPackageLengthSize>,
+}
+
+impl IdleClient {
+    fn park(conn: &Conn, socket: IdleSocket, needs_callback: bool) -> Self {
+        let record = conn.cli().get().record();
+        let p = record.protocol;
+        Self {
+            socket,
+            reuse: conn.reuse_count,
+            needs_callback,
+            length: record.open_length_check,
+            eof: record.open_eof_check,
+            split: p.split_by_eof,
+            delimiter: p.package_eof,
+            delimiter_len: p.package_eof_len,
+            kind: p.package_length_type,
+            size: p.package_length_size,
+            offset: p.package_length_offset,
+            body: p.package_body_offset,
+            max: p.package_max_length,
+            measure: p.get_package_length,
+            header: p.get_package_length_size,
+        }
+    }
+
+    fn restore(self, conn: &mut Conn) -> bool {
+        if !conn
+            .cli()
+            .net()
+            .is_some_and(|net| net.edit(|record| record.resume_idle(self.socket)))
+        {
+            return false;
+        }
+        conn.reuse_count = self.reuse.wrapping_add(1);
+        conn.needs_callback = self.needs_callback;
+        conn.cli().get().edit_record(|record| {
+            record.open_length_check = self.length;
+            record.open_eof_check = self.eof;
+            record.protocol = Protocol {
+                split_by_eof: self.split,
+                package_eof: self.delimiter,
+                package_eof_len: self.delimiter_len,
+                package_length_type: self.kind,
+                package_length_size: self.size,
+                package_length_offset: self.offset,
+                package_body_offset: self.body,
+                package_max_length: self.max,
+                get_package_length: self.measure,
+                get_package_length_size: self.header,
+                ..Protocol::EMPTY
+            };
+        });
+        true
+    }
+}
+
+struct SharedPool {
+    idle: Pool<IdleClient>,
+    count: usize,
+    limit: usize,
+}
+
+fn shared_pool<R>(f: impl FnOnce(&mut SharedPool) -> R) -> Option<R> {
+    use std::sync::{Mutex, OnceLock};
+    static SHARED: OnceLock<(c_int, Mutex<Option<SharedPool>>)> = OnceLock::new();
+    let pid = swoole_rs_corebase::sys::getpid();
+    let (owner, pool) = SHARED.get_or_init(|| (pid, Mutex::new(None)));
+    // Never borrow the parent's connections or wait on a mutex inherited across fork.
+    if *owner != pid {
+        if let Ok(mut inherited) = pool.try_lock() {
+            *inherited = None;
+        }
+        return None;
+    }
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        let descriptors = swoole_rs_corebase::swr_v1_core_max_sockets(4096);
+        *guard = Some(SharedPool {
+            idle: Pool::create()?,
+            count: 0,
+            limit: usize::try_from(descriptors).unwrap_or(4096) / 4,
+        });
+    }
+    guard.as_mut().map(f)
+}
+
+impl SharedPool {
+    fn take(&mut self, key: &[u8]) -> Option<IdleClient> {
+        let entry = self.idle.take(key)?;
+        self.count -= 1;
+        self.idle.remove_empty(key);
+        Some(entry)
+    }
+
+    fn put(&mut self, key: &[u8], client: IdleClient) {
+        if self.count < self.limit && self.idle.push(key, client).is_ok() {
+            self.count += 1;
+        }
+    }
+}
+
+/// Close request-local connections before the thread's PHP state is torn down.
+pub extern "C" fn clear_local_clients() {
+    drop(POOL.take());
 }
 
 method_table! {
@@ -327,6 +463,11 @@ pub fn client() -> &'static Class {
 /// # Errors
 /// A registration bailed out.
 pub fn php_swoole_client_minit(minit: &Minit) -> Result<(), Bailout> {
+    extern "C" fn after_fork(_: *mut std::ffi::c_void) {
+        clear_local_clients();
+        shared_pool(|_| ());
+    }
+    swoole_rs_corebase::swoole_add_hook(swoole_rs_corebase::HookType::AFTER_FORK, after_fork, 1);
     let methods = if built_with(Switch::Sockets) {
         METHODS.table()
     } else {
@@ -458,7 +599,7 @@ pub(crate) fn release(object: Obj, conn: Rc<Conn>) -> Result<(), Bailout> {
     if conn.released.get() {
         return Ok(());
     }
-    if conn.keep {
+    if conn.keep.get() {
         long_connections(|pool| pool.as_mut().map(|pool| pool.remove_empty(&conn.key)));
     }
     let data = object.data();
@@ -544,7 +685,7 @@ pub(crate) fn settings(object: Obj<'_>) -> Option<Owned> {
 }
 
 /// `php_swoole_client_new`: a pooled or new connection for `host:port`.
-fn connection(object: Obj, host: &[u8], port: i64) -> Option<Rc<Conn>> {
+fn connection(object: Obj, host: &[u8], port: i64, flags: Option<i64>) -> Option<Rc<Conn>> {
     let kind = type_property(object, false)?;
     let int_port = port.c_cast::<i32>();
     if socket_type(kind).is_some_and(SocketType::is_tcp) && !valid_port(int_port, false) {
@@ -554,32 +695,43 @@ fn connection(object: Obj, host: &[u8], port: i64) -> Option<Rc<Conn>> {
     }
     let id_value = object.property(c"id");
     let id = id_value.str().map(ZStr::bytes);
-    let key = match id {
-        Some(id) if !id.is_empty() => id.to_vec(),
-        _ => {
-            let host = host.split(|&b| b == 0).next().unwrap_or_default();
-            let mut key = host.to_vec();
-            key.extend_from_slice(format!(":{int_port}").as_bytes());
-            key
-        }
-    };
+    let shared = built_with(Switch::Thread)
+        && swoole_rs_phpswoole::globals().cli.get()
+        && kind & (FLAG_KEEP | SOCK_SSL) == FLAG_KEEP
+        && flags == Some(0)
+        && socket_type(kind).is_some_and(SocketType::is_tcp)
+        && id.is_some_and(|id| !id.is_empty())
+        && shared_pool(|_| ()).is_some();
+    let keep = kind & FLAG_KEEP != 0 && flags.is_some();
+    let mut key = Vec::new();
+    if keep {
+        key.push(u8::from(kind & SOCK_SSL != 0));
+        key.extend_from_slice(&swoole_rs_corebase::sys::getpid().to_ne_bytes());
+        key.extend_from_slice(&type_code(kind).to_ne_bytes());
+        key.extend_from_slice(&int_port.to_ne_bytes());
+        key.push(u8::from(
+            flags == Some(1) && socket_type(kind).is_some_and(SocketType::is_dgram),
+        ));
+        key.extend_from_slice(&host.len().to_ne_bytes());
+        key.extend_from_slice(host);
+        key.extend_from_slice(id.unwrap_or_default());
+    }
     let mut conn = None;
-    if kind & FLAG_KEEP != 0 {
-        let taken = long_connections(|pool| pool.as_mut().and_then(|pool| pool.take(&key)));
-        if let Some(mut pooled) = taken {
-            if pooled.alive() {
-                pooled.reuse_count += 1;
-                object
-                    .props()
-                    .long(c"reuseCount", i64::from(pooled.reuse_count));
+    if keep && !shared {
+        while let Some(mut pooled) =
+            long_connections(|pool| pool.as_mut().and_then(|pool| pool.take(&key)))
+        {
+            pooled.released.set(false);
+            if IdleSocket::quiet(pooled.fd()) && pooled.alive() {
+                pooled.reuse_count = pooled.reuse_count.wrapping_add(1);
                 conn = Some(pooled);
-            } else {
-                bailed(pooled.cli().run(state::close))?;
-                bailed(release(object, Rc::new(*pooled)))?;
+                break;
             }
+            bailed(pooled.cli().run(state::close))?;
+            bailed(release(object, Rc::new(*pooled)))?;
         }
     }
-    let mut connection = if let Some(conn) = conn {
+    let connection = if let Some(conn) = conn {
         *conn
     } else {
         let cli = match native::create(type_code(kind), false) {
@@ -591,14 +743,20 @@ fn connection(object: Obj, host: &[u8], port: i64) -> Option<Rc<Conn>> {
             }
         };
         let mut fresh = Conn::new(cli);
+        fresh.shared = shared;
+        if shared {
+            while let Some(idle) = shared_pool(|pool| pool.take(&key)).flatten() {
+                if idle.restore(&mut fresh) {
+                    break;
+                }
+            }
+        }
         fresh.key = key;
         fresh
     };
     object.props().long(c"sock", i64::from(connection.fd()));
-    if kind & FLAG_KEEP != 0 {
-        connection.keep = true;
-    }
-    if kind & SOCK_SSL != 0 {
+    connection.keep.set(keep);
+    if kind & SOCK_SSL != 0 && connection.reuse_count == 0 {
         // The synchronous client factory requests TLS here and returns the client regardless of the result.
         let _context = connection.cli().handle().enable_ssl();
     }
@@ -700,31 +858,35 @@ fn connect(call: &Call) {
         );
         return call.set_bool(false);
     }
-    let Some(conn) = connection(object, host, port) else {
+    object.props().bool(c"reuse", false);
+    object.props().long(c"reuseCount", 0);
+    let Some(conn) = connection(object, host, port, Some(flags)) else {
         return call.set_bool(false);
     };
     this(call).set_conn(Some(conn.clone()));
-    if conn.keep && conn.flag(state::Flag::Active) {
-        object.props().bool(c"reuse", true);
-        return call.set_bool(true);
-    } else if conn.flag(state::Flag::Active) {
-        warn(
-            ErrorKind::Fatal,
-            "connection to the server has already been established",
-        );
+    let reused = conn.reuse_count != 0;
+    let options = settings(object);
+    let options = options.as_ref().and_then(|value| value.array());
+    let valid = if reused && conn.needs_callback {
+        crate::settings::rebind_length(conn.cli(), options)
+    } else if !reused && let Some(options) = options {
+        set_last_error(0);
+        crate::settings::apply(conn.cli(), options)
+    } else {
+        Some(true)
+    };
+    if valid != Some(true) || conn.released.get() {
+        set_err_code(object, last_error());
+        bailed(release(object, conn));
         return call.set_bool(false);
     }
-    if let Some(zset) = settings(object)
-        && let Some(zset) = zset.array()
-    {
-        set_last_error(0);
-        let Some(applied) = crate::settings::apply(conn.cli(), zset) else {
-            return call.set_bool(false);
-        };
-        if !applied {
-            set_err_code(object, last_error());
-            return call.set_bool(false);
-        }
+    if reused {
+        conn.set_flag(state::Flag::Active, true);
+        object
+            .props()
+            .long(c"reuseCount", i64::from(conn.reuse_count));
+        object.props().bool(c"reuse", true);
+        return call.set_bool(true);
     }
     let host_text = native::c_text(host);
     let connect = |h| {
@@ -778,11 +940,16 @@ fn send(call: &Call) {
         return call.set_bool(false);
     };
     set_last_error(0);
+    let before = conn.cli().net().map(|s| s.read(|r| r.traffic().sent));
     let Some(sent) = bailed(io(conn.cli(), |h| {
         state::send(h, data, flags.c_cast::<c_int>())
     })) else {
         return call.set_bool(false);
     };
+    if sent != Some(data.len()) && before != conn.cli().net().map(|s| s.read(|r| r.traffic().sent))
+    {
+        conn.keep.set(false);
+    }
     let Some(sent) = sent else {
         let error = errno();
         let message = format!("failed to send({}) {} bytes", conn.fd(), data.len());
@@ -807,7 +974,7 @@ fn sendto(call: &Call) {
     }
     let object = Obj::this(call);
     if !this(call).has_conn() {
-        let Some(conn) = connection(object, host, port) else {
+        let Some(conn) = connection(object, host, port, None) else {
             return call.set_bool(false);
         };
         conn.set_flag(state::Flag::Active, true);
@@ -866,11 +1033,15 @@ fn sendfile(call: &Call) {
     }
     set_last_error(0);
     let file = native::c_text(file);
+    let before = conn.cli().net().map(|s| s.read(|r| r.traffic().sent));
     let send = |h| state::sendfile(h, &file, offset, length.c_cast::<usize>());
     let Some(sent) = bailed(io(conn.cli(), send)) else {
         return call.set_bool(false);
     };
     if !sent {
+        if before != conn.cli().net().map(|s| s.read(|r| r.traffic().sent)) {
+            conn.keep.set(false);
+        }
         set_last_error(errno());
         let error = last_error();
         let message = format!("sendfile() failed. Error: {} [{error}]", strerror(error));
@@ -902,12 +1073,17 @@ fn receive(cli: Cli<'_>, buffer: &mut [u8], flags: i64) -> Result<i64, Bailout> 
 /// [`receive`] of at most `length` bytes into `buffer`'s room, counting what it
 /// wrote there.
 fn receive_into(conn: &Conn, buffer: &mut ZBuf, length: usize, flags: i64) -> Result<i64, Bailout> {
-    buffer.fill_within(length, |out| {
+    let before = conn.cli().net().map(|s| s.read(|r| r.traffic().received));
+    let read = buffer.fill_within(length, |out| {
         io(conn.cli(), |h| {
             state::recv_spare(h, out, flags.c_cast::<c_int>())
                 .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX))
         })
-    })
+    })?;
+    if read < 0 && before != conn.cli().net().map(|s| s.read(|r| r.traffic().received)) {
+        conn.keep.set(false);
+    }
+    Ok(read)
 }
 
 /// `recv()` failed (`error`): warn, errCode and false.
@@ -943,6 +1119,9 @@ fn recv_eof(call: &Call, conn: &Conn, frame: &mut Frame, framing: &Protocol) {
             };
             if read < 0 {
                 let error = errno();
+                if length > 0 {
+                    conn.keep.set(false);
+                }
                 frame.buffer.clear();
                 return recv_failed(call, error);
             } else if read == 0 {
@@ -990,31 +1169,37 @@ fn recv_length(
     if frame.size == 0 {
         frame.size = BUFFER_SIZE_STD;
     }
-    frame.buffer.clear();
+    let mut buffered_first = !frame.buffer.is_empty();
     let header =
         usize::from(framing.package_length_offset) + usize::from(framing.package_length_size);
     let length = loop {
         let have = frame.buffer.len();
-        let want = header.saturating_sub(have);
-        frame.buffer.resize(have + want, 0);
-        let target = frame.buffer.get_mut(have..).unwrap_or_default();
-        let read = receive(conn.cli(), target, 0);
-        let Some(read) = bailed(read) else {
-            call.set_bool(false);
-            return None;
-        };
-        if read <= 0 {
-            frame.buffer.clear();
-            if read < 0 {
-                recv_failed(call, errno());
-            } else {
-                call.set_empty_string();
+        if !buffered_first {
+            let want = header.saturating_sub(have);
+            frame.buffer.resize(have + want, 0);
+            let target = frame.buffer.get_mut(have..).unwrap_or_default();
+            let read = receive(conn.cli(), target, 0);
+            let Some(read) = bailed(read) else {
+                call.set_bool(false);
+                return None;
+            };
+            if read <= 0 {
+                if have > 0 {
+                    conn.keep.set(false);
+                }
+                frame.buffer.clear();
+                if read < 0 {
+                    recv_failed(call, errno());
+                } else {
+                    call.set_empty_string();
+                }
+                return None;
             }
-            return None;
+            frame
+                .buffer
+                .truncate(have + usize::try_from(read).unwrap_or(0));
         }
-        frame
-            .buffer
-            .truncate(have + usize::try_from(read).unwrap_or(0));
+        buffered_first = false;
         let Some(measured) = bailed(conn.cli().run(|h| {
             state::package_length(h, &frame.buffer).map_or(-1, usize::cast_signed) as i64
         })) else {
@@ -1042,10 +1227,7 @@ fn recv_length(
         native::package_too_big(length.c_cast::<c_int>());
         call.set_empty_string();
         return None;
-    } else if length == have {
-        call.set_zstring(ZString::new(&frame.buffer));
-        return None;
-    } else if length < have {
+    } else if length <= have {
         let end = usize::try_from(length).unwrap_or(0);
         call.set_zstring(ZString::new(frame.buffer.get(..end).unwrap_or_default()));
         frame.buffer.drain(..end);
@@ -1061,11 +1243,16 @@ fn recv_length(
         call.set_bool(false);
         return None;
     };
+    frame.buffer.clear();
     if read > 0 {
         read += have;
         if read != length {
-            read = 0;
+            conn.keep.set(false);
+            call.set_bool(false);
+            return None;
         }
+    } else {
+        conn.keep.set(false);
     }
     Some((package, read))
 }
@@ -1115,6 +1302,14 @@ fn recv(call: &Call) {
         let Some(read) = bailed(receive_into(&conn, &mut package, size, flags)) else {
             return call.set_bool(false);
         };
+        if read > 0
+            && read < length
+            && flags & i64::from(libc::MSG_WAITALL) != 0
+            && conn.is_stream()
+        {
+            conn.keep.set(false);
+            return call.set_bool(false);
+        }
         (package, read)
     };
     if read <= 0 {
@@ -1189,7 +1384,7 @@ fn get_socket(call: &Call) {
     let Some(conn) = connected(call) else {
         return call.set_bool(false);
     };
-    if conn.keep {
+    if conn.keep.get() {
         warn(
             ErrorKind::Fatal,
             "the 'getSocket' method can't be used on persistent connection",
@@ -1222,9 +1417,19 @@ fn close(call: &Call) {
     // re-entered PHP holds (the object and this call hold two), returns to the pool.
     if force
         || Rc::strong_count(&conn) > 2
-        || !conn.keep
+        || !conn.keep.get()
+        || matches!(
+            swoole_rs_phpswoole::globals().req_status.get(),
+            swoole_rs_phpswoole::ReqStatus::RshutdownBegin
+                | swoole_rs_phpswoole::ReqStatus::RshutdownEnd
+        )
+        || conn.has_ssl() != (conn.key.first() == Some(&1))
         || conn.flag(state::Flag::ShutdownRead)
         || conn.flag(state::Flag::ShutdownWrite)
+        || !conn.flag(state::Flag::Active)
+        || conn.flag(state::Flag::AsyncConnect)
+        || conn.frame.with_taken(|frame| !frame.buffer.is_empty())
+        || !IdleSocket::quiet(conn.fd())
         || !conn.alive()
     {
         let Some(closed) = bailed(conn.cli().run(state::close)) else {
@@ -1233,9 +1438,23 @@ fn close(call: &Call) {
         bailed(release(object, conn));
         return call.set_bool(closed);
     }
-    // The pool takes the connection from the object, its only other holder.
+    // Detach before dropping the old PHP callback. Its destructor may reconnect.
     this(call).set_conn(None);
-    let pushed = Rc::try_unwrap(conn).ok().and_then(|conn| {
+    conn.released.set(true);
+    let owner = conn.cli().get().replace_length_owner(None);
+    let needs_callback = owner.is_some();
+    if bailed(native::free_owner(owner)).is_none() {
+        return call.set_bool(false);
+    }
+    if conn.shared {
+        if let Some(net) = conn.cli().net() {
+            let idle = IdleClient::park(&conn, net.edit(SocketFields::park_idle), needs_callback);
+            shared_pool(|pool| pool.put(&conn.key, idle));
+        }
+        return call.set_bool(true);
+    }
+    let pushed = Rc::try_unwrap(conn).ok().and_then(|mut conn| {
+        conn.needs_callback = needs_callback;
         let key = conn.key.clone();
         long_connections(|pool| {
             if pool.is_none() {
@@ -1293,7 +1512,15 @@ fn enable_ssl_method(call: &Call) {
     if !enable_ssl(call, &conn) {
         return call.set_bool(false);
     }
-    call.set_bool(bailed(conn.cli().run(state::ssl_handshake)) == Some(true));
+    let Some(ready) = bailed(conn.cli().run(state::ssl_handshake)) else {
+        return call.set_bool(false);
+    };
+    if !ready {
+        let object = Obj::this(call);
+        set_err_code(object, last_error());
+        bailed(release(object, conn));
+    }
+    call.set_bool(ready);
 }
 
 /// `getPeerCert(): string|false`.

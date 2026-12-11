@@ -14,11 +14,11 @@ Co\run(static function () {
     }
     Co::join($jobs);
 
-    // Hold the reactor on this thread until the retiring worker posts its notice.
+    // The pool must join the retiree even while this reactor is busy.
     $deadline = hrtime(true) + 4_000_000_000;
-    while (Co::stats()['aio_pending_release_worker_num'] === 0) {
+    while (($stats = Co::stats())['aio_released_worker_num'] === 0 || $stats['aio_pending_release_worker_num'] !== 0) {
         if (hrtime(true) >= $deadline) {
-            throw new RuntimeException('worker did not request retirement');
+            throw new RuntimeException('pool did not finish retirement');
         }
         usleep(1000);
     }

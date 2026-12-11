@@ -21,8 +21,6 @@ pub struct PoolHooks {
     pub execute: extern "C" fn(event: usize),
     /// Releases a queued task without running its handler during shutdown.
     pub discard: extern "C" fn(event: usize),
-    /// Whether the main thread was sent a notice to join idle worker `key`.
-    pub retire: extern "C" fn(key: usize) -> bool,
     /// Thread creation failed (upstream's `std::system_error` notice).
     pub spawn_failed: extern "C" fn(),
 }
@@ -72,6 +70,7 @@ fn idle_timeout(idle: f64) -> Duration {
 struct State {
     running: bool,
     queue: VecDeque<(usize, Instant)>,
+    retired: Option<JoinHandle<()>>,
 }
 
 /// Lifetime counters for the process-wide asynchronous worker pool.
@@ -113,6 +112,7 @@ impl Pool {
             state: Mutex::new(State {
                 running: false,
                 queue: VecDeque::new(),
+                retired: None,
             }),
             ready: Condvar::new(),
             waiting: AtomicUsize::new(0),
@@ -128,6 +128,7 @@ impl Pool {
     }
 
     fn start_with(&'static self, mut spawn: impl FnMut(&'static Self) -> bool) -> bool {
+        lock(&self.threads).activity = PoolActivity::default();
         lock(&self.state).running = true;
         self.task_id.store(0, Ordering::Relaxed);
         for _ in 0..self.config.core {
@@ -140,18 +141,21 @@ impl Pool {
     }
 
     fn shutdown(&self) {
-        let pending = {
+        let (pending, retired) = {
             let mut state = lock(&self.state);
             if !state.running {
                 return;
             }
             state.running = false;
-            std::mem::take(&mut state.queue)
+            (std::mem::take(&mut state.queue), state.retired.take())
         };
         for (event, _) in pending {
             (self.hooks.discard)(event);
         }
         self.ready.notify_all();
+        if let Some(thread) = retired {
+            drop(thread.join());
+        }
         let threads = std::mem::take(&mut lock(&self.threads).handles);
         // Workers never unwind: a panicking native hook aborts at the FFI edge.
         for (_, thread) in threads {
@@ -247,7 +251,9 @@ impl Pool {
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
                 break;
             }
-            let pending = |state: &mut State| state.queue.is_empty() && state.running;
+            let pending = |state: &mut State| {
+                state.retired.is_none() && state.queue.is_empty() && state.running
+            };
             let timeout = if core || self.config.idle <= 0.0 {
                 state = self
                     .ready
@@ -263,36 +269,28 @@ impl Pool {
                 result.timed_out()
             };
             self.waiting.fetch_sub(1, Ordering::SeqCst);
-            let event = state.queue.pop_front();
-            drop(state);
-            if let Some((event, _)) = event {
-                (self.hooks.execute)(event);
-            } else if timeout
-                && self
-                    .closing
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                if (self.hooks.retire)(key) {
+            // One worker hands off its own handle, another joins it outside the
+            // queue lock. Reactor callbacks never participate in retirement.
+            if let Some(thread) = state.retired.take() {
+                drop(state);
+                drop(thread.join());
+                lock(&self.threads).activity.released += 1;
+                self.closing.store(0, Ordering::Release);
+            } else if timeout && state.running && self.closing.load(Ordering::Acquire) == 0 {
+                state.retired = lock(&self.threads).handles.remove(&key);
+                if state.retired.is_some() {
+                    self.closing.store(1, Ordering::Release);
+                    drop(state);
+                    self.ready.notify_one();
                     break;
                 }
-                self.closing.store(0, Ordering::Release);
+            } else if let Some((event, _)) = state.queue.pop_front() {
+                drop(state);
+                (self.hooks.execute)(event);
             }
             self.waiting.fetch_add(1, Ordering::SeqCst);
         }
         (self.hooks.thread_clean)();
-    }
-
-    /// Joins a retired worker; false if it is not (or no longer) registered.
-    pub fn join(&self, key: usize) -> bool {
-        let mut threads = lock(&self.threads);
-        let thread = threads.handles.remove(&key);
-        threads.activity.released += usize::from(thread.is_some());
-        drop(threads);
-        let Some(thread) = thread else { return false };
-        let joined = thread.join().is_ok();
-        self.closing.store(0, Ordering::Release);
-        joined
     }
 }
 
@@ -502,7 +500,6 @@ mod tests {
 
     static EXECUTED: AtomicUsize = AtomicUsize::new(0);
     static SLOW: AtomicBool = AtomicBool::new(true);
-    static RETIRED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn nothing() {}
     extern "C" fn discard_test(_event: usize) {}
@@ -512,16 +509,11 @@ mod tests {
         }
         EXECUTED.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn retire(key: usize) -> bool {
-        lock(&RETIRED).push(key);
-        true
-    }
     pub(super) const HOOKS: PoolHooks = PoolHooks {
         thread_init: nothing,
         thread_clean: nothing,
         execute,
         discard: discard_test,
-        retire,
         spawn_failed: nothing,
     };
 
@@ -581,17 +573,11 @@ mod tests {
             "a backlog grows the pool to its cap"
         );
         until(|| EXECUTED.load(Ordering::SeqCst) == 40);
-        // The main thread joins each worker whose retirement notice arrives.
         until(|| {
-            let retired = std::mem::take(&mut *lock(&RETIRED));
-            for key in retired {
-                assert_eq!(pool.pending_release_worker_num(), 1);
-                assert!(pool.join(key), "a retired worker is registered");
-            }
             pool.worker_num() == 1
+                && pool.pending_release_worker_num() == 0
+                && pool.activity().released == 3
         });
-        assert_eq!(pool.pending_release_worker_num(), 0);
-        assert!(!pool.join(usize::MAX), "unknown workers are reported");
         let activity = pool.activity();
         assert_eq!(activity.created, 4);
         assert_eq!(activity.peak, 4);
@@ -616,8 +602,8 @@ mod tests {
         assert_eq!(pool.worker_num(), 1, "the original core size is kept");
         assert_eq!(
             pool.activity().created,
-            5,
-            "restart creates a new core worker"
+            1,
+            "the restarted pool counts only its own workers"
         );
         pool.dispatch(99);
         until(|| EXECUTED.load(Ordering::SeqCst) == 41);
@@ -712,10 +698,6 @@ mod tests {
     extern "C" fn ran(_event: usize) {
         RAN.fetch_add(1, Ordering::SeqCst);
     }
-    extern "C" fn kept(_key: usize) -> bool {
-        false
-    }
-
     /// core-tests/src/os/async.cpp `TEST(async, thread_starts_with_signals_blocked)`, each
     /// case in a new thread rather than a forked child (the mask and the flag are per
     /// thread), over a pool of its own, as the child's process had. The `thread_init` hook
@@ -744,7 +726,6 @@ mod tests {
                 OBSERVED.store(0, Ordering::SeqCst);
                 let hooks = PoolHooks {
                     thread_init: observe,
-                    retire: kept,
                     execute: ran,
                     ..HOOKS
                 };

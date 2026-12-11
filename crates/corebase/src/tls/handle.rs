@@ -545,6 +545,15 @@ impl<'a> Ssl<'a> {
         SSL_version(self)
     }
 
+    /// OpenSSL holds unread bytes, including unprocessed read-ahead records.
+    #[must_use]
+    pub fn has_pending(self) -> bool {
+        unsafe extern "C" {
+            safe fn SSL_has_pending(ssl: NonNull<SSL>) -> c_int;
+        }
+        SSL_has_pending(self.0) != 0
+    }
+
     /// `SSL_pending`: the decrypted bytes buffered to read.
     #[must_use]
     pub fn pending(self) -> c_int {

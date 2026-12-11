@@ -111,7 +111,7 @@ fn lifecycle_step(serv: crate::view::Server<'_>, step: crate::hybrid::Step) -> b
                 swoole_rs_corebase::timer::thread_timer_reinit(false);
             }
         }
-        Step::Ignore(signo) => _ = signal_upstream::set(signo, Handler::NONE, false),
+        Step::Ignore(signo) => _ = signal_upstream::set(signo, Handler::IGNORE, false),
         Step::Handle(signo) => {
             let handler = Handler::new(crate::server_methods::master_signal_handler);
             _ = signal_upstream::set(signo, handler, false);

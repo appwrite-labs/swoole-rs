@@ -9,8 +9,6 @@ pub mod native;
 /// `signal_init`'s handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignalHandler {
-    /// No handler.
-    None,
     /// `SIG_IGN`.
     Ignore,
     /// The worker's own.
@@ -32,15 +30,15 @@ pub(crate) fn sigrtmin() -> Option<c_int> {
 }
 
 /// `Server::worker_signal_init`'s signals in upstream's order, each with its handler;
-/// `sigpipe` is SIGPIPE's (event workers ignore it, task workers leave it). SIGRTMIN
+/// Event and task workers ignore the same four signals. SIGRTMIN
 /// comes last, where there is one.
-pub(crate) fn signals(sigpipe: SignalHandler) -> impl Iterator<Item = (c_int, SignalHandler)> {
+pub(crate) fn signals() -> impl Iterator<Item = (c_int, SignalHandler)> {
     let rtmin = sigrtmin().map(|signo| (signo, SignalHandler::Own));
     [
-        (libc::SIGHUP, SignalHandler::None),
-        (libc::SIGPIPE, sigpipe),
-        (libc::SIGUSR1, SignalHandler::None),
-        (libc::SIGUSR2, SignalHandler::None),
+        (libc::SIGHUP, SignalHandler::Ignore),
+        (libc::SIGPIPE, SignalHandler::Ignore),
+        (libc::SIGUSR1, SignalHandler::Ignore),
+        (libc::SIGUSR2, SignalHandler::Ignore),
         (libc::SIGTERM, SignalHandler::Own),
         (libc::SIGWINCH, SignalHandler::Own),
     ]
@@ -106,20 +104,16 @@ mod tests {
     fn signals_install_in_upstream_order() {
         let rtmin = sigrtmin().map(|signo| (signo, SignalHandler::Own));
         let expected = [
-            (libc::SIGHUP, SignalHandler::None),
+            (libc::SIGHUP, SignalHandler::Ignore),
             (libc::SIGPIPE, SignalHandler::Ignore),
-            (libc::SIGUSR1, SignalHandler::None),
-            (libc::SIGUSR2, SignalHandler::None),
+            (libc::SIGUSR1, SignalHandler::Ignore),
+            (libc::SIGUSR2, SignalHandler::Ignore),
             (libc::SIGTERM, SignalHandler::Own),
             (libc::SIGWINCH, SignalHandler::Own),
         ];
         assert_eq!(
-            signals(SignalHandler::Ignore).collect::<Vec<_>>(),
+            signals().collect::<Vec<_>>(),
             expected.into_iter().chain(rtmin).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            signals(SignalHandler::None).nth(1),
-            Some((libc::SIGPIPE, SignalHandler::None))
         );
     }
 

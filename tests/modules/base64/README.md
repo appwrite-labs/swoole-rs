@@ -1,7 +1,7 @@
 # Base64 tests
 
 ABI: [`docs/core-abi-v1.md`](../../../docs/core-abi-v1.md). Upstream pin:
-`e0d606594e13cecd7790baafc5f1e1ead816b77c` (Swoole v6.3.0).
+`16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c` (Swoole v6.3.1).
 
 `crates/base64` replaces both low-level algorithms with allocation-free Rust.
 The overlay deletes `src/core/base64.cc` and `include/swoole_base64.h`: no
@@ -52,8 +52,7 @@ pairs (empty, binary/NUL, padding boundaries, up to 8 KiB), 12 HttpProxy
 authorization cases, and 32 WebSocket server handshake responses against Python
 SHA1/Base64, all on loopback ephemeral ports. The extension's SHA-256 must match
 the manifest. Linux builds with native curl hooks need `--php-extension curl`.
-The proxy path keeps its native `%.*s` embedded-NUL truncation and 255-byte
-bound; the checks expect that behavior.
+The proxy path encodes every byte of both fields, including embedded NULs and long values.
 
 Upstream PHPTs for this module run in the merge tier's PHPT gate (the `phpt-*` jobs), which runs every pinned PHPT on upstream and the Cargo build. To attribute a gate regression to this module, see *Attributing a regression* in [corpus/upstream/README.md](../../../corpus/upstream/README.md).
 

@@ -56,7 +56,10 @@ impl Proxy {
 }
 
 fn upstream_auth(user: &[u8], password: &[u8]) -> (Vec<u8>, i32) {
-    let (mut output, mut error) = ([0u8; 512], 0);
+    let (mut output, mut error) = (
+        vec![0u8; (user.len() + password.len() + 1).div_ceil(3) * 4],
+        0,
+    );
     let length = unsafe {
         oracle::auth(
             user.as_ptr(),
@@ -159,7 +162,7 @@ fn ported_proxy_gate_credentials() {
                 assert_eq!(
                     upstream_auth(&user, &password),
                     after.auth(),
-                    "fixed credential buffer/auth/errno differential"
+                    "credential auth/errno differential"
                 );
                 credentials += 1;
             }

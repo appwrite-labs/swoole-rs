@@ -4,7 +4,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use swoole_rs_oracle::socks5::Case;
 use swoole_rs_protocols::{
-    RespRequest, resp_spans, socks_auth, socks_config, socks_connect, socks_negotiate,
+    resp_spans, socks_auth, socks_config, socks_connect, socks_negotiate,
     SocksConfig, SocksSend, socks_strerror, socks_transition,
 };
 use swoole_rs_clients::resp_recv::{Dispatched, Received, RespConnection, recv_packet};
@@ -42,7 +42,6 @@ struct Stream {
     content: Vec<u8>,
     size: usize,
     offset: i64,
-    request: RespRequest,
     log: Vec<u8>,
 }
 
@@ -59,12 +58,8 @@ impl RespConnection for Stream {
         Received::Bytes(count)
     }
 
-    fn view(&mut self) -> (&[u8], usize, &mut RespRequest) {
-        (&self.content, self.size, &mut self.request)
-    }
-
-    fn set_offset(&mut self, offset: i64) {
-        self.offset = offset;
+    fn view(&self) -> (&[u8], usize) {
+        (&self.content, self.size)
     }
 
     fn extend(&mut self, size: usize) -> bool {
@@ -72,15 +67,15 @@ impl RespConnection for Stream {
         true
     }
 
-    fn dispatch(&mut self) -> Dispatched {
+    fn dispatch(&mut self, frame: std::ops::Range<usize>) -> Dispatched {
         self.log
-            .extend_from_slice(format!("P{}:", self.content.len()).as_bytes());
-        self.log.extend_from_slice(&self.content);
+            .extend_from_slice(format!("P{}:", frame.len()).as_bytes());
+        self.log.extend_from_slice(&self.content[frame]);
         Dispatched::Kept
     }
 
-    fn clear(&mut self) {
-        self.content.clear();
+    fn reduce(&mut self, consumed: usize) {
+        self.content.drain(..consumed);
         self.offset = 0;
     }
 }
@@ -102,7 +97,6 @@ pub fn resp_stream(
         content: Vec::new(),
         size: buffer_size,
         offset: 0,
-        request: RespRequest::default(),
         log: Vec::new(),
     };
     for &chunk in chunks {
@@ -121,12 +115,7 @@ pub fn resp_stream(
         if result != 0 {
             break;
         }
-        let r = stream.request;
-        let state = format!(
-            ",{},{}/{},{}/{};",
-            r.state as u8, r.lines_received, r.lines_total, r.bytes_received, r.bytes_total
-        );
-        stream.log.extend_from_slice(state.as_bytes());
+        stream.log.push(b';');
         if drained {
             let buffer = format!("L{}O{}", stream.content.len(), stream.offset);
             stream.log.extend_from_slice(buffer.as_bytes());

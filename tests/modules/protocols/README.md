@@ -20,8 +20,9 @@ callback that can bail out runs beneath a Rust frame.
   reject either field above 250 bytes and ignore both when either is missing.
   Native address-validation failures keep the three-byte CONNECT prefix.
 - RESP numeric fields accept decimal digits with an optional minus and a magnitude up to
-  `INT32_MAX`. Every read reparses the buffered command and waits for a complete bulk
-  payload and its two trailing bytes before dispatch.
+  `INT32_MAX`. Every array item counts, including integers and nulls. The reader
+  validates bulk terminators, dispatches each complete command independently and
+  retains any partial tail for the next read.
 - PHP request decoding shares the bounded Rust RESP cursor. Zend arrays keep
   nulls and integer ordering, even before the first string command.
 - Handler keys use one Rust normalizer for registration, property lookup and
@@ -89,7 +90,7 @@ each C export replaced by the safe function that was its body:
 
 | `native.cc` part | Rust test | Export → function |
 | --- | --- | --- |
-| `receive_states`: every split of eight commands at three package limits against the pinned `redis::recv_packet` | `receive_states` | `swr_v1_resp_recv` over C effects → `recv_packet` over a `RespConnection` |
+| `receive_states`: every split of ten commands at three package limits against the pinned `redis::recv_packet` | `receive_states` | `swr_v1_resp_recv` over C effects → `recv_packet` over a `RespConnection` |
 | `handler_key_trace`: 2432 keys against v6.3’s full-length ASCII case model | `handler_keys` | `swr_v1_resp_handler_key` → `resp_handler_key` |
 | Five values and five integers as each of the seven reply types against the pinned `redis::format` overloads (70) | `reply_formats` | `swr_v1_resp_format` → `resp_format` |
 | Integers, numbers at and past a signed long from errno 0, `EDOM` and `ERANGE`, 1 to 128 arguments, permissive fallthrough and bulk payloads against the pinned `redis::parse`, and `get_number` for malformed numeric delimiters (134) | `parse_replies` | `swr_v1_resp_scan`, `swr_v1_resp_parse_range` → `resp_spans` |
@@ -115,10 +116,9 @@ code calls them; the null-reply assertions went with `handshake_step`'s pointer.
 
 The pinned side of `receive_states` is `crates/oracle`'s `resp_stream::UPSTREAM_TRACE`:
 the unchanged `recv_packet` over the oracle's socket model, which logs each call's
-result, errno (at every package and on return), packages, buffer length and offset,
-and request state; the Rust loop runs over the same model and must log the same
-bytes. It makes the further calls the oracle's driver makes until the stream is
-drained, where the C++ gate made one. `handler_key_trace` also checked a guard byte
+result, errno (at every package and on return), packages, buffer length and offset.
+The Rust loop runs over the same model and must log the same bytes. Both drivers
+run until the stream is drained. `handler_key_trace` also checked a guard byte
 either side of the export's 64-byte output, which went with the export:
 `resp_handler_key` returns owned bytes.
 

@@ -180,6 +180,7 @@ static FAMILIES: swoole_rs_phpswoole::Families = {
             co::php_swoole_coroutine_rshutdown,
             co::php_swoole_coroutine_scheduler_rshutdown,
         ],
+        client_rshutdown: clients::clear_local_clients,
         thread_rshutdown: thread::thread_rshutdown,
         tracer_rshutdown: co::tracer_rshutdown,
         print_backtrace: co::print_coroutine_backtrace,

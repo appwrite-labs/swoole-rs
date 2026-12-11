@@ -8,7 +8,6 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ffi::{CStr, c_char, c_int, c_long};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 /// `backtrace`'s frame count: the one value, the length of the array it fills.
 #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_vendor = "apple"))]
@@ -549,45 +548,29 @@ pub fn swoole_rand(min: c_int, max: c_int) -> c_int {
     }
 }
 
-static DEV_RANDOM: AtomicI32 = AtomicI32::new(-1);
-
-/// `int swoole_system_random(int min, int max)`: four bytes from a cached
-/// `/dev/urandom` descriptor mapped onto `min..=max`; [`swoole_rand`] when it can't
-/// be opened. A short read emits a warning.
+/// Draw a uniform integer without holding a descriptor open in every worker.
+/// As in Swoole 6.3.1, a short system read falls back to the process generator.
 ///
 /// # Errors
-/// Reading the descriptor failed or returned fewer than four bytes.
-///
-/// # Panics
-/// Unless `max > min`, as upstream asserts.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "invalid ranges violate the upstream precondition; I/O failures are recoverable"
-)]
+/// The worker callback retains its fallible signature for compatibility.
+/// System entropy failures are handled here.
 pub fn swoole_system_random(min: c_int, max: c_int) -> std::io::Result<c_int> {
-    assert!(max > min, "swoole_system_random: max > min");
-    let mut fd = DEV_RANDOM.load(Ordering::Relaxed);
-    if fd == -1 {
-        fd = crate::sys::open(c"/dev/urandom", libc::O_RDONLY, 0).unwrap_or(-1);
-        DEV_RANDOM.store(fd, Ordering::Relaxed);
-        if fd < 0 {
-            return Ok(swoole_rand(min, max));
-        }
+    if min >= max {
+        return Ok(min);
     }
     system_random_with(min, max, || {
-        let mut value = [0u8; 4];
-        if let Err(error) = match crate::sys::read(fd, &mut value) {
-            Some(4) => Ok(()),
-            Some(_) => Err(std::io::ErrorKind::UnexpectedEof.into()),
-            None => Err(std::io::Error::last_os_error()),
-        } {
-            crate::log::sys_warning(
-                c"swoole_system_random",
-                format_args!("read() from /dev/urandom failed"),
-            );
-            return Err(error);
+        let mut bytes = [0_u8; 8];
+        if crate::random_bytes(&mut bytes) != bytes.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(u32::from_ne_bytes(value))
+        Ok(u64::from_ne_bytes(bytes))
+    })
+    .or_else(|_| {
+        crate::log::sys_warning(
+            c"swoole_system_random",
+            format_args!("getrandom() failed, fall back to the pseudo random generator"),
+        );
+        Ok(swoole_rand(min, max))
     })
 }
 
@@ -595,13 +578,13 @@ pub fn swoole_system_random(min: c_int, max: c_int) -> std::io::Result<c_int> {
 fn system_random_with(
     min: c_int,
     max: c_int,
-    mut draw: impl FnMut() -> std::io::Result<u32>,
+    mut draw: impl FnMut() -> std::io::Result<u64>,
 ) -> std::io::Result<c_int> {
     let width = (i64::from(max) - i64::from(min) + 1).cast_unsigned();
-    let draws = u64::from(u32::MAX) + 1;
+    let draws = u64::MAX;
     let limit = draws - draws % width;
     loop {
-        let value = u64::from(draw()?);
+        let value = draw()?;
         if value < limit {
             // The accepted offset lies in 0..width, so the sum is in min..=max.
             return Ok(
@@ -776,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn system_random_reads_urandom_into_the_range() {
+    fn system_random_draws_into_the_range() {
         for _ in 0..100 {
             let value = swoole_system_random(10, 20).unwrap();
             assert!((10..=20).contains(&value), "{value} out of range");

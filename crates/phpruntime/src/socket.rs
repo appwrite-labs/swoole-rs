@@ -8,7 +8,7 @@ use std::{
 };
 use swoole_rs_corebase::lent::lend_spare;
 use swoole_rs_corebase::log::set_last_error;
-use swoole_rs_corebase::reactor::{Events, SocketAddress, SocketFields, TimeoutKind};
+use swoole_rs_corebase::reactor::{SocketAddress, SocketFields, TimeoutKind};
 use swoole_rs_corebase::tls::upstream::{recv_sync, send_sync, socket_ssl_close};
 use swoole_rs_hooks::co_socket::{Co, OwnedCo};
 use swoole_rs_zend::{E_ERROR, Owned, Value, ZString, bailout::Bailout};
@@ -211,8 +211,17 @@ impl Socket {
         self.co().recvfrom_into(buf, peer)
     }
 
-    pub(crate) fn close(&self) -> Result<bool, Bailout> {
-        co::close_trapped(self.co())
+    pub(crate) fn close(&self, release: bool) -> Result<bool, Bailout> {
+        let socket = self.co();
+        let mut closed = false;
+        let result = swoole_rs_zend::contain_with(|| {
+            closed = socket.close_stream(release);
+        });
+        if !release && !closed {
+            // PHP retains its standard descriptor even on bailout.
+            socket.move_fd();
+        }
+        result.map(|()| closed)
     }
 
     /// `new SocketImpl(fd, SW_SOCK_RAW)` with `set_nonblock()`; `None`, leaving
@@ -227,23 +236,6 @@ impl Socket {
         }
         socket.co().move_fd();
         None
-    }
-
-    /// Cancel both directions and `move_fd()`, inside `zend_try`: the descriptor
-    /// stays open for its other owner.
-    /// # Errors
-    /// A coroutine the cancellation resumed bailed out.
-    pub(crate) fn release_fd(&self) -> Result<(), Bailout> {
-        let socket = self.co();
-        // The body holds a `Copy` handle; a cancellation may resume a coroutine
-        // that runs PHP.
-        let cancelled = swoole_rs_zend::contain_with(|| {
-            socket.cancel(Events::WRITE);
-            socket.cancel(Events::READ);
-        });
-        // Outside the trap: a bailout must not leave the descriptor to the drop.
-        socket.move_fd();
-        cancelled
     }
 
     /// `setsockopt(level, name, value)`; `logged` through the coroutine
@@ -476,11 +468,11 @@ pub mod co {
     /// `close()` inside `zend_try`.
     /// # Errors
     /// A close hook bailed out.
-    pub fn close_trapped(socket: Co) -> Result<bool, Bailout> {
+    pub fn close_trapped(socket: Co, release: bool) -> Result<bool, Bailout> {
         let mut closed = false;
         // The body holds a `Copy` handle and the result slot; the close may resume
         // coroutines that run PHP.
-        swoole_rs_zend::contain_with(|| closed = socket.close())?;
+        swoole_rs_zend::contain_with(|| closed = socket.close_stream(release))?;
         Ok(closed)
     }
 

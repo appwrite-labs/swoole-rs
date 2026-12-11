@@ -1,8 +1,8 @@
 // upstream/ holds unmodified Swoole files: src/protocol/http.cc is from v6.2.6
-// (13d2f336), swoole_version.h and the WebSocket files from v6.3.0, and the rest from
-// v6.2.5 (76c657d8). candidate/ holds base.cc as the hybrid shipped it before Rust
-// replaced the file outright: its bodies call Rust, so its oracle runs Rust against
-// upstream through the same C++.
+// (13d2f336), swoole_version.h and redis.cc from v6.3.1, the WebSocket files
+// from v6.3.0, and the rest from v6.2.5 (76c657d8). candidate/ holds base.cc as
+// the hybrid shipped it before Rust replaced the file outright. Its bodies call
+// Rust, so its oracle runs Rust against upstream through the same C++.
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -172,6 +172,7 @@ fn http_frame() {
     let text = fs::read_to_string("upstream/src/protocol/http.cc").expect("vendored http.cc");
     let mut parts = vec![slice(&text, "static const char *method_strings[]", "\n};") + "\n};"];
     parts.push(include_str!("shim/http_frame_v630.inc").to_owned());
+    parts.push(include_str!("shim/http_frame_v631.inc").to_owned());
     for signature in [
         "int Request::get_header_length(",
         "static bool is_http_token_char(",
@@ -811,13 +812,13 @@ fn framing_stream() {
     fs::write(out("framing_stream_string.inc"), parts.join("\n") + "\n").unwrap();
 }
 
-/// `redis::recv_packet` and its `Request` from the pinned redis.cc, copied unchanged
+/// `redis::recv_packet` and its frame decoder from the pinned redis.cc, copied unchanged
 /// for `shim/resp_stream.cc`.
 fn resp_stream() {
     let redis = fs::read_to_string("upstream/src/protocol/redis.cc").expect("vendored redis.cc");
     let parts = [
-        slice(&redis, "struct Request {", "\n};") + "\n};",
         definition(&redis, "const char *get_number("),
+        definition(&redis, "static ssize_t get_request_length("),
         definition(&redis, "int recv_packet("),
     ];
     fs::write(out("resp_stream_upstream.inc"), parts.join("\n") + "\n").unwrap();

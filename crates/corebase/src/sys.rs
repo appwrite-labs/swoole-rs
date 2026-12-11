@@ -10,6 +10,7 @@ mod deadline;
 pub use deadline::Deadline;
 use libc::{c_int, off_t, pid_t};
 use std::ffi::CStr;
+use std::io::{IoSlice, IoSliceMut};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -514,6 +515,109 @@ pub fn pwrite(fd: c_int, buf: &[u8], offset: off_t) -> Option<usize> {
 /// The syscall's errno.
 pub fn close(fd: c_int) -> std::io::Result<()> {
     status_result(c::close(fd))
+}
+
+/// A `msghdr` over the `count` iovecs at `iov`, with no address and no control data.
+fn message_header(iov: *mut libc::iovec, count: usize) -> libc::msghdr {
+    /// `count` as the platform's `msg_iovlen`; none of the vectors when it does not fit.
+    fn fit<T: TryFrom<usize> + Default>(count: usize) -> T {
+        T::try_from(count).unwrap_or_default()
+    }
+    let mut header: libc::msghdr = zeroed();
+    header.msg_iov = iov;
+    header.msg_iovlen = fit(count);
+    header
+}
+
+/// A `sendmsg(2)` message: the buffers it borrows, with no address and no control data.
+/// Transparent over its header, which [`sendmsg`] takes.
+#[repr(transparent)]
+pub struct SendMessage<'a> {
+    header: libc::msghdr,
+    lent: PhantomData<&'a [u8]>,
+}
+
+impl<'a> SendMessage<'a> {
+    /// The message of `vectors`' bytes, in order.
+    #[must_use]
+    pub fn new(vectors: &'a [IoSlice<'_>]) -> Self {
+        // An `IoSlice` is ABI-compatible with an iovec; a send only reads them.
+        let iov = vectors.as_ptr().cast::<libc::iovec>().cast_mut();
+        Self {
+            header: message_header(iov, vectors.len()),
+            lent: PhantomData,
+        }
+    }
+
+    /// The header, for a call that reads it while the message is borrowed.
+    #[must_use]
+    pub const fn as_ptr(&self) -> *const libc::msghdr {
+        &raw const self.header
+    }
+
+    /// `sendmsg(2)` of the message on `fd`.
+    #[must_use]
+    pub fn send(&self, fd: c_int, flags: c_int) -> Option<usize> {
+        usize::try_from(sendmsg(fd, self, flags)).ok()
+    }
+}
+
+/// A `recvmsg(2)` message: the buffers it borrows to fill, with no address and no
+/// control data. Transparent over its header, which [`recvmsg`] takes.
+#[repr(transparent)]
+pub struct RecvMessage<'a> {
+    header: libc::msghdr,
+    lent: PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> RecvMessage<'a> {
+    /// The message that fills `vectors`' buffers, in order.
+    #[must_use]
+    pub fn new(vectors: &'a mut [IoSliceMut<'_>]) -> Self {
+        // An `IoSliceMut` is ABI-compatible with an iovec.
+        let iov = vectors.as_mut_ptr().cast::<libc::iovec>();
+        Self {
+            header: message_header(iov, vectors.len()),
+            lent: PhantomData,
+        }
+    }
+
+    /// `msg_flags`, as the last receive left them.
+    #[must_use]
+    pub const fn flags(&self) -> c_int {
+        self.header.msg_flags
+    }
+
+    /// The header, for a call that writes it while the message is borrowed.
+    #[must_use]
+    pub const fn as_mut_ptr(&mut self) -> *mut libc::msghdr {
+        &raw mut self.header
+    }
+
+    /// `recvmsg(2)` into the message on `fd`.
+    #[must_use]
+    pub fn recv(&mut self, fd: c_int, flags: c_int) -> Option<usize> {
+        usize::try_from(recvmsg(fd, self, flags)).ok()
+    }
+}
+
+// libc's, over a message only `new` makes: its header's vectors, and their bytes, are
+// borrowed for the message's lifetime, and it names no address and no control data.
+// They read the vectors (`recvmsg` fills their bytes and the header's lengths and
+// flags) and keep nothing, so they are declared `safe`.
+unsafe extern "C" {
+    safe fn sendmsg(fd: c_int, message: &SendMessage<'_>, flags: c_int) -> isize;
+    safe fn recvmsg(fd: c_int, message: &mut RecvMessage<'_>, flags: c_int) -> isize;
+}
+
+/// `Socket::writev` suppresses SIGPIPE on sockets and also accepts pipes.
+#[must_use]
+pub fn socket_writev(fd: c_int, vectors: &[IoSlice<'_>]) -> Option<usize> {
+    let sent = SendMessage::new(vectors).send(fd, libc::MSG_NOSIGNAL);
+    if sent.is_none() && errno() == libc::ENOTSOCK {
+        return writev(fd, vectors);
+    }
+    sent
 }
 
 /// `writev(2)` of `vectors`.

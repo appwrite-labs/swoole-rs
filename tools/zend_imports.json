@@ -136,8 +136,6 @@
   "crates/phpswoole/src/module.rs:swr_phpswoole_globals": "native/phphelpers/host.c: obtains this thread's module globals.",
   "crates/phpswoole/src/module.rs:swr_phpswoole_pcre_jit_off": "native/phphelpers/host.c: changes the PCRE JIT global without executing a pattern.",
   "crates/phpswoole/src/module.rs:swr_zend_compiling_preload": "shim_module.c: reads/changes compiler, signal or execute-handler globals without invoking a handler.",
-  "crates/phpswoole/src/module.rs:swr_zend_execute_ex_reset": "shim_module.c: reads/changes compiler, signal or execute-handler globals without invoking a handler.",
-  "crates/phpswoole/src/module.rs:swr_zend_execute_ex_restore": "shim_module.c: reads/changes compiler, signal or execute-handler globals without invoking a handler.",
   "crates/phpswoole/src/module.rs:swr_zend_leak_check": "shim_module.c: optional LeakSanitizer native check, no PHP execution.",
   "crates/phpswoole/src/module.rs:swr_zend_module_globals_init": "shim_host.c: initializes TSRM/NTS storage with module.rs init_globals, a Rust field initializer that runs no PHP.",
   "crates/phpswoole/src/module.rs:swr_zend_php_version": "shim_host.c/shim_module.c: returns a process-lifetime version/name string.",

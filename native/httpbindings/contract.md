@@ -43,6 +43,10 @@ keeps the leading/consecutive-hyphen state machine and changes only ASCII letter
   the available codecs in server order (Brotli, gzip, deflate, Zstd). Selecting
   identity clears both the acceptance flag and the method. Methods 0..4 retain
   their `HTTP_COMPRESS_*` values, and `encoding` supplies the wire labels.
+- Both HTTP versions add `Vary: Accept-Encoding` to negotiable representations,
+  including identity, HEAD and 304 responses. Existing Vary tokens and wildcard
+  fields are preserved. A custom encoding, a filtered content type, a small
+  ordinary body or a streaming response suppresses the automatic field.
 - Multipart leading CR/LF is skipped only at the original first-body point,
   after the body is appended and before the multipart parser runs. Completion
   prefers the chunked buffer over ordinary body data, even when the chunked

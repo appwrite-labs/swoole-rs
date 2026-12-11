@@ -241,6 +241,7 @@ pub struct Families {
     /// MSHUTDOWN's server step: the servers this process kept past their objects.
     pub server_mshutdown: Hook,
     pub coroutine_rshutdown: [Hook; 2],
+    pub client_rshutdown: Hook,
     pub thread_rshutdown: Hook,
     pub tracer_rshutdown: Hook,
     /// `sw_php_print_backtrace(cid)`, on the PHP thread.
@@ -578,12 +579,6 @@ fn ready(minit: &swoole_rs_zend::Minit) {
 /// # Errors
 /// The library's code bailed out.
 pub fn load_library() -> Result<(), Bailout> {
-    /// The loader swaps the process-global `zend_compile_string` around its
-    /// eval: one thread at a time, or a thread's restore undoes another's swap.
-    static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _loading = LOADING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if try_body(load_library_body) == 0 {
         Ok(())
     } else {
@@ -640,16 +635,6 @@ pub(crate) extern "C" fn swr_v1_phpswoole_mshutdown(_kind: c_int, shutdown: Shut
 
 /// `PHP_RINIT_FUNCTION(swoole)`.
 pub(crate) extern "C" fn swr_v1_phpswoole_rinit(_kind: c_int, request: Request<'_>) -> c_int {
-    /// The `zend_execute_ex` hook the reset below replaced, which only it makes.
-    #[repr(transparent)]
-    struct Replaced(*mut c_void);
-    unsafe extern "C" {
-        /// `zend_execute_ex = execute_ex`, returning the hook it replaced: in
-        /// RINIT, which this function's `Request` stands for, before any PHP code runs.
-        safe fn swr_zend_execute_ex_reset() -> Replaced;
-        /// `zend_execute_ex = hook`, the one the reset replaced.
-        safe fn swr_zend_execute_ex_restore(hook: Replaced);
-    }
     let globals = globals();
     if !globals.cli.get() {
         return SUCCESS;
@@ -657,17 +642,15 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rinit(_kind: c_int, request: Request<'
     globals.req_status.set(ReqStatus::RinitBegin);
     // Task files go to `sys_get_temp_dir()`: `/tmp` does not exist everywhere
     // (Android, termux).
-    swoole_rs_corebase::set_task_tmpdir(swr_zend_temporary_directory().get());
+    // Startup keeps the current template when the directory is unusable.
+    let _configured = swoole_rs_corebase::set_task_tmpdir(swr_zend_temporary_directory().get());
     php_swoole_register_shutdown_function(c"swoole_internal_call_user_shutdown_begin");
-    if globals.enable_library.get() && swr_zend_compiling_preload() == 0 {
-        // xdebug hooks zend_execute_ex, under which the library does not load
-        // correctly (swoole/swoole-src#5182): load it under execute_ex.
-        let hook = swr_zend_execute_ex_reset();
-        if let Err(bailed) = load_library() {
-            bailout::defer(Err(bailed));
-            return SUCCESS;
-        }
-        swr_zend_execute_ex_restore(hook);
+    if globals.enable_library.get()
+        && swr_zend_compiling_preload() == 0
+        && let Err(bailed) = load_library()
+    {
+        bailout::defer(Err(bailed));
+        return SUCCESS;
     }
     swr_zend_signals_uncheck();
     let Some(families) = families() else {
@@ -715,6 +698,7 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
     let mut steps = vec![
         Step::Hook(families.server_rshutdown),
         Step::Hook(families.http.server_rshutdown),
+        Step::Hook(families.client_rshutdown),
         Step::Hook(families.redis_rshutdown),
         Step::Hook(families.process.rshutdown),
         Step::Hook(families.http.response_rshutdown),

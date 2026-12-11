@@ -243,17 +243,17 @@ fn reactor_teardown_joins_its_jobs_while_another_reactor_keeps_the_pool() {
 
 #[test]
 #[cfg_attr(miri, ignore = "isolates the process-wide worker pool in a subprocess")]
-fn teardown_joins_an_unread_retirement_while_another_reactor_owns_the_pool() {
+fn reactor_teardown_leaves_pending_retirement_to_the_shared_pool() {
     check_retirement(false);
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "isolates the process-wide worker pool in a subprocess")]
-fn reading_a_retirement_joins_the_worker_without_changing_the_task_count() {
+fn workers_join_retirees_without_notifying_idle_reactors() {
     check_retirement(true);
 }
 
-fn check_retirement(read_before_close: bool) {
+fn check_retirement(join_before_close: bool) {
     if !in_pool_subprocess() {
         return;
     }
@@ -265,29 +265,28 @@ fn check_retirement(read_before_close: bool) {
     assert!(!ensure().is_null());
 
     let (ready, default_ready) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
     let default = std::thread::spawn(move || {
         crate::reactor::swoole_event_init(1).unwrap();
         assert!(!ensure().is_null());
         ready.send(()).unwrap();
-        // All jobs belong to the other reactor. Only a retirement can wake this fd.
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Neither parking the retiring worker nor joining it posts a pipe token.
         let fd = with_current(|threads| threads.pipe.worker_end().unwrap().fd()).unwrap();
         let mut read = [libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         }];
-        assert_eq!(crate::sys::poll(&mut read, 5000).unwrap(), 1);
-        assert_eq!(read[0].revents, libc::POLLIN);
-        assert_eq!(pending_release_worker_num(), 1);
-        if read_before_close {
-            let mut event = Event::of(fd, 0, FD_AIO, None);
-            assert!(callback(
-                crate::reactor::event_api::running().unwrap(),
-                &mut event
-            ));
-            assert_eq!(pending_release_worker_num(), 0);
-            assert_eq!(stats().unwrap().0, 0);
-        }
+        assert_eq!(crate::sys::poll(&mut read, 0).unwrap(), 0);
+        assert_eq!(
+            pending_release_worker_num(),
+            usize::from(!join_before_close)
+        );
+        assert_eq!(stats().unwrap().0, 0);
+        let mut events = 1;
+        assert!(pending(&mut events));
+        assert_eq!(events, 0);
         assert!(crate::reactor::swoole_event_free());
     });
     default_ready.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -305,9 +304,30 @@ fn check_retirement(read_before_close: bool) {
     .unwrap();
     running.recv_timeout(Duration::from_secs(5)).unwrap();
     let _extra = dispatch(&AsyncEvent::empty()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pending_release_worker_num() == 0 {
+        assert!(Instant::now() < deadline, "extra worker did not retire");
+        std::thread::yield_now();
+    }
+    if join_before_close {
+        release.send(()).unwrap();
+        wait_for_join(deadline);
+    }
+    resume.send(()).unwrap();
     default.join().unwrap();
-    assert_eq!(pending_release_worker_num(), 0);
+    if !join_before_close {
+        assert_eq!(pending_release_worker_num(), 1);
+        release.send(()).unwrap();
+        wait_for_join(deadline);
+    }
     assert_eq!(stats().unwrap().1, 1, "only the core worker remains");
-    release.send(()).unwrap();
     assert!(crate::reactor::swoole_event_free());
+}
+
+fn wait_for_join(deadline: Instant) {
+    while pending_release_worker_num() != 0 {
+        assert!(Instant::now() < deadline, "core did not join the retiree");
+        std::thread::yield_now();
+    }
+    assert_eq!(pool_activity().released, 1);
 }

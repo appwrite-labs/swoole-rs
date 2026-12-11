@@ -1,6 +1,6 @@
 # Coroutine validation
 
-Reference pin: `e0d606594e13cecd7790baafc5f1e1ead816b77c`. `PINNED_TREE` below is
+Reference pin: `16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c`. `PINNED_TREE` below is
 the pinned upstream Git checkout (`target/upstream/src`); `ARCHIVE` is the real
 Rust FFI static archive. Most gates refuse an existing `--report` path.
 

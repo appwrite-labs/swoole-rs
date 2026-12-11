@@ -2,8 +2,7 @@
 //! buffered, then hands it to `onPackage`. [`recv_packet`] is the loop over a
 //! [`RespConnection`], which crates/ports runs over the server's own records.
 use swoole_rs_corebase::log;
-pub use swoole_rs_protocols::RespRequest;
-use swoole_rs_protocols::{RespAction, resp_extend_size, resp_receive};
+use swoole_rs_protocols::{RespFrame, resp_extend_size, resp_frame};
 
 pub const ORIGIN: &core::ffi::CStr = c"redis::recv_packet";
 
@@ -18,23 +17,17 @@ pub enum Received {
     Done,
 }
 
-/// The socket, receive buffer and request state one `recv_packet` works over. Each
-/// method borrows them only for its own call, since `dispatch` may free them.
+/// The connection owns its receive buffer across dispatch, even when a
+/// callback removes the socket from the reactor.
 pub trait RespConnection {
-    /// `socket->recv` into the buffer's free tail, with upstream's read-error
-    /// handling and warning.
     fn recv(&mut self) -> Received;
-    /// The buffer's content, its allocation size, and the request state.
-    fn view(&mut self) -> (&[u8], usize, &mut RespRequest);
-    /// `buffer->offset = offset`.
-    fn set_offset(&mut self, offset: i64);
-    /// `buffer->extend(size)`, unless the connection's memory budget refuses it (and
-    /// logs why): whether it grew.
+    fn view(&self) -> (&[u8], usize);
     fn extend(&mut self, size: usize) -> bool;
-    /// `protocol->onPackage` of the whole content.
-    fn dispatch(&mut self) -> Dispatched;
-    /// `buffer->clear()`, after a dispatch.
-    fn clear(&mut self);
+    fn dispatch(&mut self, frame: std::ops::Range<usize>) -> Dispatched;
+    fn reduce(&mut self, consumed: usize);
+    fn resume_buffered(&mut self) -> bool {
+        false
+    }
 }
 
 /// What [`RespConnection::dispatch`] left.
@@ -48,55 +41,55 @@ pub enum Dispatched {
     Failed,
 }
 
-/// `redis::recv_packet`'s loop: receives until the request state sees a whole
-/// command or must wait, growing the buffer up to `maximum`. `page` is
-/// `swoole_pagesize()`. Whether the connection stays open (upstream's `SW_OK`).
+/// Dispatch each complete request and compact the incomplete tail once per read.
 pub fn recv_packet(c: &mut impl RespConnection, maximum: u32, page: usize) -> bool {
     let maximum = maximum as usize;
+    let mut buffered = c.resume_buffered();
     loop {
-        match c.recv() {
-            Received::Bytes(0) | Received::Closed => return false,
-            Received::Done => return true,
-            Received::Bytes(_) => {}
-        }
-        let (length, size, (action, set_offset)) = {
-            let (bytes, size, state) = c.view();
-            let decision = resp_receive(bytes, size, maximum, state);
-            (bytes.len(), size, decision)
-        };
-        if set_offset {
-            c.set_offset(i64::try_from(length).unwrap_or(i64::MAX));
-        }
-        match action {
-            RespAction::ReadAgain => {
-                let grown = resp_extend_size(length, size, maximum, page);
-                // Past the connection's memory budget it closes, as past `maximum`.
-                if grown != 0 && !c.extend(grown) {
+        if !buffered {
+            let (bytes, size) = c.view();
+            if bytes.len() == size {
+                let grown = resp_extend_size(bytes.len(), size, maximum, page);
+                if grown == 0 || !c.extend(grown) {
                     return false;
                 }
             }
-            RespAction::Wait => return true,
-            RespAction::Dispatch => {
-                match c.dispatch() {
-                    Dispatched::Failed => return false,
-                    Dispatched::Removed => return true,
-                    Dispatched::Kept => {}
+            match c.recv() {
+                Received::Bytes(0) | Received::Closed => return false,
+                Received::Done => return true,
+                Received::Bytes(_) => {}
+            }
+        }
+        buffered = false;
+        let mut consumed = 0;
+        while let Some(rest) = c.view().0.get(consumed..)
+            && !rest.is_empty()
+        {
+            let length = match resp_frame(rest, maximum) {
+                RespFrame::Incomplete => break,
+                RespFrame::Invalid => {
+                    log::warning(
+                        ORIGIN,
+                        format_args!("redis protocol error or package too big"),
+                    );
+                    return false;
                 }
-                c.clear();
-                *c.view().2 = RespRequest::default();
-                return true;
+                RespFrame::Complete(length) => length,
+            };
+            let start = consumed;
+            consumed += length;
+            match c.dispatch(start..consumed) {
+                Dispatched::Failed => return false,
+                Dispatched::Removed => {
+                    c.reduce(consumed);
+                    return true;
+                }
+                Dispatched::Kept => {}
             }
-            RespAction::TooBig => {
-                log::warning(
-                    ORIGIN,
-                    format_args!("Package is too big. package_length={length}"),
-                );
-                return false;
-            }
-            RespAction::Malformed => {
-                log::warning(ORIGIN, format_args!("redis protocol error"));
-                return false;
-            }
+        }
+        c.reduce(consumed);
+        if c.view().0.is_empty() {
+            return true;
         }
     }
 }
@@ -116,7 +109,6 @@ mod tests {
         content: Vec<u8>,
         size: usize,
         offset: i64,
-        request: RespRequest,
         packages: Vec<Vec<u8>>,
         /// The most the connection's memory budget lets the buffer grow to.
         budget: usize,
@@ -135,12 +127,8 @@ mod tests {
             Received::Bytes(chunk.len())
         }
 
-        fn view(&mut self) -> (&[u8], usize, &mut RespRequest) {
-            (&self.content, self.size, &mut self.request)
-        }
-
-        fn set_offset(&mut self, offset: i64) {
-            self.offset = offset;
+        fn view(&self) -> (&[u8], usize) {
+            (&self.content, self.size)
         }
 
         fn extend(&mut self, size: usize) -> bool {
@@ -151,13 +139,16 @@ mod tests {
             true
         }
 
-        fn dispatch(&mut self) -> Dispatched {
-            self.packages.push(self.content.clone());
+        fn dispatch(&mut self, frame: std::ops::Range<usize>) -> Dispatched {
+            let Some(payload) = self.content.get(frame) else {
+                return Dispatched::Failed;
+            };
+            self.packages.push(payload.to_vec());
             Dispatched::Kept
         }
 
-        fn clear(&mut self) {
-            self.content.clear();
+        fn reduce(&mut self, consumed: usize) {
+            self.content.drain(..consumed);
             self.offset = 0;
         }
     }
@@ -178,7 +169,6 @@ mod tests {
             content: Vec::new(),
             size,
             offset: 0,
-            request: RespRequest::default(),
             packages: Vec::new(),
         };
         let mut results = Vec::new();
@@ -216,7 +206,7 @@ mod tests {
         );
         assert_eq!(script.packages, Vec::<Vec<u8>>::new(), "nothing dispatched");
         let (results, _) = run(&[b"?bad\r\n"], 16, 32);
-        assert_eq!(results, [true]);
+        assert_eq!(results, [false]);
         let (results, _) = run(&[b"*bad\r\n"], 16, 32);
         assert_eq!(results, [false]);
     }

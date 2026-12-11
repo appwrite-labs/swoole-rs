@@ -9,7 +9,7 @@
 //! [`Handle`] owns them beside its header, and a fork copies them. The arena is room for upstream's `size` bucket pointers
 //! (unused: a bucket's row is found by its index), `size` bucket rows, then
 //! room for upstream's pool header (unused too: the pool's state is in the table's
-//! header) and the pool's collision rows. Each row is an 88-byte header
+//! header) and the pool's collision rows. Each row is an 80-byte header
 //! followed by the column data, rounded up to 8
 //! bytes so every lock word and link is aligned.
 //!
@@ -73,7 +73,7 @@ pub type Error = fn(code: c_int);
 /// (`del`, the iterator), as upstream does. All-zero bytes are an unlocked,
 /// inactive row with no key or link, which is how `create` makes one.
 pub struct Row {
-    lock_owner: AtomicI64,
+    lock_owner: AtomicU32,
     active: AtomicU8,
     key_len: AtomicU8,
     next: AtomicPtr<Row>,
@@ -97,7 +97,7 @@ impl Live {
         unsafe { &*self.0 }
     }
 
-    fn lock_owner(self) -> &'static AtomicI64 {
+    fn lock_owner(self) -> &'static AtomicU32 {
         &self.row().lock_owner
     }
 
@@ -186,7 +186,7 @@ impl Live {
 
     fn lock(self, warning: Warning) {
         let lock_owner = self.lock_owner();
-        let pid = i64::from(crate::sys::getpid());
+        let pid = std::process::id();
         let acquire = || {
             lock_owner.load(Ordering::Relaxed) == 0
                 && lock_owner
@@ -205,6 +205,7 @@ impl Live {
             };
             // Signal 0 only checks that `owner` exists.
             if owner != 0
+                && owner != pid
                 && crate::sys::kill(owner_pid, 0)
                     .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
                 && lock_owner

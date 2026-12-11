@@ -1,7 +1,7 @@
 //! `HttpProxy`'s create, pack and handshake over corebase's proxy owner, which the
 //! clients and hooks call, over crates/http's CONNECT formatting.
 use crate::{Handshake, HttpProxyRequest, proxy_authorization, proxy_handshake, proxy_pack};
-use swoole_rs_corebase::{ProxyState, VERSION, log, set_errno};
+use swoole_rs_corebase::{ProxyState, VERSION, log};
 
 const HANDSHAKE_FAILED: i32 =
     swoole_rs_error::ErrorCode::SW_ERROR_HTTP_PROXY_HANDSHAKE_FAILED as i32;
@@ -22,21 +22,10 @@ pub fn http_proxy(host: &[u8], port: i32, user: &[u8], password: &[u8]) -> Box<P
     proxy
 }
 
-/// `HttpProxy::get_auth_str()`: the Base64 credentials, errno EOVERFLOW when they
-/// were cut to fit.
+/// `HttpProxy::get_auth_str()`: the Base64 credentials.
 #[must_use]
 pub fn authorization(owner: &ProxyState) -> Vec<u8> {
-    let mut encoded = [0u8; 512];
-    let (status, length) = proxy_authorization(&owner.string(1), &owner.string(2), &mut encoded);
-    if status == 1 {
-        set_errno(libc::EOVERFLOW);
-    }
-    let encoded = encoded.get(..length).unwrap_or_default();
-    encoded
-        .split(|&b| b == 0)
-        .next()
-        .unwrap_or_default()
-        .to_vec()
+    proxy_authorization(&owner.string(1), &owner.string(2))
 }
 
 /// `HttpProxy::pack`: the CONNECT request for `host` into `output`, NUL-terminated

@@ -3,8 +3,36 @@
 //! mode keeps one per worker slot, shared with the PHP thread that runs on it.
 use std::ffi::{c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+
+/// PHP threads running, the main thread included.
+static THREADS: AtomicUsize = AtomicUsize::new(1);
+
+/// One PHP thread reserved in [`THREADS`]. Its creator owns the reservation
+/// before starting the OS thread, then transfers it to that thread.
+#[must_use = "dropping the reservation removes the active thread"]
+pub struct ActiveThread(());
+
+impl ActiveThread {
+    /// Reserve before starting a PHP thread, including a server worker.
+    pub fn reserve() -> Self {
+        THREADS.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for ActiveThread {
+    fn drop(&mut self) {
+        THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// `sw_active_thread_count()`: the PHP threads running.
+#[must_use]
+pub fn sw_active_thread_count() -> usize {
+    THREADS.load(Ordering::SeqCst)
+}
 
 /// A thread's body, run once on it.
 type Body = Box<dyn FnOnce(Fresh) + Send>;

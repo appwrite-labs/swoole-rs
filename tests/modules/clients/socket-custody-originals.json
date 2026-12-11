@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/swoole/swoole-src",
-  "commit": "e0d606594e13cecd7790baafc5f1e1ead816b77c",
+  "commit": "16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c",
   "tests": [
     {
       "path": "tests/swoole_socket_coro/construct_parse_args_failed.phpt",
-      "sha256": "f40105a22fdc692b82bef0b5e5ce7969dba155b7ef1af8d330fae9a6e58c51df",
+      "sha256": "3dd52a7943bd36a2e56a4d3d5994296da611bf815bf835a6b40977714866be40",
       "module": "socket-custody",
       "requires": [
         "coroutines"
@@ -36,7 +36,7 @@
     },
     {
       "path": "tests/swoole_socket_coro/import_2.phpt",
-      "sha256": "c8cbd1eeb0793955b284c539467c4fbbab6fc5424e1a83df040c9abada102f92",
+      "sha256": "02e7ad8bb80b65feed6a5dbd57fb8497b579ed62a34dc667d429d65002a345fb",
       "module": "socket-custody",
       "requires": [
         "coroutines"
@@ -44,7 +44,7 @@
     },
     {
       "path": "tests/swoole_socket_coro/import_4.phpt",
-      "sha256": "5fb17d4d07a2f6bbd45f538744cc304825cbe242a04b73518724af019d8eae6e",
+      "sha256": "9b79a58f622d2aa3efcf61b84c88f2fc4a3e4d662c79cb6bf9f2ffdded8b9843",
       "module": "socket-custody",
       "requires": [
         "coroutines"
