@@ -310,7 +310,10 @@ fn build(
                     }
                     // https://github.com/swoole/swoole-src/issues/4857
                     // https://github.com/swoole/swoole-src/issues/5026
-                    if flag == CONTENT_LENGTH && ctx.state().accept_compression {
+                    if flag == CONTENT_LENGTH
+                        && ctx.state().accept_compression
+                        && (length > 0 || ctx.state().parser.method != HEAD)
+                    {
                         log_conflict(
                             "The client has set 'Accept-Encoding', 'Content-Length' will be ignored",
                         );
