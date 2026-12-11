@@ -257,7 +257,20 @@ impl Connection for Read<'_> {
                 };
                 let buffer = self.buffer();
                 // A redis port's `onPackage` is `dispatch_task`.
-                let dispatch = |data: swoole_rs_server::SendData<'_>| session.task(data);
+                let dispatch = |data: swoole_rs_server::SendData<'_>| {
+                    use swoole_rs_clients::resp_recv::Dispatched;
+                    if !session.task(data) {
+                        Dispatched::Failed
+                    } else if conn.close_requested()
+                        || conn.close_queued()
+                        || conn.recv_paused()
+                        || conn.recv_shutdown()
+                    {
+                        Dispatched::Removed
+                    } else {
+                        Dispatched::Kept
+                    }
+                };
                 crate::resp_recv::recv_packet(max_length, session.socket, buffer, dispatch, admits)
             }
         }

@@ -272,7 +272,7 @@ fn sizes_match_upstream_accounting() {
             reason = "upstream's float row count"
         )]
         let all = (size as f32 * (1.0 + conflict)) as usize;
-        let row = (88 + width + 4).next_multiple_of(8);
+        let row = (80 + width + 4).next_multiple_of(8);
         let total = all * row + 48 + (all - size) * 24 + size * 8;
         assert_eq!(table.get().memory_total(), total);
         assert!(table.create());
@@ -413,7 +413,7 @@ fn exhaustion_keeps_the_root_locked_and_flags_untouched() {
     assert_eq!((flags, lock, t.available_slices()), (717, t.by_index(0), 0));
     assert_eq!(
         unsafe { (*lock).lock_owner.load(Ordering::Relaxed) },
-        i64::from(crate::sys::getpid())
+        std::process::id()
     );
     assert_eq!(
         ERRORS.with(|e| e.borrow_mut().drain(..).collect::<Vec<_>>()),
@@ -486,11 +486,11 @@ fn a_lock_whose_owner_died_is_taken_over() {
     let t = table.get();
     put(t, b"java", 1);
     let mut child = std::process::Command::new("true").spawn().unwrap();
-    let pid = i32::try_from(child.id()).unwrap();
+    let pid = child.id();
     child.wait().unwrap();
     let mut lock = ptr::null_mut();
     assert!(!t.get(b"java", &mut lock).is_null());
-    unsafe { (*lock).lock_owner.store(i64::from(pid), Ordering::Relaxed) };
+    unsafe { (*lock).lock_owner.store(pid, Ordering::Relaxed) };
     assert_eq!(read(t, b"java"), Some(1));
     assert_eq!(
         warnings(),

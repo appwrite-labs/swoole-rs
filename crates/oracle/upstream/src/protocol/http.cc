@@ -53,17 +53,13 @@ HttpProxy *HttpProxy::create(const std::string &host, int port, const std::strin
 }
 
 std::string HttpProxy::get_auth_str() const {
-    char auth_buf[256];
-    char encode_buf[512];
-    size_t n = sw_snprintf(auth_buf,
-                           sizeof(auth_buf),
-                           "%.*s:%.*s",
-                           (int) username.length(),
-                           username.c_str(),
-                           (int) password.length(),
-                           password.c_str());
-    base64_encode((unsigned char *) auth_buf, n, encode_buf);
-    return {encode_buf};
+    const std::string credentials = username + ":" + password;
+    // Base64 expands every 3 bytes to 4, plus room for padding and the terminator.
+    std::string encoded((credentials.length() + 2) / 3 * 4 + 4, '\0');
+    const size_t n = base64_encode(
+        reinterpret_cast<const unsigned char *>(credentials.c_str()), credentials.length(), &encoded[0]);
+    encoded.resize(n);
+    return encoded;
 }
 
 size_t HttpProxy::pack(const String *send_buffer, const std::string &host_name) const {

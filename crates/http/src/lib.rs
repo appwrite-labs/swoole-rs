@@ -43,10 +43,7 @@ pub use owned_proxy::*;
 mod request;
 pub use request::{HttpForm, HttpRequest, request_free, request_new};
 mod proxy;
-pub use proxy::{
-    Handshake, HttpProxyRequest, proxy_authorization, proxy_credentials, proxy_handshake,
-    proxy_pack,
-};
+pub use proxy::{Handshake, HttpProxyRequest, proxy_authorization, proxy_handshake, proxy_pack};
 mod range;
 mod range_response;
 mod rewrite;

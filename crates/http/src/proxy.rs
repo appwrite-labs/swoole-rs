@@ -11,62 +11,14 @@ pub struct HttpProxyRequest<'a> {
     pub port: i32,
     pub authenticated: bool,
 }
-/// Format the pinned fixed 256-byte `username:password` staging buffer: 0, or 1
-/// when native code publishes EOVERFLOW (the formatted count overflows `int`), with
-/// the length written. The useful prefix never exceeds 255 bytes.
+/// Encode the complete byte strings, including embedded NULs.
 #[must_use]
-pub fn proxy_credentials(user: &[u8], password: &[u8], output: &mut [u8; 256]) -> (i32, usize) {
-    // Only a potentially int-overflowing formatted count needs full C-string
-    // lengths. Native snprintf would reject that count even with a short buffer.
-    if user
-        .len()
-        .checked_add(password.len())
-        .and_then(|length| length.checked_add(1))
-        .is_none_or(|length| length > i32::MAX as usize)
-        && c_text(user)
-            .len()
-            .checked_add(c_text(password).len())
-            .and_then(|length| length.checked_add(1))
-            .is_none_or(|length| length > i32::MAX as usize)
-    {
-        output[0] = 0;
-        return (1, 0);
-    }
-    let (buffer, _) = output.split_at_mut(255);
-    let mut length = 0;
-    for (index, value) in [user, password].into_iter().enumerate() {
-        if index == 1 && length < 255 {
-            if let Some(colon) = buffer.get_mut(length) {
-                *colon = b':';
-            }
-            length += 1;
-        }
-        let limit = value.len().min(255 - length);
-        let input = c_text(value.get(..limit).unwrap_or_default());
-        if let Some(to) = buffer.get_mut(length..length + input.len()) {
-            to.copy_from_slice(input);
-        }
-        length += input.len();
-    }
-    if let Some(nul) = output.get_mut(length) {
-        *nul = 0;
-    }
-    (0, length)
-}
-
-/// The credentials, formatted and Base64-encoded into `output`, NUL-terminated:
-/// [`proxy_credentials`]'s status and the encoded length.
-#[must_use]
-pub fn proxy_authorization(user: &[u8], password: &[u8], output: &mut [u8; 512]) -> (i32, usize) {
-    let mut plain = [0u8; 256];
-    let (status, count) = proxy_credentials(user, password, &mut plain);
-    // At most 255 bytes encode to 340 characters and a NUL.
-    let mut text = [0u8; 341];
-    let encoded = swoole_rs_base64::encode(plain.get(..count).unwrap_or_default(), &mut text);
-    if let (Some(to), Some(from)) = (output.get_mut(..=encoded), text.get(..=encoded)) {
-        to.copy_from_slice(from);
-    }
-    (status, encoded)
+pub fn proxy_authorization(user: &[u8], password: &[u8]) -> Vec<u8> {
+    let plain = [user, b":", password].concat();
+    let mut encoded = vec![0; plain.len().div_ceil(3) * 4 + 1];
+    let length = swoole_rs_base64::encode(&plain, &mut encoded);
+    encoded.truncate(length);
+    encoded
 }
 
 /// The CONNECT request, as upstream's `snprintf` formats it before cutting it to
@@ -219,31 +171,24 @@ mod tests {
     }
 
     #[test]
-    fn credentials_preserve_fixed_prefix_and_native_nul_rules() {
+    fn credentials_keep_long_and_binary_values() {
         for size in [0, 1, 253, 254, 255, 256, 1024] {
             let username = vec![b'u'; size];
-            let mut output = [0xcc; 256];
-            let (status, written) = proxy_credentials(&username, b"password\0ignored", &mut output);
-            assert_eq!(status, 0);
             let mut expected = username.clone();
-            expected.push(b':');
-            expected.extend_from_slice(b"password");
-            expected.truncate(255);
-            assert_eq!(written, expected.len());
-            assert_eq!(&output[..written], expected);
-            assert_eq!(output[written], 0);
+            expected.extend_from_slice(b":password\0suffix");
+            let encoded = proxy_authorization(&username, b"password\0suffix");
+            let mut actual = vec![0; expected.len() + 4];
+            let written = swoole_rs_base64::decode(&encoded, &mut actual);
+            assert_eq!(&actual[..written], expected);
         }
     }
     #[test]
     fn authorization_reuses_codec_and_keeps_output_bounds() {
-        let mut output = [0xcc; 512];
-        let (status, count) = proxy_authorization(b"user", b"password", &mut output);
-        assert_eq!(status, 0);
-        assert_eq!(&output[..count], b"dXNlcjpwYXNzd29yZA==");
-        assert_eq!(output[count], 0);
-        assert_eq!(output[count + 1], 0xcc);
-        let (_, count) = proxy_authorization(b"", b"", &mut output);
-        assert_eq!(&output[..count], b"Og==");
+        assert_eq!(
+            proxy_authorization(b"user", b"password"),
+            b"dXNlcjpwYXNzd29yZA=="
+        );
+        assert_eq!(proxy_authorization(b"", b""), b"Og==");
     }
     #[test]
     fn pack_prefix_and_query() {

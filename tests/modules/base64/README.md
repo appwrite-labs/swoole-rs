@@ -52,8 +52,7 @@ pairs (empty, binary/NUL, padding boundaries, up to 8 KiB), 12 HttpProxy
 authorization cases, and 32 WebSocket server handshake responses against Python
 SHA1/Base64, all on loopback ephemeral ports. The extension's SHA-256 must match
 the manifest. Linux builds with native curl hooks need `--php-extension curl`.
-The proxy path keeps its native `%.*s` embedded-NUL truncation and 255-byte
-bound; the checks expect that behavior.
+The proxy path encodes every byte of both fields, including embedded NULs and long values.
 
 Upstream PHPTs for this module run in the merge tier's PHPT gate (the `phpt-*` jobs), which runs every pinned PHPT on upstream and the Cargo build. To attribute a gate regression to this module, see *Attributing a regression* in [corpus/upstream/README.md](../../../corpus/upstream/README.md).
 

@@ -1,24 +1,25 @@
 //! `swoole::redis::recv_packet`, the redis port's read: crates/clients'
 //! [`recv_packet`] loop over the connection's own records.
-use swoole_rs_clients::resp_recv::{Dispatched, ORIGIN, Received, RespConnection, RespRequest};
+use swoole_rs_clients::resp_recv::{Dispatched, ORIGIN, Received, RespConnection};
 use swoole_rs_corebase::buffer::string::StringBuffer;
 use swoole_rs_corebase::reactor::{Caught, Socket, SocketFields};
 use swoole_rs_corebase::{DataHead, log};
 use swoole_rs_server::SendData;
 
-/// The connection's socket, receive buffer and request state, and where a whole
+/// The connection's socket, receive buffer, and where a whole
 /// command goes. The read owns the buffer throughout dispatch.
 struct Connection<'a, D, A> {
     socket: Socket<'a>,
     buffer: &'a mut StringBuffer,
     maximum: usize,
-    request: RespRequest,
     dispatch: D,
     /// Whether the connection's memory budget lets the buffer grow to a size.
     admits: A,
 }
 
-impl<D: FnMut(SendData<'_>) -> bool, A: Fn(usize) -> bool> RespConnection for Connection<'_, D, A> {
+impl<D: FnMut(SendData<'_>) -> Dispatched, A: Fn(usize) -> bool> RespConnection
+    for Connection<'_, D, A>
+{
     fn recv(&mut self) -> Received {
         let socket = self.socket;
         let remaining = self.maximum.saturating_sub(self.buffer.len());
@@ -44,16 +45,16 @@ impl<D: FnMut(SendData<'_>) -> bool, A: Fn(usize) -> bool> RespConnection for Co
         }
     }
 
-    fn view(&mut self) -> (&[u8], usize, &mut RespRequest) {
-        (
-            self.buffer.view(),
-            self.buffer.size().min(self.maximum),
-            &mut self.request,
-        )
+    fn view(&self) -> (&[u8], usize) {
+        (self.buffer.view(), self.buffer.size().min(self.maximum))
     }
 
-    fn set_offset(&mut self, offset: i64) {
-        self.buffer.set_offset(offset);
+    fn resume_buffered(&mut self) -> bool {
+        self.socket.edit(|socket| {
+            let flags = socket.framing_entry_flags(|| false);
+            socket.clear_recv_skip();
+            flags & swoole_rs_framing::recv::FLAG_SKIP != 0
+        })
     }
 
     fn extend(&mut self, size: usize) -> bool {
@@ -64,19 +65,27 @@ impl<D: FnMut(SendData<'_>) -> bool, A: Fn(usize) -> bool> RespConnection for Co
         true
     }
 
-    fn dispatch(&mut self) -> Dispatched {
-        if !(self.dispatch)(SendData::new(DataHead::default(), self.buffer.view())) {
+    fn dispatch(&mut self, frame: std::ops::Range<usize>) -> Dispatched {
+        let end = frame.end;
+        let Some(data) = self.buffer.view().get(frame) else {
             return Dispatched::Failed;
+        };
+        let status = (self.dispatch)(SendData::new(DataHead::default(), data));
+        if status == Dispatched::Failed {
+            return status;
         }
-        if self.socket.read(SocketFields::has_left_reactor) {
-            Dispatched::Removed
-        } else {
-            Dispatched::Kept
+        if status == Dispatched::Removed || self.socket.read(SocketFields::has_left_reactor) {
+            if end < self.buffer.len() {
+                self.socket.edit(SocketFields::skip_next_recv);
+            }
+            return Dispatched::Removed;
         }
+        Dispatched::Kept
     }
 
-    fn clear(&mut self) {
-        self.buffer.clear();
+    fn reduce(&mut self, consumed: usize) {
+        self.buffer
+            .reduce(i64::try_from(consumed).unwrap_or(i64::MAX));
     }
 }
 
@@ -89,14 +98,13 @@ pub(crate) fn recv_packet<'a>(
     max_length: u32,
     socket: Socket<'a>,
     buffer: &'a mut StringBuffer,
-    dispatch: impl FnMut(SendData<'_>) -> bool,
+    dispatch: impl FnMut(SendData<'_>) -> Dispatched,
     admits: impl Fn(usize) -> bool,
 ) -> bool {
     let mut connection = Connection {
         socket,
         buffer,
         maximum: max_length as usize,
-        request: RespRequest::default(),
         dispatch,
         admits,
     };
@@ -112,6 +120,37 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use swoole_rs_clients::protocol::Protocol;
     use swoole_rs_corebase::reactor::SocketRecord;
+
+    #[test]
+    fn paused_pipeline_resumes_before_reading_again() {
+        let command = b"*1\r\n$4\r\nPING\r\n";
+        let (mut peer, reader) = UnixStream::pair().unwrap();
+        peer.write_all(&command.repeat(2)).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut record = SocketRecord::new();
+        record.fd = reader.as_raw_fd();
+        record.socket_type = 5;
+        let socket = Socket::new(&mut record);
+        let mut buffer = StringBuffer::EMPTY;
+        buffer.alloc(128, None);
+        let mut packages = 0;
+        for status in [Dispatched::Removed, Dispatched::Kept] {
+            assert!(recv_packet(
+                128,
+                socket,
+                &mut buffer,
+                |packet| {
+                    assert_eq!(packet.payload(), command);
+                    packages += 1;
+                    status
+                },
+                |_| true
+            ));
+        }
+        assert_eq!(packages, 2);
+        assert!(buffer.is_empty());
+        buffer.dispose();
+    }
 
     #[test]
     fn package_limit_bounds_each_socket_read() {
@@ -135,7 +174,7 @@ mod tests {
                 |packet| {
                     assert_eq!(packet.payload(), command);
                     packages += 1;
-                    true
+                    Dispatched::Kept
                 },
                 |_| true,
             ));
@@ -215,7 +254,7 @@ mod tests {
                 &mut buffer,
                 |_| {
                     packages += 1;
-                    true
+                    Dispatched::Kept
                 },
                 admits,
             );

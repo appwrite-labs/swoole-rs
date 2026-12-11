@@ -205,7 +205,7 @@ pub mod http_proxy {
             lengths: *mut [usize; 3],
         ) -> i32;
         /// Upstream `HttpProxy::get_auth_str` over these credentials into
-        /// `output` (capacity 512); `error` is errno after it, EINTR before.
+        /// `output` (capacity for the full Base64 result); `error` is errno after it, EINTR before.
         #[link_name = "swr_oracle_http_proxy_auth"]
         pub fn auth(
             user: *const u8,
@@ -464,14 +464,13 @@ pub mod resp_stream {
     }
 
     /// Runs one engine's `recv_packet` over the stream until it fails or the
-    /// chunks are drained, writing each call's result and request state, each
+    /// chunks are drained, writing each call's result, each
     /// package and the final buffer length and offset to `out`. Returns the log's
     /// full length. `upstream` is the pinned redis.cc.
     pub use self::swr_oracle_resp_stream_upstream as UPSTREAM;
     /// [`UPSTREAM`] with errno in the log: each call starts with it at `EDOM`, and the
     /// log gains `E<errno>` after each package and each call's result, `L<length>O<offset>`
-    /// of the buffer after each call, and the request state (with its offset last)
-    /// after a failed call too.
+    /// of the buffer after each call, including failed calls.
     pub use self::swr_oracle_resp_trace_upstream as UPSTREAM_TRACE;
 }
 

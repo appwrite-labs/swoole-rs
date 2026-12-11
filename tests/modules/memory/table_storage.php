@@ -15,11 +15,11 @@ for ($width = 1; $width <= 17; ++$width) {
     storage_require($table->column('integer', Swoole\Table::TYPE_INT), 'integer column');
     storage_require($table->column('binary', Swoole\Table::TYPE_STRING, $width), 'binary column');
     storage_require($table->create(), 'create');
-    // PHP rounds requested string capacity to8 before the4-byte length prefix.
+    // PHP rounds requested string capacity to 8 before the 4-byte length prefix.
     $rounded = ($width + 7) & ~7;
-    // Table::calc_memory_size at conflict proportion 1.0: 128 aligned rows (88-byte header,
+    // Table::calc_memory_size at conflict proportion 1.0: 128 aligned rows (80-byte header,
     // integer, length-prefixed string), the 64 conflict slices and their pool, 64 index slots.
-    $legacy_pool = 128 * ((88 + 8 + $rounded + 4 + 7) & ~7) + 64 * 24 + 48 + 64 * 8;
+    $legacy_pool = 128 * ((80 + 8 + $rounded + 4 + 7) & ~7) + 64 * 24 + 48 + 64 * 8;
     storage_require($table->getMemorySize() === $legacy_pool, 'legacy reported pool bytes');
     storage_require($table->memorySize === $legacy_pool, 'memorySize property');
     $memory[] = [$width, $legacy_pool];

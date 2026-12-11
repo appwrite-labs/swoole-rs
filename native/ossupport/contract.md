@@ -9,7 +9,7 @@ sendfile and entropy.
 
 `crates/corebase/src/ossupport/pool.rs` is upstream's `async::ThreadPool`: one process-wide
 pool (created on first `Pool::acquire` with that call's configuration,
-restarted after a full shutdown), its queue, `std::thread` workers, growth
+restarted with fresh activity counters after a full shutdown), its queue, `std::thread` workers, growth
 scheduling and idle retirement. Each `AsyncThreads` holds one reference; the last
 release shuts the pool down and joins every worker, as upstream's `use_count() == 1`.
 
@@ -18,15 +18,13 @@ Event tokens are `AsyncEvent` pointers the pool never dereferences. Its hooks
 and the dispatcher. `Co::stats()` reads the counts through `async_threads::stats`.
 `execute` runs the handler
 over a copy (missing handler wins over canceled; the dispatcher may set `canceled`,
-atomically, meanwhile), keeps its `error` and `retval`, and writes the event to its pipe; `retire`
-sends the idle worker's key to the default pipe, whose callback joins it with
-`Pool::join`. `pool::complete` reads up to 128 tokens from the
+atomically, meanwhile), keeps its `error` and `retval`, and writes the event to its pipe. An idle non-core worker
+hands its join handle to the pool under the queue lock. Another worker or the
+last pool release takes it and joins it outside the lock, as in Swoole 6.3.1. `pool::complete` reads up to 128 tokens from the
 reactor's end of the pipe and hands each to the completion callback. Each pool
 copy of an event holds a reference to its request's resolver record, so a request
-that times out may go first. Defaults, scheduling and the whole-second idle wait match
-upstream v6.2.4. Workers get an 8 MiB stack. Known remaining issues: the
-unsynchronized `canceled` field and the retirement leak in
-[retirement-shutdown-gap.md](retirement-shutdown-gap.md).
+that times out may go first. Workers get an 8 MiB stack. The retirement handoff needs no
+reactor pipe notification and avoids the former [shutdown gap](retirement-shutdown-gap.md).
 
 ## File, sendfile and entropy
 

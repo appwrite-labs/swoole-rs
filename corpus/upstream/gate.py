@@ -133,9 +133,6 @@ PENDING_PORTS = {
         'swoole_server/command_worker_exit.phpt',
         'swoole_server/task/finish_unpack_failure.phpt',
     ],
-    6203: [
-        'swoole_redis_server/pipeline.phpt',
-    ],
     6204: [
         'swoole_ssh2/ssh2_sftp_append_create_modes.phpt',
         'swoole_ssh2/ssh2_sftp_read_then_write.phpt',

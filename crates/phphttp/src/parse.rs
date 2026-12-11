@@ -582,8 +582,8 @@ pub(crate) fn parse_piece(state: &mut State, data: &[u8]) -> Option<usize> {
     let appended = bytes.get(bytes.len() - data.len()..).unwrap_or_default();
     let parsed = execute(state, Some(bytes), appended, limit);
     // A pipelined request belongs to the caller. Keep the original allocation
-    // alive through the callbacks and publish only the consumed prefix.
-    if parsed < appended.len() {
+    // alive through callbacks. On parse errors getData retains the full input.
+    if state.completed && parsed < appended.len() {
         let end = bytes.len() - appended.len() + parsed;
         state.request.zdata = stringl(bytes.get(..end)?);
     }

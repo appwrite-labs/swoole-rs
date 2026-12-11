@@ -112,13 +112,11 @@ shared across `fork()` as upstream's are: the header (`size_of::<Table>()` bytes
 create, the arena (`arena_size()` bytes from `sw_shm_malloc`). `Table::destroy`
 frees the rest and returns the arena for the caller to free with the header.
 
-- Rows: 88-byte header (next at 16, key at 24) and the
-  column data. Rows are padded to 8 bytes in the arena so lock words and links are
-  aligned; `calc_memory_size`/`get_memory_size` and the slice counts still report
-  upstream's unpadded accounting.
-- Row locks are upstream's spin lock: spin when there is more than one CPU, take
-  over a lock whose owner is gone (`kill(pid, 0)` and `ESRCH`) or held for more
-  than 2000 ms, and log upstream's warning through the host's warning callback.
+- Each row has an 80-byte header followed by column data. Both the arena and
+  the reported memory size include padding to an 8-byte row stride.
+- The 32-bit row lock holds the owner's PID or zero when unlocked. Waiters spin
+  on multicore hosts. A waiter takes over only after the owner has died
+  (`kill(pid, 0)` returns `ESRCH`) and logs the recovery through the warning callback.
 - Keys are cut to 63 bytes and hashed by the host's callback (`swoole_hash_php`,
   or Zend's string hash for `Swoole\Table`). `set` returns null with the bucket
   still locked when the collision pool is exhausted, after counting the

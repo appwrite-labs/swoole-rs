@@ -27,8 +27,8 @@ def bulk(value):
 
 
 def cases():
-    # The original receiver counts bulk strings, excluding nulls and integers.
-    # A final bulk ensures those parameters arrive before dispatch even on split TCP.
+    # The frame count includes nulls and integers as well as bulk strings.
+    # Keep a final bulk to check that the earlier parameters retain their order.
     tail = b'tail'
     values = [
         ('empty', [b'']), ('binary', [b'a\0b\r\nc']),
@@ -55,12 +55,12 @@ def cases():
                 else:
                     fields.append(bulk(value))
                     typed.append(['string', base64.b64encode(value).decode()])
-            count = 1 + sum(isinstance(value, bytes) for value in all_params)
+            count = len(fields)
             wire = b'*' + str(count).encode() + b'\r\n' + b''.join(fields)
             # The unknown-command reply prints the command up to its first NUL.
             yield command.hex() + '-' + name, wire, [label, typed] if label else b"-ERR unknown command 'ECHO'\r\n"
     for prefix, expected in [(b':17\r\n', ['int', 17]), (b'$-1\r\n', ['null', None])]:
-        yield 'before-command-' + expected[0], b'*2\r\n' + prefix + bulk(b'ECHO') + bulk(tail), ['ECHO', [expected, ['string', base64.b64encode(tail).decode()]]]
+        yield 'before-command-' + expected[0], b'*3\r\n' + prefix + bulk(b'ECHO') + bulk(tail), ['ECHO', [expected, ['string', base64.b64encode(tail).decode()]]]
     for index, (number, expected) in enumerate([
         (b'00017', 17), (b'-0002', -2), (b'2147483647', 2147483647), (b'-2147483647', -2147483647),
         # Not decimal digits after an optional minus, or a magnitude above INT32_MAX: the connection closes.
@@ -68,7 +68,7 @@ def cases():
         (b'9223372036854775808', None), (b'-9223372036854775809', None),
         (b'999999999999999999999999999999999999', None),
     ]):
-        wire = b'*2\r\n' + bulk(b'ECHO') + b':' + number + b'\r\n' + bulk(tail)
+        wire = b'*3\r\n' + bulk(b'ECHO') + b':' + number + b'\r\n' + bulk(tail)
         yield 'number-' + str(index), wire, expected is not None and [
             'ECHO', [['int', expected], ['string', base64.b64encode(tail).decode()]]]
 

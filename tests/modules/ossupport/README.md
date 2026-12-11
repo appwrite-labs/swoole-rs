@@ -22,8 +22,9 @@ including both initially blocked and unblocked signal masks.
 no reader, and teardown while another reactor retains the shared pool. Cancellation
 handles stay valid through reclamation; queued jobs are withdrawn, active jobs
 finish before teardown returns, and the surviving reactor receives its callback
-on its origin thread. Closing the default reactor with an unread retirement notice
-joins the idle worker and clears the shared pool's pending retirement. `pool_shutdown.rs` verifies queued tokens are discarded
+on its origin thread. A blocked core worker leaves a retirement pending until it can
+join the idle worker. Another reactor may close before or after that join without
+receiving a retirement event or holding up the pool. `pool_shutdown.rs` verifies queued tokens are discarded
 exactly once and cannot execute after pool restart. Run these with
 `cargo test -p swoole-rs-corebase --lib offload` and
 `cargo test -p swoole-rs-corebase --lib ossupport::pool::shutdown_tests`.
