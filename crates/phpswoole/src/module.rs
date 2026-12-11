@@ -657,7 +657,8 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rinit(_kind: c_int, request: Request<'
     globals.req_status.set(ReqStatus::RinitBegin);
     // Task files go to `sys_get_temp_dir()`: `/tmp` does not exist everywhere
     // (Android, termux).
-    swoole_rs_corebase::set_task_tmpdir(swr_zend_temporary_directory().get());
+    // Startup keeps the current template when the directory is unusable.
+    let _configured = swoole_rs_corebase::set_task_tmpdir(swr_zend_temporary_directory().get());
     php_swoole_register_shutdown_function(c"swoole_internal_call_user_shutdown_begin");
     if globals.enable_library.get() && swr_zend_compiling_preload() == 0 {
         // xdebug hooks zend_execute_ex, under which the library does not load

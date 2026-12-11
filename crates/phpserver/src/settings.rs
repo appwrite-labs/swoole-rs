@@ -4,7 +4,7 @@
 use crate::lifecycle::ServerObject;
 use crate::server::{server, set_last_error};
 use std::{
-    ffi::{CStr, CString, c_int},
+    ffi::{CStr, c_int},
     sync::atomic::Ordering,
 };
 use swoole_rs_corebase::CCast;
@@ -378,11 +378,25 @@ fn finish(
 /// Parse options in upstream order, holding the bootstrap until the port accepts its settings.
 fn options(s: &Settings, object: ServerObject<'_>) -> Result<Option<ZString>, Stop> {
     use field as f;
-    // php_swoole_set_global_option, _coroutine_option and _aio_option; the
-    // first defers its fatal error for a size that does not parse.
     let Some(vht) = s.vht else {
         return Ok(None);
     };
+    if let Some(value) = s.get(c"task_tmpdir") {
+        let dir = value.string();
+        checked()?;
+        let Ok(dir) = CStr::from_bytes_with_nul(dir.bytes_with_nul()) else {
+            swoole_rs_corebase::log::warning(
+                c"swoole_set_task_tmpdir",
+                format_args!("task tmp_dir must not contain null bytes"),
+            );
+            return Err(Stop);
+        };
+        if !swoole_rs_corebase::set_task_tmpdir(dir) {
+            return Err(Stop);
+        }
+    }
+    // php_swoole_set_global_option, _coroutine_option and _aio_option; the
+    // first defers its fatal error for a size that does not parse.
     if !swoole_rs_phpswoole::set_global(vht) {
         return Err(Stop);
     }
@@ -514,10 +528,6 @@ fn workers(s: &Settings) -> Step {
         i64::from(u32::MAX),
     )?;
     s.clamped(c"task_ipc_mode", f::TASK_IPC_MODE, 0, i64::from(u8::MAX))?;
-    s.string_option(c"task_tmpdir", |dir| {
-        let dir = dir.split(|&b| b == 0).next().unwrap_or_default();
-        swoole_rs_corebase::set_task_tmpdir(&CString::new(dir).unwrap_or_default());
-    })?;
     if let Some(value) = s.get(c"task_max_request") {
         let v = Settings::long(value)?.clamp(0, i64::from(u32::MAX));
         s.set(f::TASK_MAX_REQUEST, v);
