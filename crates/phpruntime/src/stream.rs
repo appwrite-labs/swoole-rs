@@ -943,11 +943,8 @@ fn xport_api(stream: Stream<'_>, socket: &Socket, xport: Xport<'_>) -> Result<()
             }
             let mut room = recv.map(ReadVec::fill);
             let buffer = room.as_mut().map_or(&mut [][..], Fill::slots);
-            let received = if p.inputs.flags & STREAM_PEEK == STREAM_PEEK {
-                socket.recv(RecvOp::Peek, buffer)
-            } else {
-                recvfrom(socket, p, buffer)
-            };
+            let wait = socket.has_ssl() || stream.net().is_some_and(NetStream::wait_for_io);
+            let received = recvfrom(socket, p, buffer, wait);
             p.outputs.returncode = received.map_or(-1, usize::cast_signed).c_cast::<c_int>();
         }
         xport::SHUTDOWN => {
@@ -1140,13 +1137,26 @@ fn recvfrom(
     socket: &Socket,
     param: &mut php_stream_xport_param,
     buffer: &mut [MaybeUninit<u8>],
+    wait: bool,
 ) -> Option<usize> {
     let (want_textaddr, want_addr) = (param.want_textaddr() != 0, param.want_addr() != 0);
-    if !want_textaddr && !want_addr {
-        return socket.recv(RecvOp::Recv, buffer);
-    }
+    let want_peer = want_textaddr || want_addr;
+    let peek = param.inputs.flags & STREAM_PEEK != 0;
     let mut peer = SocketAddress::default();
-    let received = socket.recvfrom(buffer, &mut peer);
+    let received = if wait {
+        if peek || !want_peer {
+            return socket.recv(if peek { RecvOp::Peek } else { RecvOp::Recv }, buffer);
+        }
+        socket.recvfrom(buffer, &mut peer)
+    } else {
+        let flags = libc::MSG_DONTWAIT | if peek { libc::MSG_PEEK } else { 0 };
+        let result = Fill::new(buffer).recvfrom(socket.fd(), flags, &mut peer);
+        socket.set_error(if result.is_none() { errno() } else { 0 });
+        result
+    }?;
+    if !want_peer {
+        return Some(received);
+    }
     if peer.len != 0 {
         populate_name(param, &peer.addr, peer.len);
     } else {
@@ -1159,7 +1169,7 @@ fn recvfrom(
             param.outputs.addrlen = 0;
         }
     }
-    received
+    Some(received)
 }
 
 /// `socket_enable_crypto`: whether it succeeded (upstream's 1, else -1).
