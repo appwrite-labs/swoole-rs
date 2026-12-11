@@ -290,10 +290,10 @@ impl Fresh {
     }
 }
 
-/// `php_stream_alloc(ops, abstract, persistent_id, "r+")` of `socket` with these
+/// `php_stream_alloc(ops, abstract, persistent_id, "r+")` of `net` with these
 /// operations; none (the socket freed) if it fails.
 fn alloc(
-    socket: Rc<Socket>,
+    net: NetStream,
     persistent_id: Option<Text<'_>>,
     unix_stream: bool,
 ) -> Result<Option<Fresh>, Bailout> {
@@ -303,7 +303,7 @@ fn alloc(
     }
     if let Some(fresh) = &stream {
         // The stream owns its NetStream from here until its close takes it back.
-        let net = Box::into_raw(Box::new(NetStream::new(socket)));
+        let net = Box::into_raw(Box::new(net));
         fresh
             .stream()
             .fields(|stream| stream.abstract_ = net.cast());
@@ -1059,10 +1059,11 @@ fn accept(
 ) -> Result<bool, Bailout> {
     param.outputs.client = ptr::null_mut();
     let nodelay = option_true(stream, c"socket", c"tcp_nodelay");
-    if let Some(time) = time {
-        socket.set_timeout(seconds(time), TimeoutKind::READ);
-    }
-    let mut client = socket.accept();
+    let Some(listener) = stream.net() else {
+        return Ok(false);
+    };
+    let stream_timeout = listener.native.get().timeout;
+    let mut client = socket.accept(time.map_or(0.0, seconds));
     if let Some(connection) = &client
         && connection.ssl_enabled()
         && !connection.ssl_handshake()
@@ -1086,7 +1087,9 @@ fn accept(
     if nodelay {
         client.set_nodelay(1);
     }
-    let Some(connection) = alloc(Rc::new(client), None, false)? else {
+    let net = NetStream::new(Rc::new(client));
+    net.edit(|native| native.timeout = stream_timeout);
+    let Some(connection) = alloc(net, None, false)? else {
         return Ok(false);
     };
     connection.stream().fields(|client| {
@@ -1351,7 +1354,11 @@ pub(crate) extern "C" fn transport_factory_body(
             };
             socket.set_zero_copy();
             let socket = Rc::new(socket);
-            let Some(stream) = alloc(Rc::clone(&socket), persistent, kind == kind::UNIX_STREAM)?
+            let Some(stream) = alloc(
+                NetStream::new(Rc::clone(&socket)),
+                persistent,
+                kind == kind::UNIX_STREAM,
+            )?
             else {
                 return Ok(ptr::null_mut());
             };
@@ -1421,7 +1428,7 @@ fn stream_from_socket(
     if seconds > 0 {
         socket.set_timeout(seconds.c_cast::<f64>(), TimeoutKind::ALL);
     }
-    let stream = alloc(Rc::new(socket), None, false)?;
+    let stream = alloc(NetStream::new(Rc::new(socket)), None, false)?;
     if let Some(stream) = &stream {
         stream.stream().fields(|stream| {
             stream.flags |= PHP_STREAM_FLAG_AVOID_BLOCKING;

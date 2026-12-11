@@ -246,15 +246,15 @@ impl Co {
 
     /// `accept`'s connection as a new native socket. The socket is available.
     fn accepted(self, timeout: f64) -> Option<OwnedCo> {
-        #[cfg(feature = "iouring")]
-        if let Some(n) = ring::with(self, |ops| ring::accept(self, ops)) {
-            return n;
-        }
         let timeout = if timeout == 0.0 {
             self.read_timeout()
         } else {
             timeout
         };
+        #[cfg(feature = "iouring")]
+        if let Some(n) = ring::with(self, |ops| ring::accept(self, ops, timeout)) {
+            return n;
+        }
         let mut state = Accepting {
             socket: self,
             timeout,
