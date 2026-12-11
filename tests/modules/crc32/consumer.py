@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual non-IPv4 datagram dispatch through the pinned CRC32 native caller."""
+"""Check UDP6 worker selection against an independently computed CRC32."""
 import argparse
 import hashlib
 import json
@@ -43,11 +43,10 @@ def main():
             assert select.select([process.stdout], [], [], 10)[0], 'Server readiness timeout'
             line = process.stdout.readline()
             assert line == 'READY\n', 'Server startup failed: ' + line
-            # Pinned Address::get_addr returns a textual thread-local buffer,
-            # while the caller supplies sockaddr_in6 length (28), not strlen.
-            # This fresh reactor only formats ::1, so its zero-initialized tail
-            # is deterministic. Do not silently correct this native policy.
-            address_bytes = b'::1' + bytes(25)
+            address_bytes = socket.inet_pton(socket.AF_INET6, '::1')
+            if manifest.get('record_type') == 'observed_reference_identity' and manifest['engine']['swoole'] == '6.3.0':
+                # Native v6.3.0 hashes 28 bytes from the fresh reactor's IPv6 text buffer.
+                address_bytes = b'::1' + bytes(25)
             expected = zlib.crc32(address_bytes) % 5
             assert expected != 0, 'Fixture must distinguish a stubbed-zero CRC dispatch'
             rows = []

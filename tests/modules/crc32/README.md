@@ -2,9 +2,8 @@
 
 The CRC32 crate computes reflected IEEE CRC32 with a compile-time slicing-by-eight
 table and explicit little-endian loads. The Rust server calls `crc32` directly
-from `DgramPacket::sender` in `crates/server/src/reactor_entry.rs`. For non-IPv4
-datagrams it hashes the sender's host text using the socket address length
-(28 bytes for IPv6) to select the worker.
+from `DgramPacket::sender` in `crates/server/src/reactor_entry.rs`. For UDP6 it hashes the sender's
+16-byte IPv6 address. For Unix datagrams it hashes the peer name.
 
 ## Differential
 
@@ -24,8 +23,8 @@ as `hash_crc32`, with the same input and expected value.
 `consumer.py --extension EXTENSION --manifest IDENTITY --output REPORT` starts a
 real Swoole UDP6 server in process mode (`consumer.php`) and checks that 56
 binary messages from eight clients reach the independently computed CRC32
-worker, and that eight empty datagrams get no callback (pinned recvfrom's
-`ret <= 0` branch).
+worker, and that eight empty datagrams get no callback.
 
-`crc32-consumers-*` runs it. No PHPT dispatches non-IPv4 datagrams across more
-than one worker, so this is the only coverage of that path.
+The `crc32-consumers-*` gates run this check. For a native v6.3.0 reference
+identity the expected checksum uses 28 bytes of IPv6 text and padding. Cargo
+and native v6.3.1 use the packed address.
