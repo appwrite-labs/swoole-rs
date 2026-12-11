@@ -468,11 +468,11 @@ pub mod co {
     /// `close()` inside `zend_try`.
     /// # Errors
     /// A close hook bailed out.
-    pub fn close_trapped(socket: Co) -> Result<bool, Bailout> {
+    pub fn close_trapped(socket: Co, release: bool) -> Result<bool, Bailout> {
         let mut closed = false;
         // The body holds a `Copy` handle and the result slot; the close may resume
         // coroutines that run PHP.
-        swoole_rs_zend::contain_with(|| closed = socket.close())?;
+        swoole_rs_zend::contain_with(|| closed = socket.close_stream(release))?;
         Ok(closed)
     }
 

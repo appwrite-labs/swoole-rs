@@ -23,15 +23,18 @@ pub(super) fn release(data: &mut Data) -> Result<(), Bailout> {
     freed.and(socket.free())
 }
 
-/// Free the length callback, then close an imported stream or the owned core socket.
-pub(super) fn close(sock: Sock, socket: Co) -> Result<(), Bailout> {
-    socket.free_length_callable()?;
-    if !Owned::close_imported_stream(&sock.data().stream)? {
-        return socket.close_trapped();
+/// The PHP method holds the socket object during cancellation and release.
+/// Detach the imported descriptor before its stream destructor can reenter.
+pub(super) fn close(sock: Sock, socket: Co) -> Result<bool, Bailout> {
+    let imported = sock.data().has_stream();
+    if !socket.close_trapped(!imported)? {
+        return Ok(false);
     }
-    // The imported stream closed the fd; the core socket must no longer own it.
-    socket.move_fd();
-    Ok(())
+    if imported {
+        Owned::close_imported_stream(&sock.data().stream)?;
+    }
+    socket.free_length_callable()?;
+    Ok(true)
 }
 
 /// Construct the PHP object over an already allocated core socket, which it

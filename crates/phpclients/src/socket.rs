@@ -842,7 +842,14 @@ fn close(call: &Call) {
         return;
     };
     match owner::close(sock, socket) {
-        Ok(()) => call.set_bool(true),
+        Ok(closed) => {
+            if closed {
+                set_error(call, 0, c"");
+            } else {
+                sync(call, socket);
+            }
+            call.set_bool(closed);
+        }
         Err(error) => error.defer(),
     }
 }

@@ -43,9 +43,6 @@ const POLL_TIMEOUT: f64 = 0.1;
 
 static BLOCKING: AtomicBool = AtomicBool::new(true);
 
-/// `SW_ERROR_CO_TIMEDOUT`: the last error a timed-out wait leaves.
-const CO_TIMEDOUT: c_int = swoole_rs_error::ErrorCode::SW_ERROR_CO_TIMEDOUT as c_int;
-
 /// A connection the driver handed over: live, as libpq's own calls require,
 /// for as long as the value is used. The exports take it in place of
 /// `PGconn *`.
@@ -294,7 +291,7 @@ fn socket_poll(conn: Conn, event: Events) -> Option<bool> {
         return Some(true);
     }
     let code = swoole_rs_corebase::log::last_error();
-    if code == CO_TIMEDOUT {
+    if code == libc::ETIMEDOUT {
         return Some(false);
     }
     with_io_errors(|errors| {

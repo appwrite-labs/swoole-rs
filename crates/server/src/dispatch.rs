@@ -438,8 +438,7 @@ fn import_sockets(
     start: impl FnOnce() -> Option<c_int>,
 ) -> u32 {
     let origin = c"Server::add_systemd_socket";
-    // Upstream compares an unset `LISTEN_PID` with an indeterminate value; treat it as foreign.
-    if listen_pid.is_none() {
+    if listen_pid != Some(swoole_rs_corebase::sys::getpid()) {
         swoole_rs_corebase::log::warning(origin, format_args!("invalid LISTEN_PID"));
         return 0;
     }
@@ -807,24 +806,30 @@ mod tests {
         let live = LiveServer::new();
         let serv = live.server();
         let before = serv.ports().len();
+        let pid = swoole_rs_corebase::sys::getpid();
+        assert_eq!(
+            import_sockets(serv, Some(pid - 1), || unreachable!(), || unreachable!()),
+            0,
+            "foreign LISTEN_PID"
+        );
         assert_eq!(
             import_sockets(serv, None, || unreachable!(), || unreachable!()),
             0,
             "no LISTEN_PID"
         );
         assert_eq!(
-            import_sockets(serv, Some(1), || None, || unreachable!()),
+            import_sockets(serv, Some(pid), || None, || unreachable!()),
             0,
             "no LISTEN_FDS"
         );
         assert_eq!(
-            import_sockets(serv, Some(1), || Some(3), || Some(-1)),
+            import_sockets(serv, Some(pid), || Some(3), || Some(-1)),
             0,
             "bad start"
         );
         assert_eq!(serv.ports().len(), before);
         assert_eq!(
-            import_sockets(serv, Some(1), || Some(3), || None),
+            import_sockets(serv, Some(pid), || Some(3), || None),
             2,
             "from fd 3; 5 refused"
         );

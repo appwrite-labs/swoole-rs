@@ -414,20 +414,22 @@ impl IdleSocket {
         }];
         fd >= 0 && matches!(sys::poll(&mut event, 0), Ok(0))
     }
+}
 
+impl SocketFields {
     /// Transfer the descriptor from an idle synchronous socket.
     #[must_use]
-    pub fn take(socket: &mut SocketFields) -> Self {
-        Self(std::mem::replace(&mut socket.fd, -1))
+    pub fn park_idle(&mut self) -> IdleSocket {
+        IdleSocket(std::mem::replace(&mut self.fd, -1))
     }
 
     /// Replace a fresh socket, closing its unused descriptor on return.
     #[must_use]
-    pub fn resume(mut self, socket: &mut SocketFields) -> bool {
-        if !Self::quiet(self.0) {
+    pub fn resume_idle(&mut self, mut idle: IdleSocket) -> bool {
+        if !IdleSocket::quiet(idle.0) {
             return false;
         }
-        std::mem::swap(&mut self.0, &mut socket.fd);
+        std::mem::swap(&mut self.fd, &mut idle.0);
         true
     }
 }

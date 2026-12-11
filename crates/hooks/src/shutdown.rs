@@ -29,7 +29,7 @@ pub struct SocketFlags {
     pub write: bool,
 }
 
-/// One coroutine socket's state, a cell per field: every field is a copy, so a
+/// One coroutine socket's state, a cell per field: a
 /// shared borrow reads and writes it. Native code holds it only as a pointer.
 pub struct SocketState {
     pub(crate) flags: Cell<SocketFlags>,
@@ -38,8 +38,10 @@ pub struct SocketState {
     write_co: Cell<*mut c_void>,
     /// The socket wait's park. Other operations use their own canceler instead.
     wakers: [Cell<Option<swoole_rs_corebase::coroutine::Waker>>; 2],
-    /// A stream closer parked until the last I/O binding has been released.
-    pub(crate) drain: Cell<Option<Waker>>,
+    /// Only the first closer cancels I/O and releases the descriptor.
+    drain: Cell<Option<Waker>>,
+    joiners: Cell<Vec<Waker>>,
+    closing: Cell<bool>,
     /// `want_event`: the direction a TLS wait added instead of its own, or none.
     pub(crate) want: Cell<Events>,
     /// The read and the write wait's retry state.
@@ -71,6 +73,8 @@ impl SocketState {
             write_co: Cell::new(core::ptr::null_mut()),
             wakers: [const { Cell::new(None) }; 2],
             drain: Cell::new(None),
+            joiners: Cell::new(Vec::new()),
+            closing: Cell::new(false),
             want: Cell::new(Events::NONE),
             retries: [const { Cell::new(Retry::None) }; 2],
             timers: [const { Cell::new(WaitTimer::None) }; 2],
@@ -114,6 +118,41 @@ impl SocketState {
             && self.bound_co(Events::RDWR).is_null()
             && let Some(waker) = self.drain.take()
         {
+            _ = swoole_event_defer_value(Drained(waker));
+        }
+    }
+
+    /// Only the first caller performs the close. Other coroutines wait until
+    /// the descriptor has been released, even if resumed early.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only the first closer releases the waiting coroutines"
+    )]
+    pub(crate) fn begin_close(&self, co: *mut c_void) -> bool {
+        if !self.closing.replace(true) {
+            return true;
+        }
+        while !co.is_null() && self.closing.get() {
+            _ = swoole_rs_corebase::coroutine::park(
+                co,
+                swoole_rs_corebase::timer::Deadline::never(),
+                |waker| {
+                    let mut waiters = self.joiners.take();
+                    waiters.push(waker);
+                    self.joiners.set(waiters);
+                },
+            );
+        }
+        false
+    }
+
+    pub(crate) fn arm_close(&self, waker: Waker) {
+        self.drain.set(Some(waker));
+    }
+
+    pub(crate) fn finish_close(&self) {
+        self.closing.set(false);
+        for waker in self.joiners.take() {
             _ = swoole_event_defer_value(Drained(waker));
         }
     }

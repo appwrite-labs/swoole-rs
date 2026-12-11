@@ -132,7 +132,7 @@ struct Table {
     originals: HashMap<Box<[u8]>, (zif_handler, *mut zend_internal_arg_info)>,
     /// `child_class_entries`: classes given a parent, by name.
     children: HashMap<Box<[u8]>, ClassRef>,
-    guards: [Option<Guard>; 7],
+    guards: [Option<Guard>; UNSAFE_NAMES.len()],
 }
 
 impl Table {
@@ -383,21 +383,26 @@ pub(crate) fn unsafe_function(call: &Call) -> Result<(), Bailout> {
 }
 
 /// Fixed slots shared by installation, lookup and thread copies.
+const UNSAFE_NAMES: [&CStr; 12] = [
+    c"pcntl_fork",
+    c"pcntl_forkx",
+    c"pcntl_rfork",
+    c"pcntl_wait",
+    c"pcntl_waitid",
+    c"pcntl_waitpid",
+    c"pcntl_alarm",
+    c"pcntl_signal",
+    c"pcntl_sigprocmask",
+    c"pcntl_sigtimedwait",
+    c"pcntl_sigwaitinfo",
+    c"http_get_last_response_headers",
+];
 fn unsafe_names() -> impl Iterator<Item = &'static CStr> {
-    const NAMES: [&CStr; 7] = [
-        c"pcntl_fork",
-        c"pcntl_rfork",
-        c"pcntl_wait",
-        c"pcntl_waitpid",
-        c"pcntl_sigtimedwait",
-        c"pcntl_sigwaitinfo",
-        c"http_get_last_response_headers",
-    ];
     // HTTP wrapper response headers are request-global; Swoole does not
     // isolate them per coroutine.
-    NAMES
+    UNSAFE_NAMES
         .into_iter()
-        .take(if PHP_VERSION_ID >= 80400 { 7 } else { 6 })
+        .take(UNSAFE_NAMES.len() - usize::from(PHP_VERSION_ID < 80400))
 }
 
 /// Install guards at RINIT, before PHP starts child threads. Missing functions

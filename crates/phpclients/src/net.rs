@@ -343,7 +343,7 @@ impl IdleClient {
         if !conn
             .cli()
             .net()
-            .is_some_and(|net| net.edit(|record| self.socket.resume(record)))
+            .is_some_and(|net| net.edit(|record| record.resume_idle(self.socket)))
         {
             return false;
         }
@@ -1446,7 +1446,7 @@ fn close(call: &Call) {
     }
     if conn.shared {
         if let Some(net) = conn.cli().net() {
-            let idle = IdleClient::park(&conn, net.edit(IdleSocket::take), needs_callback);
+            let idle = IdleClient::park(&conn, net.edit(SocketFields::park_idle), needs_callback);
             shared_pool(|pool| pool.put(&conn.key, idle));
         }
         return call.set_bool(true);

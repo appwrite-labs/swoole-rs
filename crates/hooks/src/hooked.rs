@@ -336,11 +336,13 @@ pub extern "C" fn swoole_coroutine_socket_wait_event(
 /// closes on the pool or the ring.
 #[unsafe(no_mangle)]
 pub extern "C" fn swoole_coroutine_close(fd: c_int) -> c_int {
-    if coroutine().is_none() {
-        return sys::close(fd).map_or(-1, |()| 0);
-    }
+    // A FIFO opened inside Coroutine::run may outlive its reactor. Retire
+    // its mapping before libc can reuse the descriptor for another stream.
     if let Some(closed) = socket_map::close(fd, Co::close_mapped) {
         return if closed { 0 } else { -1 };
+    }
+    if coroutine().is_none() {
+        return sys::close(fd).map_or(-1, |()| 0);
     }
     #[cfg(feature = "iouring")]
     if let Some(ring) = crate::stdio::host().and_then(ring) {
@@ -640,6 +642,27 @@ pub(crate) mod tests {
             calls(),
             ["open 2 -1", "free -1 -1", wrapped.as_str(), "free -1 -1"]
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no AF_UNIX sockets")]
+    fn mapped_descriptor_is_retired_even_outside_coroutine() {
+        let mut pair = [0; 2];
+        unsafe {
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()),
+                0
+            );
+            with(Mode::Pool, || {
+                assert_eq!(swoole_coroutine_socket_create(pair[0]), 0);
+            });
+            assert!(socket_map::exists(pair[0]));
+            with(Mode::Here, || {
+                assert_eq!(swoole_coroutine_close(pair[0]), 0);
+            });
+            assert!(!socket_map::exists(pair[0]));
+            libc::close(pair[1]);
+        }
     }
 
     #[test]

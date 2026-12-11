@@ -210,7 +210,7 @@ fn socket_closed(data: &Data, props: Props) {
 /// `client_coro_create_socket`: a `Coroutine\Socket` for the client's
 /// `type`, published in its `socket` and `fd` properties; null on failure,
 /// with errCode/errMsg set.
-fn create_socket(call: &Call, data: &Data, kind: i64) -> Option<Co> {
+fn create_socket(call: &Call, data: &Data, kind: i64) -> Option<(Co, Owned)> {
     let this = props(call)?;
     let created = match crate::socket::owner::create_kind(type_code(kind)) {
         Ok(Some(created)) => created,
@@ -228,7 +228,7 @@ fn create_socket(call: &Call, data: &Data, kind: i64) -> Option<Co> {
     let own = this.own();
     own.long(c"fd", i64::from(socket.handle().sock_fd()));
     own.value(c"socket", &created);
-    data.zsocket.set(created);
+    data.zsocket.set(created.copy());
     // The client by its handle, found again when its socket closes: its drop
     // replaces the hook before it closes the socket, and a client being freed
     // is found no more.
@@ -254,7 +254,7 @@ fn create_socket(call: &Call, data: &Data, kind: i64) -> Option<Co> {
         socket_closed(data, this);
         return None;
     }
-    Some(socket)
+    Some((socket, created))
 }
 
 /// `CLIENT_CORO_GET_SOCKET_SAFE`: the connected socket, and a reference to
@@ -275,7 +275,7 @@ fn connected(call: &Call) -> Option<(Co, Owned)> {
 /// `client_coro_get_socket_for_connect`: create, publish and configure the
 /// client's socket; None (with the error reported) when it has one already, the
 /// port is invalid or creation fails.
-fn socket_for_connect(call: &Call, port: i64) -> Option<Co> {
+fn socket_for_connect(call: &Call, port: i64) -> Option<(Co, Owned)> {
     let data = this(call)?;
     if data.co().is_some() {
         report(call, libc::EISCONN, &strerror(libc::EISCONN));
@@ -287,7 +287,7 @@ fn socket_for_connect(call: &Call, port: i64) -> Option<Co> {
         warn(true, "The port is invalid");
         return None;
     }
-    let socket = create_socket(call, data, kind)?;
+    let (socket, owner) = create_socket(call, data, kind)?;
     let settings = setting(call);
     if let Some(settings) = settings.as_ref().and_then(|value| value.array())
         && !crate::socket_options::socket_set(socket.handle(), settings)
@@ -295,12 +295,15 @@ fn socket_for_connect(call: &Call, port: i64) -> Option<Co> {
         socket.close();
         return None;
     }
-    Some(socket)
+    Some((socket, owner))
 }
 
 /// The socket for a datagram call: the client's, or a new one.
-fn datagram_socket(call: &Call) -> Option<Co> {
-    client_socket(call).or_else(|| socket_for_connect(call, 0))
+fn datagram_socket(call: &Call) -> Option<(Co, Owned)> {
+    if let Some(owner) = this(call)?.zsocket() {
+        return Some((Sock::of(&owner)?.co()?, owner));
+    }
+    socket_for_connect(call, 0)
 }
 
 /// The client's socket, if it has one.
@@ -331,7 +334,12 @@ fn set(call: &Call) {
     let Ok(array) = client_coro::parse_class_swoole_coroutine_client_set(call) else {
         return call.set_bool(false);
     };
-    let socket = client_socket(call);
+    // A settings conversion may call back into PHP and close the client.
+    let owner = this(call).and_then(Data::zsocket);
+    let socket = owner
+        .as_ref()
+        .and_then(|value| Sock::of(value))
+        .and_then(Sock::co);
     // Kept to the end: the destructor of a `package_length_func` this replaces may
     // call set() again, and finds this one complete.
     let _replaced =
@@ -366,12 +374,15 @@ fn connect(call: &Call) {
         warn(true, "The host is empty");
         return call.set_bool(false);
     }
-    let Some(socket) = socket_for_connect(call, port) else {
+    let Some((socket, _hold)) = socket_for_connect(call, port) else {
         return call.set_bool(false);
     };
     if !socket.connect_host(host, port, timeout) {
         report_socket(call, socket);
-        socket.close();
+        // A close that canceled this connect owns descriptor release.
+        if socket.with_net(|net| net.read(SocketFields::close_deferred)) == Some(false) {
+            socket.close();
+        }
         return call.set_bool(false);
     }
     socket.set_timeout(timeout, swoole_rs_corebase::reactor::TimeoutKind::RDWR);
@@ -417,7 +428,7 @@ fn sendto(call: &Call) {
     if data.is_empty() {
         return call.set_bool(false);
     }
-    let Some(socket) = datagram_socket(call) else {
+    let Some((socket, _hold)) = datagram_socket(call) else {
         return call.set_bool(false);
     };
     if socket
@@ -443,7 +454,7 @@ fn recvfrom(call: &mut Call) {
     let Some(length) = usize::try_from(length).ok().filter(|length| *length > 0) else {
         return call.set_bool(false);
     };
-    let Some(socket) = datagram_socket(call) else {
+    let Some((socket, _hold)) = datagram_socket(call) else {
         return call.set_bool(false);
     };
     let mut buffer = ZBuf::with_capacity(length);
@@ -602,11 +613,14 @@ fn close(call: &Call) {
     if let Some(props) = props(call) {
         props.own().bool(c"connected", false);
     }
-    if !socket.close() {
-        report_socket(call, socket);
-        return call.set_bool(false);
+    match socket.close_trapped(true) {
+        Ok(true) => call.set_bool(true),
+        Ok(false) => {
+            report_socket(call, socket);
+            call.set_bool(false);
+        }
+        Err(error) => error.defer(),
     }
-    call.set_bool(true);
 }
 
 /// `enableSSL(): bool`.

@@ -101,6 +101,15 @@ fn take(slot: &AtomicPtr<Listener>, expected: Option<*const Listener>) -> Option
     (!taken.is_null()).then(|| unsafe { Rc::from_raw(taken) })
 }
 
+/// Parent coroutine stacks cannot resume in the child. Forget their wakers
+/// without invoking a destructor belonging to a different thread.
+pub extern "C" fn after_fork(_: *mut c_void) {
+    for slot in &LISTENERS {
+        slot.store(std::ptr::null_mut(), Relaxed);
+    }
+    swoole_rs_corebase::swr_v1_core_set_signal_async_listener_num(0);
+}
+
 /// A wait's listener published in one signal's slot. Dropping it unpublishes the
 /// listener unless a signal or a later wait took the slot first, so the slot never
 /// outlives the wait.

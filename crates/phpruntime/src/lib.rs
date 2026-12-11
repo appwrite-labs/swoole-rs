@@ -210,6 +210,11 @@ mod registration {
 /// `SWOOLE_HOOK_*` constants, native curl, `proc_open`'s resource and the
 /// `async.file` wrapper.
 pub fn php_swoole_runtime_minit(minit: &Minit, #[cfg(feature = "curl")] init_curl: fn(&Minit)) {
+    swoole_rs_corebase::swoole_add_hook(
+        swoole_rs_corebase::HookType::AFTER_FORK,
+        swoole_rs_hooks::wait_signal::after_fork,
+        1,
+    );
     minit.register_static(&RUNTIME, c"Swoole\\Runtime", METHODS.table());
     let features = features();
     let all = flags::all(features & flags::NATIVE_CURL != 0);

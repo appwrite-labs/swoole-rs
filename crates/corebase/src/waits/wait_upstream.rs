@@ -149,6 +149,13 @@ pub extern "C" fn system_waitpid(
     if waited.timed_out {
         crate::set_errno(libc::ETIMEDOUT);
         log::set_last_error(libc::ETIMEDOUT);
+    } else if waited
+        .pid
+        .as_ref()
+        .is_err_and(|error| error.raw_os_error() == Some(libc::EBUSY))
+    {
+        crate::set_errno(libc::EBUSY);
+        log::set_last_error(libc::EBUSY);
     }
     waited.pid.map_or(-1, |pid| pid.unwrap_or(0))
 }

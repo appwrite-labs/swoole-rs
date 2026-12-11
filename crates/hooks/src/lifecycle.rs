@@ -71,7 +71,7 @@ impl Co {
         close(self, SYS)
     }
 
-    /// Close a PHP stream whose owner has detached it and retains its socket
+    /// Close a PHP socket or stream whose caller retains the owner
     /// throughout this call. Ring cancellation can return before the kernel
     /// releases the pending operation's borrowed buffers.
     #[expect(
@@ -94,6 +94,17 @@ impl Co {
             set_err(self, libc::EBADF);
             return false;
         }
+        if !self.with_state(|s| s.begin_close(co)) {
+            set_err(
+                self,
+                if self.is_closed() {
+                    libc::EBADF
+                } else {
+                    CLOSE_WAIT_ERROR
+                },
+            );
+            return false;
+        }
         self.net(SocketFields::defer_close);
         let (reader, writer) =
             self.with_state(|s| (s.bound_co(Events::READ), s.bound_co(Events::WRITE)));
@@ -109,17 +120,26 @@ impl Co {
                 {
                     break;
                 }
+                self.with_state(crate::shutdown::SocketState::finish_close);
+                set_err(
+                    self,
+                    swoole_rs_error::ErrorCode::SW_ERROR_CO_CANNOT_CANCEL as c_int,
+                );
                 return false;
             }
             _ = park(co, Deadline::never(), |waker| {
-                self.with_state(|s| s.drain.set(Some(waker)));
+                self.with_state(|s| s.arm_close(waker));
             });
         }
-        if !release {
+        let closed = if release {
+            self.close()
+        } else {
             self.move_fd();
-            return true;
-        }
-        self.close()
+            true
+        };
+        // PHP retains the owner even if the close hook detached the client.
+        self.with_state(crate::shutdown::SocketState::finish_close);
+        closed
     }
 
     /// A hooked fd leaves the map before its number can be reused. The map
