@@ -146,6 +146,9 @@ PENDING_PORTS = {
         'swoole_ssh2/ssh2_shell_wrapper_terminal.phpt',
         'swoole_ssh2/ssh2_wrapper_terminal_options.phpt',
     ],
+    6207: [
+        'swoole_client_sync/ssl_verify_peer_name.phpt',
+    ],
     6208: [
         'swoole_coroutine/serialize_context_isolation.phpt',
         'swoole_coroutine_system/aio_reconfigure_after_reactor_exit.phpt',
@@ -170,6 +173,12 @@ PENDING_PORTS = {
         'swoole_server/event/shutdown_deadline.phpt',
         'swoole_server/isolation_settings.phpt',
         'swoole_server/protocol_error_close_reset.phpt',
+    ],
+    6213: [
+        'swoole_http2_client_coro/socket_close_during_recv.phpt',
+    ],
+    6214: [
+        'swoole_server/systemd_fds.phpt',
     ],
 }
 PENDING = {f'tests/{test}': issue for issue, tests in PENDING_PORTS.items() for test in tests}
