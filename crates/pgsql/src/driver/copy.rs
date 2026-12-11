@@ -55,7 +55,7 @@ extern "C" fn pdo_pgsql_send_copy_data(
     leaf(|| super::send_copy_data(handle, &row)).unwrap_or(false)
 }
 
-/// Keep the terminator in the same CopyData message as the array row.
+/// Keep the terminator in the same `CopyData` message as the array row.
 fn copy_row(bytes: &[u8]) -> Cow<'_, [u8]> {
     let mut row = Cow::Borrowed(bytes);
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {

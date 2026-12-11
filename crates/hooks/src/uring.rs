@@ -405,8 +405,11 @@ impl Event {
         };
         let id = engine.slots.with_taken(|slots| {
             let id = slots.open()?;
-            if let Some(slot) = slots.slot(id) {
-                slot.futex = futex;
+            // New and recycled slots already have no futex owner.
+            if let Some(word) = futex
+                && let Some(slot) = slots.slot(id)
+            {
+                slot.futex = Some(word);
             }
             Ok::<_, io::Error>(id)
         })?;
