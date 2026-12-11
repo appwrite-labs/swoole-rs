@@ -299,6 +299,8 @@ def plan(args, reports):
             script('phphelpers-module', 'tests/modules/phphelpers/module.py', *php_for('curl'), *engines,
                    '--build-manifest', built, *report('phphelpers-module'))
     if 'httpbindings' in modules:
+        pytest('httpbindings-head-content-length', 'tests/modules/httpbindings/test_head_content_length.py',
+               *php_for('curl'), '--engine', f'cargo={cargo}')
         pytest('httpbindings-coro-length-func', 'tests/modules/httpbindings/test_coro_length_func.py',
                *php_for('curl'), '--engine', f'cargo={cargo}')
     if 'ports' in modules:
