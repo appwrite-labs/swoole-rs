@@ -360,16 +360,17 @@ pub(crate) fn swr_v1_hook_uring_vector(
 }
 
 /// `accept`'s request: the ring's accept into `address` (close-on-exec,
-/// non-blocking) under the read timeout, reading bound to the current coroutine.
+/// non-blocking) under the accept timeout, reading bound to the current coroutine.
 /// A failure sets the socket's error from errno.
 pub(crate) fn accept_descriptor(
     ops: &UringSocketOps<'_>,
     address: &mut SocketAddress,
+    timeout: f64,
 ) -> std::io::Result<c_int> {
     let (host, tls) = (ops.host(), ops.tls);
     let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
     let fd = ops.bound(Events::READ, || {
-        uring::accept(host, tls.fd, address, flags, tls.read_timeout)
+        uring::accept(host, tls.fd, address, flags, timeout)
     });
     fd.inspect_err(|error| {
         (ops.set_err)(ops.socket, error.raw_os_error().unwrap_or(0));
@@ -434,9 +435,9 @@ pub(crate) fn swr_v1_hook_uring_poll(
 /// `UringSocket::accept`'s connection: the ring's accept (under the read timeout,
 /// not the caller's, as upstream) as a new `UringSocket`, or none with the error
 /// set. `socket` is available, in a coroutine, and `ops` is its view.
-pub(crate) fn accept(socket: Co, ops: &UringSocketOps<'_>) -> Option<OwnedCo> {
+pub(crate) fn accept(socket: Co, ops: &UringSocketOps<'_>, timeout: f64) -> Option<OwnedCo> {
     let mut address = SocketAddress::default();
-    let fd = accept_descriptor(ops, &mut address).ok()?;
+    let fd = accept_descriptor(ops, &mut address, timeout).ok()?;
     let mut conn = SocketRecord::with_fd(fd, 0);
     address.kind = socket
         .net(|listener| listener.socket_type)
@@ -451,13 +452,13 @@ pub(crate) fn accept(socket: Co, ops: &UringSocketOps<'_>) -> Option<OwnedCo> {
     Some(client)
 }
 
-/// `UringSocket::sendfile`'s transfer once the file is open: as upstream, `end`
+/// `UringSocket::sendfile`'s transfer once the file is open: as upstream, `length`
 /// bytes from `offset`, through the TLS session when there is one.
 pub(crate) fn sendfile(
     ops: &UringSocketOps<'_>,
     file: c_int,
     offset: libc::off_t,
-    end: usize,
+    length: usize,
 ) -> bool {
     let mut offset = offset;
     let sent = ops.bound(Events::WRITE, || {
@@ -467,12 +468,12 @@ pub(crate) fn sendfile(
                 ops.tls.fd,
                 file,
                 Some(&mut offset),
-                end,
+                length,
                 ops.tls.write_timeout,
             )
             .ok();
         }
-        let (total, warn) = ops.tls.sendfile(file, &mut offset, end, |error| {
+        let (total, warn) = ops.tls.sendfile(file, &mut offset, length, |error| {
             ops.socket.catch_error(error)
         });
         match warn {
@@ -486,7 +487,7 @@ pub(crate) fn sendfile(
         }
         Some(total)
     });
-    sent == Some(end)
+    sent == Some(length)
 }
 
 /// The socket's `ssl_want_read` (bit 0) and `ssl_want_write` (bit 1).
@@ -747,7 +748,12 @@ mod tests {
                 assert_eq!(error, libc::EBADF);
                 swoole_rs_corebase::sys::set_errno(libc::EINTR);
             };
-            let error = accept_descriptor(&server, &mut SocketAddress::default()).unwrap_err();
+            let error = accept_descriptor(
+                &server,
+                &mut SocketAddress::default(),
+                server.tls.read_timeout,
+            )
+            .unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::EBADF));
             assert_eq!(errno(), libc::EINTR);
         });
@@ -766,7 +772,7 @@ mod tests {
                 len: libc::socklen_t::try_from(size_of::<libc::sockaddr_storage>()).unwrap(),
                 ..SocketAddress::default()
             };
-            let fd = accept_descriptor(&server, &mut address).unwrap();
+            let fd = accept_descriptor(&server, &mut address, server.tls.read_timeout).unwrap();
             assert!(fd >= 0);
             assert_eq!(
                 unsafe { address.addr.ss.sa_family },

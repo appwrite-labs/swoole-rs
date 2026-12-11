@@ -35,6 +35,8 @@ Co\run(static function (): void {
     echo 'current ', $client->stats('current_stream_id'), "\n";
     echo 'ping ', var_export($client->ping(), true), "\n";
     $done->pop(5);
+    $next = $client->send(new Swoole\Http2\Request());
+    echo 'limit ', var_export($next, true), ' ', $client->errCode, ' ', $client->stats('current_stream_id'), "\n";
     $response = $client->recv(5);
     echo "recv {$response->streamId} {$response->statusCode} {$response->data}\n";
     echo 'active ', $client->stats('active_stream_num'), "\n";

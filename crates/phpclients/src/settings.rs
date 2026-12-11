@@ -173,14 +173,7 @@ pub(crate) fn apply(cli: Cli<'_>, settings: &Array) -> Option<bool> {
         let size = u8::try_from(size).unwrap_or_default();
         edit(cli, |record| record.protocol.package_length_size = size);
         if size == 0 {
-            let name = c_text(&[kind]);
-            report(
-                ErrorKind::Fatal,
-                E_ERROR,
-                &format!(
-                    "Unknown package_length_type name '{name}', see pack(). Link: https://php.net/pack"
-                ),
-            );
+            crate::socket_options::invalid_length_type(kind);
             return Some(false);
         }
     }

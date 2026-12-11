@@ -239,6 +239,38 @@ fn with_length_owners<R>(
 }
 
 impl PortConfig {
+    /// The high watermark to publish for this listener, after validating both thresholds.
+    #[must_use]
+    pub fn checked_high_watermark(&self) -> Option<u32> {
+        let invalid = |message| {
+            swoole_rs_corebase::log::error_log(
+                swoole_rs_corebase::log::LogLevel::SW_LOG_WARNING,
+                swoole_rs_error::ErrorCode::SW_ERROR_INVALID_PARAMS as c_int,
+                c"ListenPort::init_buffer_watermarks",
+                message,
+            );
+        };
+        let size = self.socket_buffer_size.get();
+        if size <= 0 {
+            invalid(format_args!("socket_buffer_size must be greater than 0"));
+            return None;
+        }
+        let limit = size.cast_unsigned();
+        let low = self.buffer_low_watermark.get();
+        let high = match self.buffer_high_watermark.get() {
+            // Four fifths, rounded down, with a minimum of one byte.
+            0 => (limit - limit.div_ceil(5)).max(1),
+            high => high,
+        };
+        if low >= high || high > limit {
+            invalid(format_args!(
+                "buffer watermarks must satisfy 0 <= low < high <= socket_buffer_size (low={low}, high={high}, socket_buffer_size={limit})"
+            ));
+            return None;
+        }
+        Some(high)
+    }
+
     /// The memory budget of each connection on the port (`connection_max_memory`).
     #[inline]
     #[must_use]

@@ -88,9 +88,12 @@ fn listen_options(config: &PortConfig) -> Vec<(c_int, c_int, &'static str, c_int
 
 /// `ListenPort::listen()`: listens unless already listening, then sets the
 /// socket options and the default high watermark. A failed option only warns;
-/// false when there is no socket or listen(2) failed.
+/// false for invalid watermarks, a missing socket or a failed listen(2).
 pub(crate) fn listen(config: &PortConfig) -> bool {
     let Some(socket) = config.listening_socket() else {
+        return false;
+    };
+    let Some(high) = config.checked_high_watermark() else {
         return false;
     };
     let backlog = c_int::from(config.backlog.get());
@@ -116,10 +119,7 @@ pub(crate) fn listen(config: &PortConfig) -> bool {
             );
         }
     }
-    if config.buffer_high_watermark.get() == 0 {
-        let watermark = (f64::from(config.socket_buffer_size.get()) * 0.8).c_cast::<u32>();
-        config.buffer_high_watermark.set(watermark);
-    }
+    config.buffer_high_watermark.set(high);
     true
 }
 
@@ -662,6 +662,51 @@ mod tests {
         assert!(config.socket_ptr().is_null(), "socket released");
         assert_ne!(local_addr(fd), bound, "descriptor closed");
         sys::close(held).unwrap();
+    }
+
+    #[test]
+    fn server_port_buffer_watermarks_defaults_and_boundaries() {
+        let port = socket_port(libc::SOCK_STREAM, true);
+        port.socket_buffer_size.set(1024);
+        assert!(super::listen(&port));
+        assert_eq!(port.buffer_high_watermark.get(), 819);
+        assert_eq!(port.buffer_low_watermark.get(), 0);
+
+        port.buffer_high_watermark.set(1024);
+        port.buffer_low_watermark.set(1023);
+        assert!(super::listen(&port));
+
+        port.socket_buffer_size.set(1);
+        port.buffer_high_watermark.set(0);
+        port.buffer_low_watermark.set(0);
+        assert!(super::listen(&port));
+        assert_eq!(port.buffer_high_watermark.get(), 1);
+        close_socket(&port);
+    }
+
+    #[test]
+    fn server_port_buffer_watermarks_reject_unreachable_or_overlapping_thresholds() {
+        log::capture::install();
+        let port = socket_port(libc::SOCK_STREAM, true);
+        for (limit, low, high) in [
+            (1024, 0, 1025),
+            (1024, 512, 512),
+            (1024, 2048, 512),
+            (1024, 819, 0),
+            (0, 819, 0),
+        ] {
+            port.socket_buffer_size.set(limit);
+            port.buffer_low_watermark.set(low);
+            port.buffer_high_watermark.set(high);
+            log::set_last_error(0);
+            assert!(!super::listen(&port));
+            assert_eq!(
+                log::last_error(),
+                swoole_rs_error::ErrorCode::SW_ERROR_INVALID_PARAMS as c_int
+            );
+            assert!(!port.listening.get());
+        }
+        close_socket(&port);
     }
 
     #[test]

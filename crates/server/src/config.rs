@@ -280,7 +280,7 @@ impl Mode {
     }
 }
 
-/// Worker dispatch setting. PHP retains unknown codes and schedules them as idle-worker mode.
+/// Worker dispatch setting. PHP retains unknown codes, which use idle-worker routing for streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchMode(pub u8);
 

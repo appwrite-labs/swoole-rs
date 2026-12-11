@@ -1181,6 +1181,7 @@ pub enum Op {
     CurrentWorker,
     #[cfg(test)]
     PushStop,
+    RestartDelay,
     SignalDispatch,
     TimerSelect,
     OnWorkerNotFound,
@@ -1440,6 +1441,9 @@ fn new_message_box(size: usize, maxlen: usize) -> SharedChannel {
 fn effect(op: Op, arg: u64) -> bool {
     match op {
         Op::WorkerType => crate::process::methods::swoole_set_worker_type(arg.c_cast::<c_int>()),
+        Op::RestartDelay => {
+            crate::sys::sleep(1);
+        }
         Op::SignalDispatch => crate::process::signal::swoole_signal_dispatch(),
         _ => return false,
     }
@@ -2217,7 +2221,7 @@ impl<H: PoolHost> Pool<'_, H> {
         {
             // An early failure must not spin the pool in a fork loop. A shutdown
             // signal interrupts sleep and must take effect before the next fork.
-            crate::sys::sleep(1);
+            self.op(Op::RestartDelay, 0);
             self.op(Op::SignalDispatch, 0);
             if crate::process::pool::bailout_pending() {
                 return false;
@@ -3167,7 +3171,7 @@ mod tests {
         pool.set_running(true);
         pool.h.log.clear();
         assert!(pool.reap(4321, 1 << 8));
-        assert_eq!(ops(&pool), [Op::SignalDispatch]);
+        assert_eq!(ops(&pool), [Op::RestartDelay, Op::SignalDispatch]);
         assert_eq!(pool.worker_at(0).pid(), 0);
         pool.destroy();
     }

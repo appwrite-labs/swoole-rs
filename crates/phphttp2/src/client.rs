@@ -43,6 +43,8 @@ const FRAME_HEADER: usize = swoole_rs_http2::FRAME_HEADER_SIZE as usize;
 use swoole_rs_http2::setting_id;
 /// The `:authority` slot (`HTTP2_CLIENT_HOST_HEADER_INDEX`).
 const AUTHORITY: usize = 3;
+/// Maximum pending socket writes, independent of the number of open streams.
+const SEND_QUEUE_LIMIT: usize = 128;
 /// `SW_ERROR_*` and `HTTP_ESTATUS_SERVER_RESET`.
 const INVALID_PARAMS: i64 = swoole_rs_error::ErrorCode::SW_ERROR_INVALID_PARAMS as i64;
 const QUEUE_FULL: c_int = swoole_rs_error::ErrorCode::SW_ERROR_QUEUE_FULL as c_int;
@@ -139,10 +141,11 @@ impl Conn {
 struct Stream {
     flags: u32,
     received_headers: bool,
-    /// None while draining a response that exceeded its limit.
+    /// Released when the response ends or exceeds its limit.
     buffer: Option<BoundedBytes>,
     gzip: Option<Inflate>,
-    response: Response,
+    /// Taken once the peer ends its half of the stream.
+    response: Option<Response>,
     remote_window: u32,
     local_window: u32,
 }
@@ -493,7 +496,10 @@ impl Client {
         }
         self.stream_id.set(1);
         self.continuation.set(None);
-        let remote = sw_rs_http2_default_settings();
+        let remote = Http2Settings {
+            max_concurrent_streams: u32::MAX,
+            ..sw_rs_http2_default_settings()
+        };
         self.remote.set(remote);
         self.local_window
             .set(swoole_rs_http2::INITIAL_CONNECTION_WINDOW);
@@ -543,17 +549,27 @@ impl Client {
         true
     }
 
+    fn can_open_stream(&self) -> bool {
+        if self.streams.with_taken(|streams| streams.len())
+            >= self.remote.get().max_concurrent_streams as usize
+        {
+            self.update_error(
+                swoole_rs_error::ErrorCode::SW_ERROR_HTTP2_TOO_MANY_STREAMS as c_int,
+                b"HTTP/2 peer concurrent stream limit reached",
+            );
+            return false;
+        }
+        true
+    }
+
     fn check_send_queue(&self) -> bool {
         let Some(socket) = self.socket() else {
             return false;
         };
         if socket.has_bound(Events::WRITE)
-            && self.queue.with_taken(|queue| queue.len())
-                > self.remote.get().max_concurrent_streams as usize
+            && self.queue.with_taken(|queue| queue.len()) >= SEND_QUEUE_LIMIT
         {
-            socket.set_err_code(QUEUE_FULL);
-            socket.set_static_err_msg(c"the send queue is full, try again later");
-            self.io_error(socket);
+            self.update_error(QUEUE_FULL, b"the send queue is full, try again later");
             return false;
         }
         true
@@ -665,7 +681,7 @@ impl Client {
 
     /// `build_header`: a HEADERS frame whose first nine bytes are left for
     /// its header, then the request's HPACK block.
-    fn build_header(&self, request: Request<'_>) -> Option<Vec<u8>> {
+    fn build_header(&self, request: Request<'_>, socket: Co) -> Option<Vec<u8>> {
         let method_value = request.property(Field::Method);
         let path_value = request.property(Field::Path);
         let method = method_value
@@ -719,6 +735,16 @@ impl Client {
                     swoole_rs_phpclients::encode_request_cookie(key, value.bytes(), &EXCEPTION)?;
                 set.add(b"cookie", &[key, b"=", encoded.bytes()]);
             }
+            // Header and cookie conversions can open a stream or replace the connection.
+            // Recheck before advancing the encoder on a request we may refuse.
+            if !swoole_rs_zend::host::exception().is_null()
+                || self.socket() != Some(socket)
+                || !socket.is_connected()
+                || !self.can_open_stream()
+                || !self.check_send_queue()
+            {
+                return None;
+            }
             let mut frame = vec![0_u8; FRAME_HEADER];
             self.hpack.with_taken(|hpack| {
                 if let Some((_, _, encoder)) = hpack.as_mut() {
@@ -731,15 +757,30 @@ impl Client {
 
     /// `send_request`: the new stream's id, or 0.
     fn send_request(&self, request: Request<'_>) -> u32 {
+        let Some(socket) = self.socket() else {
+            return 0;
+        };
+        if !self.can_open_stream() {
+            return 0;
+        }
         // The class declares every field, so a request has its data.
         let Some(data) = request.property(Field::Data) else {
             return 0;
         };
         // `headers` becomes an array, and a form's type is added to it.
-        let form = data.array().is_some();
+        // A nonempty array can encode to zero bytes. Encode it once before
+        // advancing HPACK or deciding whether HEADERS should end the stream.
+        let form = if data.array().is_some() {
+            let Some(encoded) = encode_form(&data) else {
+                return 0;
+            };
+            Some(encoded)
+        } else {
+            None
+        };
         if let Some(props) = request.props() {
             props.edit_array(c"headers", |headers| {
-                if form {
+                if form.is_some() {
                     headers
                         .insert_bytes(b"content-type", Some(b"application/x-www-form-urlencoded"));
                 }
@@ -748,14 +789,13 @@ impl Client {
         let truthy = |field| request.property(field).is_some_and(|value| value.truthy());
         let pipeline = truthy(Field::Pipeline);
         let use_pipeline_read = truthy(Field::UsePipelineRead);
-        let empty = match data.bytes() {
-            Some(text) => text.is_empty(),
-            None => !data.truthy(),
+        let empty = match &form {
+            Some(encoded) => encoded.bytes().is_empty(),
+            None => data
+                .bytes()
+                .map_or_else(|| !data.truthy(), <[u8]>::is_empty),
         };
-        if !self.check_send_queue() {
-            return 0;
-        }
-        let Some(mut frame) = self.build_header(request) else {
+        let Some(mut frame) = self.build_header(request, socket) else {
             return 0;
         };
         let header_length = frame.len() - FRAME_HEADER;
@@ -782,15 +822,46 @@ impl Client {
             FLAG_END_STREAM
         };
         let sent = self.send(&frame)
-            && (empty
-                || body_bytes(&data).is_some_and(|body| self.send_data(id, body.bytes(), flag)));
+            && (empty || {
+                let body = form.unwrap_or_else(|| data.string());
+                self.socket() == Some(socket) && self.send_data(id, body.bytes(), flag)
+            });
         if !sent {
-            if self.stream_id.get() == id + 2 {
-                self.stream_id.set(id);
+            if self.socket() == Some(socket) {
+                self.streams.with_taken(|streams| streams.remove(&id));
+                if self.stream_id.get() == id + 2 {
+                    self.stream_id.set(id);
+                }
             }
             return 0;
         }
+        if !pipeline && self.socket() == Some(socket) {
+            self.finish_request(id);
+        }
         id
+    }
+
+    fn finish_request(&self, id: u32) {
+        self.streams.with_taken(|streams| {
+            if let Some(stream) = streams.get_mut(&id) {
+                stream.flags = sw_rs_http2_stream_update(stream.flags, true, false);
+                if stream.response.is_none() {
+                    streams.remove(&id);
+                }
+            }
+        });
+    }
+
+    fn finish_response(streams: &mut Streams, id: u32) {
+        if let Some(stream) = streams.get_mut(&id) {
+            if stream.flags & swoole_rs_http2::stream_flag::REQUEST_END != 0 {
+                streams.remove(&id);
+            } else {
+                stream.response = None;
+                stream.buffer = None;
+                stream.gzip = None;
+            }
+        }
     }
 
     fn create_stream(&self, id: u32, flags: u32) {
@@ -799,7 +870,7 @@ impl Client {
             received_headers: false,
             buffer: Some(BoundedBytes::new(self.decoded_body_limit.get(), 0)),
             gzip: None,
-            response: Response::new(id),
+            response: Some(Response::new(id)),
             remote_window: self.remote.get().init_window_size,
             local_window: self.local.init_window_size,
         };
@@ -811,6 +882,7 @@ impl Client {
 
     /// `write_data`: more of a pipeline request's body.
     fn write_data(&self, id: u32, data: Option<&Value>, end: bool) -> bool {
+        let socket = self.socket();
         let flags = self
             .streams
             .with_taken(|streams| streams.get(&id).map(|stream| stream.flags));
@@ -823,17 +895,23 @@ impl Client {
             return false;
         }
         let flag = if end { FLAG_END_STREAM } else { 0 };
-        let Some(body) = data.and_then(body_bytes) else {
+        let Some(data) = data else {
             return false;
         };
-        if !self.send_data(id, body.bytes(), flag) {
+        let body = if data.array().is_some() {
+            let Some(encoded) = encode_form(data) else {
+                return false;
+            };
+            encoded
+        } else {
+            data.string()
+        };
+        if self.socket() != socket || !self.send_data(id, body.bytes(), flag) {
             return false;
         }
-        self.streams.with_taken(|streams| {
-            if let Some(stream) = streams.get_mut(&id) {
-                stream.flags = sw_rs_http2_stream_update(stream.flags, end, false);
-            }
-        });
+        if end && self.socket() == socket {
+            self.finish_request(id);
+        }
         true
     }
 
@@ -1074,7 +1152,8 @@ impl Client {
                 }
                 if let Buffered::Limit(limit, _) = buffered {
                     if facts.flags & FLAG_END_STREAM != 0 {
-                        self.streams.with_taken(|streams| streams.remove(&id));
+                        self.streams
+                            .with_taken(|streams| Self::finish_response(streams, id));
                     }
                     self.update_error(
                         swoole_rs_error::ErrorCode::SW_ERROR_PACKAGE_LENGTH_TOO_LARGE as c_int,
@@ -1091,7 +1170,7 @@ impl Client {
                 if facts.flags & FLAG_END_STREAM != 0
                     && matches!(facts.action, FrameAction::Data | FrameAction::Headers)
                 {
-                    streams.remove(&id);
+                    Self::finish_response(streams, id);
                 }
                 return None;
             };
@@ -1101,7 +1180,8 @@ impl Client {
             }
             // Only this client has seen the response so far: no user code runs
             // on these writes.
-            if let Some(response) = stream.response.props() {
+            let response = stream.response.take()?;
+            if let Some(response) = response.props() {
                 if facts.action == FrameAction::Reset {
                     response.own().long(c"statusCode", SERVER_RESET);
                     // A reset deletes its stream above, so upstream's stream_error is 0 here.
@@ -1114,21 +1194,20 @@ impl Client {
             buffer.clear();
             // The return value takes the stream's response; a pipeline stream
             // goes on with a fresh one.
-            Some(if plan.end {
-                streams.remove(&id).map(|stream| stream.response.zval)
+            if plan.end {
+                Self::finish_response(streams, id);
             } else {
-                if let Some(response) = stream.response.props() {
-                    response.bool(c"pipeline", true);
+                if let Some(props) = response.props() {
+                    props.bool(c"pipeline", true);
                 }
-                Some(std::mem::replace(&mut stream.response, Response::new(id)).zval)
-            })
+                stream.response = Some(Response::new(id));
+            }
+            Some(response.zval)
         });
-        let Some(ready) = ready else {
+        let Some(response) = ready else {
             return Frame::Continue;
         };
-        if let Some(response) = ready {
-            call.set_owned(response);
-        }
+        call.set_owned(response);
         Frame::Ready
     }
 
@@ -1263,7 +1342,8 @@ impl Client {
         let response = self.streams.with_taken(|streams| {
             streams
                 .get(&block.stream_id)
-                .map(|stream| stream.response.zval.copy())
+                .and_then(|stream| stream.response.as_ref())
+                .map(|response| response.zval.copy())
         })?;
         let props = response.props(Some(&RESPONSE))?;
         props
@@ -1392,17 +1472,12 @@ fn media_kind(value: &[u8]) -> Media {
     sw_rs_http2_media_kind(folded.get(..n).unwrap_or_default())
 }
 
-/// A request body: an array as a query string, else the value as a string;
-/// None after `http_build_query failed`.
-fn body_bytes(data: &Value) -> Option<ZString> {
-    if data.array().is_some() {
-        let query = data.http_build_query();
-        if query.is_none() {
-            warn(c"http_build_query failed");
-        }
-        return query;
-    }
-    Some(data.string())
+/// Zend allocates no query string when every form field is omitted.
+fn encode_form(data: &Value) -> Option<ZString> {
+    let encoded = data.http_build_query();
+    swoole_rs_zend::host::exception()
+        .is_null()
+        .then(|| encoded.unwrap_or_else(ZString::empty))
 }
 
 /// A table of no methods, as `register_object` takes one.

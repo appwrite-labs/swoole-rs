@@ -350,11 +350,14 @@ fn init(
 ) {
     let state = serv.state();
     let (ssl, local_port, local_addr_index) = sock.socket().edit(|sock| {
-        // The peer the accept recorded, typed as the socket, then the socket's own name,
-        // which `get_name` types the same way.
+        // Store the accepted peer with the listener type before get_name reads the local address.
         let (addr, len) = sock.address_storage();
+        conn.set_info(swoole_rs_corebase::net_types::SocketAddress {
+            addr,
+            len,
+            kind: ls.r#type,
+        });
         let kind = sock.socket_type;
-        conn.set_info(swoole_rs_corebase::net_types::SocketAddress { addr, len, kind });
         sock.get_name();
         let (local, _) = sock.address_storage();
         let v6 = kind != SocketType::SW_SOCK_TCP.raw();
@@ -377,7 +380,6 @@ fn init(
     // The slot is empty: `reset_connection` cleared it, and each close takes its socket.
     conn.hold_socket(sock);
     conn.set_ssl(ssl);
-    conn.info().kind = conn.socket_type().0;
     conn.set_local_port(local_port);
     conn.set_local_addr_index(local_addr_index);
     // Last: a reactor thread that sees the slot active (`is_active`) reads the fields

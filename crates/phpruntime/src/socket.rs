@@ -284,8 +284,8 @@ impl Socket {
     }
 
     /// `accept()`: the connection, if any.
-    pub(crate) fn accept(&self) -> Option<Self> {
-        Some(Self::owning(self.co().accept(0.0)?))
+    pub(crate) fn accept(&self, timeout: f64) -> Option<Self> {
+        Some(Self::owning(self.co().accept(timeout)?))
     }
 
     pub(crate) fn shutdown(&self, how: i32) -> bool {

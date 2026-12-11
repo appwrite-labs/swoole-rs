@@ -246,15 +246,15 @@ impl Co {
 
     /// `accept`'s connection as a new native socket. The socket is available.
     fn accepted(self, timeout: f64) -> Option<OwnedCo> {
-        #[cfg(feature = "iouring")]
-        if let Some(n) = ring::with(self, |ops| ring::accept(self, ops)) {
-            return n;
-        }
         let timeout = if timeout == 0.0 {
             self.read_timeout()
         } else {
             timeout
         };
+        #[cfg(feature = "iouring")]
+        if let Some(n) = ring::with(self, |ops| ring::accept(self, ops, timeout)) {
+            return n;
+        }
         let mut state = Accepting {
             socket: self,
             timeout,
@@ -566,18 +566,22 @@ impl Co {
             return false;
         };
         let file = OpenFile(fd);
-        let end = if length == 0 {
-            let Some(stat) = sys::fstat(file.0) else {
-                let error = errno();
-                self.set_err_text(error, &format!("fstat({name}) failed, {}", strerror(error)));
-                return false;
-            };
-            usize::try_from(stat.st_size).unwrap_or(0)
+        let Some(stat) = sys::fstat(file.0) else {
+            let error = errno();
+            self.set_err_text(error, &format!("fstat({name}) failed, {}", strerror(error)));
+            return false;
+        };
+        if offset < 0 || offset >= stat.st_size {
+            set_err(self, libc::EINVAL);
+            return false;
+        }
+        let length = if length == 0 {
+            usize::try_from(stat.st_size - offset).unwrap_or(usize::MAX)
         } else {
-            length.wrapping_add(usize::try_from(offset).unwrap_or(0))
+            length
         };
         #[cfg(feature = "iouring")]
-        if let Some(n) = ring::with(self, |ops| ring::sendfile(ops, file.0, offset, end)) {
+        if let Some(n) = ring::with(self, |ops| ring::sendfile(ops, file.0, offset, length)) {
             return n;
         }
         let mut timer = Timer::new(
@@ -591,7 +595,7 @@ impl Co {
                 .flatten()
         };
         let ready = || timer.start() && wait_for(self, Events::WRITE);
-        let outcome = send_range(&mut offset, end, send, ready);
+        let outcome = send_range(&mut offset, length, send, ready);
         timer.stop();
         match outcome {
             Ok(()) => return true,
@@ -842,13 +846,14 @@ mod tests {
     }
 
     #[test]
-    fn sendfile_of_an_empty_file_sends_nothing() {
+    fn sendfile_rejects_an_empty_file() {
         install();
         let mut object = Object::new();
         let path = std::env::temp_dir().join(format!("swoole-rs-sendfile-{}", std::process::id()));
         std::fs::write(&path, b"").unwrap();
         let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        assert!(object.co().sendfile(&name, 0, 0));
+        assert!(!object.co().sendfile(&name, 0, 0));
+        assert_eq!(object.record().err_code.get(), libc::EINVAL);
         std::fs::remove_file(path).unwrap();
     }
 

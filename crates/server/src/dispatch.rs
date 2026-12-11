@@ -29,9 +29,15 @@ const SYSTEMD_FDS_START: c_int = 3;
 pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> Result<u32, c_int> {
     let state = serv.state();
     let key = c_long::from(fd);
+    let is_datagram = send.is_some_and(|send| send.info().kind == ServerEvent::RecvDgram.code());
     let dispatch_func = state.callbacks.slot(CallbackKind::DispatchFunc);
     if dispatch_func.is_set() {
-        let conn = state.connection(key, Lookup::ByFd);
+        // A datagram's routing key may coincide with a live stream descriptor.
+        let conn = if is_datagram {
+            None
+        } else {
+            state.connection(key, Lookup::ByFd)
+        };
         let id = state.callbacks.dispatch(serv, conn, send);
         if id != Err(USERFUNC_FALLBACK) {
             return id;
@@ -44,7 +50,8 @@ pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> 
     let key = match config.dispatch_mode.get() {
         DispatchMode::ROUND => state.next_round(),
         DispatchMode::FD_MOD => fd_key,
-        DispatchMode::IP_MOD => ip_key(state, key, send),
+        DispatchMode::IP_MOD => ip_key(state, fd, send),
+        mode if is_datagram && mode != DispatchMode::IDLE_WORKER => fd_key,
         DispatchMode::UID_MOD => match conn().map_or(0, crate::Connection::uid) {
             0 => fd_key,
             uid => uid,
@@ -68,48 +75,28 @@ pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> 
     Ok(key % workers)
 }
 
-/// `get_ip_key`-style hash of the sender: its IPv4 address, else `swoole_hash_php` of
-/// its IPv6 one. The connection's peer, or with none, the datagram's sender.
-fn ip_key(state: &crate::ServerState, fd: c_long, send: Option<&SendData>) -> u32 {
-    let addr = if let Some(conn) = state.connection(fd, Lookup::ByFd) {
-        conn.info()
-    } else {
-        // No connection: the data is a datagram, whose head names its sender.
-        let sender = send.and_then(SendData::datagram_sender);
-        let Some(sender) = sender else { return 0 };
-        sender
+/// IPMOD uses the peer address of a stream or the sender in a datagram's header.
+fn ip_key(state: &crate::ServerState, fd: c_int, send: Option<&SendData>) -> u32 {
+    let addr = match send {
+        Some(send) if send.info().kind == ServerEvent::RecvDgram.code() => send.datagram_sender(),
+        _ => state
+            .connection(c_long::from(fd), Lookup::ByFd)
+            .map(crate::Connection::info),
     };
-    if swoole_rs_corebase::constants::SocketType::from_raw(addr.kind)
-        .is_some_and(swoole_rs_corebase::constants::SocketType::is_inet4)
-    {
-        u32::from_be(addr.addr.v4().sin_addr.s_addr)
+    let Some(addr) = addr else {
+        return fd.cast_unsigned();
+    };
+    let bytes = match SocketType::from_raw(addr.kind) {
+        Some(kind) if kind.is_inet4() => return u32::from_be(addr.addr.v4().sin_addr.s_addr),
+        Some(kind) if kind.is_inet6() => &addr.addr.v6().sin6_addr.s6_addr[..],
+        Some(kind) if kind.is_local() => addr.unix_peer_path(),
+        _ => &[],
+    };
+    if bytes.is_empty() {
+        fd.cast_unsigned()
     } else {
-        swoole_hash(&v6_bytes(addr.addr.v6()), 0, c_char::MIN != 0).c_cast::<u32>()
+        swoole_hash(bytes, 0, c_char::MIN != 0).c_cast::<u32>()
     }
-}
-
-/// A `sockaddr_in6`'s bytes as they lie in memory: its fields, which leave no padding.
-fn v6_bytes(v6: &libc::sockaddr_in6) -> [u8; size_of::<libc::sockaddr_in6>()] {
-    #[cfg(target_vendor = "apple")]
-    let head = [v6.sin6_len, v6.sin6_family];
-    #[cfg(not(target_vendor = "apple"))]
-    let head = v6.sin6_family.to_ne_bytes();
-    let parts: [&[u8]; 5] = [
-        &head,
-        &v6.sin6_port.to_ne_bytes(),
-        &v6.sin6_flowinfo.to_ne_bytes(),
-        &v6.sin6_addr.s6_addr,
-        &v6.sin6_scope_id.to_ne_bytes(),
-    ];
-    let mut bytes = [0; size_of::<libc::sockaddr_in6>()];
-    let mut at = 0;
-    for part in parts {
-        if let Some(to) = bytes.get_mut(at..at + part.len()) {
-            to.copy_from_slice(part);
-        }
-        at += part.len();
-    }
-    bytes
 }
 
 /// What [`lowest`] compares.
@@ -495,22 +482,20 @@ mod tests {
     const SOCK_UDP: c_int = SocketType::SW_SOCK_UDP.raw();
     const SOCK_UNIX_STREAM: c_int = SocketType::SW_SOCK_UNIX_STREAM.raw();
 
-    /// The bytes the IPv6 hash reads are the address's memory, as upstream hashed it.
     #[test]
-    fn v6_bytes_are_the_address_in_memory() {
-        let mut v6: libc::sockaddr_in6 = unsafe { core::mem::zeroed() };
-        v6.sin6_family = 10;
-        v6.sin6_port = 0x5091;
-        v6.sin6_flowinfo = 0x0102_0304;
-        v6.sin6_addr.s6_addr = core::array::from_fn(|i| u8::try_from(0xa0 + i).unwrap());
-        v6.sin6_scope_id = 0x0506_0708;
-        let memory = unsafe {
-            core::slice::from_raw_parts(
-                (&raw const v6).cast::<u8>(),
-                size_of::<libc::sockaddr_in6>(),
-            )
-        };
-        assert_eq!(v6_bytes(&v6), memory);
+    fn unix_peer_path_observes_length_and_abstract_names() {
+        let mut addr = swoole_rs_corebase::net_types::SocketAddress::default();
+        addr.addr.edit_unix(|un| {
+            un.sun_path[..6].copy_from_slice(&[0, 97, 0, 98, 99, 100]);
+        });
+        addr.len = (core::mem::offset_of!(libc::sockaddr_un, sun_path) + 4)
+            .try_into()
+            .unwrap();
+        assert_eq!(addr.unix_peer_path(), b"\0a\0b");
+        addr.addr.edit_unix(|un| un.sun_path[0] = 120);
+        assert_eq!(addr.unix_peer_path(), b"xa");
+        addr.len = 0;
+        assert_eq!(addr.unix_peer_path(), b"");
     }
 
     /// The live server with `n` event workers in `dispatch` mode: their records, and
@@ -639,17 +624,40 @@ mod tests {
     }
 
     #[test]
+    fn datagram_fallback_preserves_stream_uid_routing() {
+        let w = Workers::new(4, DispatchMode::UID_MOD);
+        connect(&w, 10, 9, -1);
+        let packet = SendData::empty(swoole_rs_corebase::DataHead {
+            kind: ServerEvent::RecvDgram.code(),
+            ..Default::default()
+        });
+        assert_eq!(schedule_worker(w.serv(), 10, Some(&packet)), Ok(2));
+        assert_eq!(w.schedule(10), 1, "stream still uses uid 9");
+    }
+
+    #[test]
     fn a_datagram_hashes_its_sender() {
         let w = Workers::new(4, DispatchMode::IP_MOD);
+        w.live
+            .state()
+            .callbacks
+            .set(crate::callbacks::Callback::DispatchFunc(|_, conn, _| {
+                assert!(conn.is_none(), "a datagram has no stream session");
+                Err(USERFUNC_FALLBACK)
+            }));
         let mut packet = crate::reactor_entry::DgramPacket::default();
         packet.socket_addr.kind = 2;
         packet.socket_addr.addr.inet_v4.sin_addr.s_addr = 0x0a00_0001_u32.to_be();
         // The event's length covers the packet's head, which names its sender.
         let head = packet.to_bytes();
-        let send = SendData::new(swoole_rs_corebase::DataHead::default(), &head);
-        assert_eq!(ip_key(w.live.state(), -1, Some(&send)), 0x0a00_0001);
+        let info = swoole_rs_corebase::DataHead {
+            kind: ServerEvent::RecvDgram.code(),
+            ..Default::default()
+        };
+        let send = SendData::new(info, &head);
+        assert_eq!(ip_key(w.live.state(), 10, Some(&send)), 0x0a00_0001);
         assert_eq!(
-            schedule_worker(w.serv(), -1, Some(&send)),
+            schedule_worker(w.serv(), 10, Some(&send)),
             Ok(1),
             "10.0.0.1 mod 4"
         );
