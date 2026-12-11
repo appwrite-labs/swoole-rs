@@ -12,28 +12,12 @@ use core::ffi::c_int;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use swoole_rs_corebase::buffer::string::{StringBuffer, boxed_sized_string};
+use swoole_rs_corebase::log;
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_NOTICE as NOTICE, SW_LOG_WARNING as WARNING};
 use swoole_rs_corebase::ossupport::TempFile;
-use swoole_rs_corebase::{log, set_errno};
 
 /// `SW_LOG_NOTICE`, `SW_LOG_WARNING` and `SW_ERROR_SERVER_INVALID_REQUEST`.
 const INVALID_REQUEST: c_int = swoole_rs_error::ErrorCode::SW_ERROR_SERVER_INVALID_REQUEST as c_int;
-
-use swoole_rs_corebase::sys::{errno, strtoul};
-
-/// The errno libc's `strtoull` leaves when no digits convert; libcs differ. Its
-/// `strtoul` shares the conversion (both are 64-bit on every target).
-fn no_digits_errno() -> c_int {
-    static VALUE: std::sync::OnceLock<c_int> = std::sync::OnceLock::new();
-    *VALUE.get_or_init(|| {
-        let saved = errno();
-        set_errno(0);
-        _ = strtoul(c"x", 10);
-        let value = errno();
-        set_errno(saved);
-        value
-    })
-}
 
 /// `SW_HTTP_UPLOAD_FILE`.
 const UPLOAD_FILE: &[u8] = b"Swoole-Upload-File";
@@ -283,9 +267,6 @@ impl HttpRequest {
             self.keep_alive = state.flags & 2 != 0;
             self.chunked = state.flags & 4 != 0;
             self.header_parsed = state.flags & 16 != 0;
-            if state.number_errors != 0 {
-                Self::number_errors(state.number_errors.into());
-            }
             if state.clear_form {
                 self.form = None;
             }
@@ -371,17 +352,6 @@ impl HttpRequest {
     pub fn header_bytes<'a>(&self, input: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         let span = self.get_header(input, name)?;
         input.get(span.offset..span.offset.checked_add(span.length)?)
-    }
-
-    /// Leaves the errno `strtoull` would: bit 1 of `errors` `ERANGE`, bit 2 its
-    /// no-digits value.
-    fn number_errors(errors: u64) {
-        if errors & 1 != 0 {
-            set_errno(libc::ERANGE);
-        }
-        if errors & 2 != 0 && no_digits_errno() != 0 {
-            set_errno(no_digits_errno());
-        }
     }
 
     /// `Request::init_multipart_parser`: a parser over the form's boundary in `buffer`,
@@ -1045,10 +1015,17 @@ mod tests {
     }
 
     #[test]
+    fn identical_content_lengths_agree() {
+        let (_, r) = parsed(b"POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n");
+        assert!(r.header_parsed && !r.excepted && r.known_length);
+        assert_eq!(r.content_length, 0);
+    }
+
+    #[test]
     fn ambiguous_message_lengths_are_rejected() {
         for headers in [
             &b"Content-Length: 19\r\ncontent-length: 0"[..],
-            b"Content-Length: 0\r\nContent-Length: 0",
+            b"Content-Length: 0\r\nContent-Length: 1",
             b"Content-Length: 0\r\nTransfer-Encoding: chunked",
             b"Transfer-Encoding: chunked\r\nContent-Length: 0",
         ] {

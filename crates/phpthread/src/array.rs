@@ -27,6 +27,16 @@ impl Array {
 
     /// `ZendArray::from`: every element of a PHP array, references followed.
     pub(crate) fn from(source: &ZArray) -> Arc<Self> {
+        Self::copy_array(source, &mut Vec::new())
+    }
+
+    /// Track only ancestors. Two siblings may legally reference the same array.
+    pub(crate) fn copy_array<'a>(source: &'a ZArray, ancestors: &mut Vec<&'a ZArray>) -> Arc<Self> {
+        if ancestors.iter().any(|parent| std::ptr::eq(*parent, source)) {
+            swoole_rs_zend::value_error(c"Recursive arrays are not supported");
+            return Arc::default();
+        }
+        ancestors.push(source);
         let mut table = Table::default();
         source.for_each(|key, value| {
             if crate::host::stopped() {
@@ -36,11 +46,12 @@ impl Array {
                 ZKey::Index(index) => Key::Int(index.c_cast::<i64>()),
                 ZKey::Name(name) => Key::Str(name.into()),
             };
-            let item = Item::store(value);
+            let item = Item::copy_value(value, ancestors);
             if !crate::host::stopped() {
                 table.add(key, item);
             }
         });
+        ancestors.pop();
         Arc::new(Self {
             table: RwLock::new(table),
         })
@@ -53,7 +64,7 @@ impl Array {
         } else {
             Item::store(value)
         };
-        if crate::host::stopped() || !swoole_rs_zend::host::exception().is_null() {
+        if crate::host::stopped() {
             return false;
         }
         self.write().push(item);

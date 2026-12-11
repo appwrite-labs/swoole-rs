@@ -25,6 +25,7 @@ struct Reload {
     targets: std::ops::Range<u16>,
     pending: swoole_rs_corebase::memory::flat::BitSet,
     remaining: usize,
+    current: Option<u16>,
 }
 
 impl Reload {
@@ -35,12 +36,16 @@ impl Reload {
         }
         Self {
             remaining: targets.len(),
+            current: None,
             pending,
             targets,
         }
     }
 
     fn complete(&mut self, slot: u16) {
+        if self.current == Some(slot) {
+            self.current = None;
+        }
         let first = usize::from(self.targets.end) - self.pending.len();
         if let Some(index) = usize::from(slot).checked_sub(first)
             && self.pending.get(index) == Some(true)
@@ -51,8 +56,17 @@ impl Reload {
     }
 
     fn advance(&mut self, mut stop: impl FnMut(u16) -> bool) {
+        if self.current.is_some() {
+            return;
+        }
         while let Some(slot) = self.targets.next() {
+            // A worker can restart independently before its turn.
+            let index = self.pending.len() - self.targets.len() - 1;
+            if self.pending.get(index) != Some(true) {
+                continue;
+            }
             if stop(slot) {
+                self.current = Some(slot);
                 break;
             }
             self.complete(slot);
@@ -166,6 +180,27 @@ fn worker_thread_start() -> Option<WorkerThreadStart> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_waits_for_the_requested_worker_and_skips_replacements() {
+        let mut reload = Reload::new(0..3);
+        let mut requested = Vec::new();
+        let mut stop = |slot| {
+            requested.push(slot);
+            true
+        };
+        reload.advance(&mut stop);
+        reload.complete(3);
+        reload.complete(2);
+        reload.advance(&mut stop);
+        assert_eq!(reload.current, Some(0));
+        reload.complete(0);
+        reload.advance(&mut stop);
+        reload.complete(1);
+        reload.advance(stop);
+        assert_eq!(requested, [0, 1]);
+        assert_eq!(reload.remaining, 0);
+    }
 
     #[test]
     fn the_queue_wakes_on_push_or_times_out() {

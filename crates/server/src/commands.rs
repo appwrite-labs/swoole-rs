@@ -294,6 +294,26 @@ pub(crate) fn command(send: &SendCommand<'_>) -> bool {
         log::set_last_error(E::SW_ERROR_WRONG_OPERATION as c_int);
         return false;
     }
+    if mode == Mode::Thread {
+        if swoole_rs_corebase::thread_kind() != crate::THREAD_MASTER {
+            error(
+                SW_LOG_NOTICE,
+                E::SW_ERROR_SERVER_UNRELATED_THREAD,
+                c"Server::command",
+                format_args!("command() can only be used in the master thread"),
+            );
+            return false;
+        }
+        if send.process_type != process::command::MASTER {
+            error(
+                SW_LOG_NOTICE,
+                E::SW_ERROR_OPERATION_NOT_SUPPORT,
+                c"Server::command",
+                format_args!("only MASTER command targets are supported in THREAD mode"),
+            );
+            return false;
+        }
+    }
     let found = commands(state)
         .named
         .get(send.name)

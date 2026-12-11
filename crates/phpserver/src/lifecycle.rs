@@ -945,6 +945,10 @@ fn add_command(call: &Call) {
     let Ok((name, types)) = parsed else {
         return call.set_bool(false);
     };
+    if fact(serv, Fact::ThreadMode) && types != 1 << 1 {
+        crate::server::unsupported(c"only MASTER command handlers are supported in THREAD mode");
+        return call.set_bool(false);
+    }
     if types & COMMAND_REACTOR_THREAD != 0 {
         fatal(E_WARNING, c"only support worker/task_worker process");
         return call.set_bool(false);
