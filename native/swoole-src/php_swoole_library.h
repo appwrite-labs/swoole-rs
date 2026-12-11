@@ -14,56 +14,87 @@
   +----------------------------------------------------------------------+
  */
 
-/* $Id: 0d9b0b99f658c72000bff76fe7d651e80ac9702d */
+/* $Id: a3400fdb4ab6f661fc5c6944acc5c7ad8aeec04a */
 
 #ifndef SWOOLE_LIBRARY_H
 #define SWOOLE_LIBRARY_H
 
 #include "zend_exceptions.h"
+#include "zend_observer.h"
 
-#if PHP_VERSION_ID < 80000
-typedef zval zend_source_string_t;
-#else
-typedef zend_string zend_source_string_t;
-#endif
-
-#if PHP_VERSION_ID < 80200
-#define ZEND_COMPILE_POSITION_DC
-#define ZEND_COMPILE_POSITION_RELAY_C
-#else
-#define ZEND_COMPILE_POSITION_DC , zend_compile_position position
-#define ZEND_COMPILE_POSITION_RELAY_C , position
-#endif
-
-#if PHP_VERSION_ID < 80000
-#define ZEND_STR_CONST
-#else
-#define ZEND_STR_CONST const
-#endif
-
-
-static zend_op_array *(*old_compile_string)(zend_source_string_t *source_string, ZEND_STR_CONST char *filename ZEND_COMPILE_POSITION_DC);
-
-static inline zend_op_array *_compile_string(zend_source_string_t *source_string, ZEND_STR_CONST char *filename ZEND_COMPILE_POSITION_DC) {
+// Match a top-level code execution frame, including lazy loading from an existing PHP scope.
+// Invoke the engine for this frame directly: changing zend_execute_ex would affect other VMs
+// already executing PHP while a new Swoole thread is still inside request startup.
+static inline void _execute_library(zend_op_array *op_array, zval *retval) {
     if (UNEXPECTED(EG(exception))) {
-        zend_exception_error(EG(exception), E_ERROR);
-        return NULL;
+        return;
     }
-    zend_op_array *opa = old_compile_string(source_string, filename ZEND_COMPILE_POSITION_RELAY_C);
-    opa->type = ZEND_USER_FUNCTION;
-    return opa;
+    auto *previous = EG(current_execute_data);
+    auto *object = zend_get_this_object(previous);
+    uint32_t flags = ZEND_CALL_TOP_CODE | ZEND_CALL_HAS_SYMBOL_TABLE;
+    if (object) {
+        flags |= ZEND_CALL_HAS_THIS;
+    }
+    void *scope = object ? static_cast<void *>(object) : static_cast<void *>(zend_get_called_scope(previous));
+    auto *frame = zend_vm_stack_push_call_frame(flags, reinterpret_cast<zend_function *>(op_array), 0, scope);
+    frame->symbol_table = previous ? zend_rebuild_symbol_table() : &EG(symbol_table);
+    zend_init_code_execute_data(frame, op_array, retval);
+    ZEND_OBSERVER_FCALL_BEGIN(frame);
+    execute_ex(frame);
+    zend_vm_stack_free_call_frame(frame);
 }
 
 static inline zend_bool _eval(const char *code, const char *filename) {
-    if (!old_compile_string) {
-        old_compile_string = zend_compile_string;
+    if (UNEXPECTED(EG(exception))) {
+        zend_exception_error(EG(exception), E_ERROR);
+        return false;
     }
-    // overwrite
-    zend_compile_string = _compile_string;
-    int ret = (zend_eval_stringl((char *) code, strlen(code), NULL, (char *) filename) == SUCCESS);
-    // recover
-    zend_compile_string = old_compile_string;
-    return ret;
+    auto *source = zend_string_init(code, strlen(code), false);
+    const auto compiler_options = CG(compiler_options);
+    zend_op_array *op_array;
+    CG(compiler_options) = ZEND_COMPILE_DEFAULT_FOR_EVAL;
+    // Keep the installed compiler hook, but never replace its process-global function pointer.
+    // Compiler options and executor globals belong to this request's Zend VM in a ZTS build.
+    zend_try {
+        op_array = zend_compile_string(source, filename, ZEND_COMPILE_POSITION_AFTER_OPEN_TAG);
+    }
+    zend_catch {
+        CG(compiler_options) = compiler_options;
+        zend_string_release(source);
+        zend_bailout();
+    }
+    zend_end_try();
+    CG(compiler_options) = compiler_options;
+    zend_string_release(source);
+    if (UNEXPECTED(!op_array)) {
+        return false;
+    }
+    // Embedded library code is trusted extension code. Preserve its existing non-eval type
+    // without installing a compiler wrapper visible to unrelated eval() calls in other threads.
+    op_array->type = ZEND_USER_FUNCTION;
+    op_array->scope = zend_get_executed_scope();
+    const auto no_extensions = EG(no_extensions);
+    EG(no_extensions) = 1;
+    bool bailed_out = false;
+    zend_try {
+        zval retval;
+        ZVAL_UNDEF(&retval);
+        _execute_library(op_array, &retval);
+        zval_ptr_dtor(&retval);
+        zend_destroy_static_vars(op_array);
+    }
+    zend_catch {
+        bailed_out = true;
+    }
+    zend_end_try();
+    EG(no_extensions) = no_extensions;
+    destroy_op_array(op_array);
+    efree(op_array);
+    // Zend bailout skips C++ destructors; all owned state above must be released explicitly.
+    if (UNEXPECTED(bailed_out)) {
+        zend_bailout();
+    }
+    return true;
 }
 
 #endif
@@ -5356,6 +5387,8 @@ static const char* swoole_library_source_core_curl_handler =
     "    // libcurl error 65 is not exposed as a PHP constant on every supported version.\n"
     "    private const ERROR_SEND_FAIL_REWIND = 65;\n"
     "\n"
+    "    private const READFUNC_ABORT = 0x10000000;\n"
+    "\n"
     "    private const DEFAULT_INFO = [\n"
     "        'url'                     => '',\n"
     "        'content_type'            => null,\n"
@@ -5420,7 +5453,7 @@ static const char* swoole_library_source_core_curl_handler =
     "    /** @var resource|null */\n"
     "    private mixed $infile = null;\n"
     "\n"
-    "    private int $infileSize = PHP_INT_MAX;\n"
+    "    private int $infileSize = -1;\n"
     "\n"
     "    /** @var resource|null */\n"
     "    private mixed $outputStream = null;\n"
@@ -5519,7 +5552,6 @@ static const char* swoole_library_source_core_curl_handler =
     "\n"
     "    public function __construct(string $url = '')\n"
     "    {\n"
-    "        $this->infileSize = -1;\n"
     "        if ($url) {\n"
     "            $this->setUrl($url);\n"
     "        }\n"
@@ -5546,12 +5578,12 @@ static const char* swoole_library_source_core_curl_handler =
     "\n"
     "    public function exec(): string|bool\n"
     "    {\n"
+    "        $callbackUpload = null;\n"
     "        try {\n"
-    "            return $this->execute();\n"
+    "            return $this->execute($callbackUpload);\n"
     "        } finally {\n"
-    "            // Drop the client's stream reference when this transfer (including redirect replay) ends.\n"
-    "            if (is_resource($this->client->requestBody ?? null)) {\n"
-    "                $this->client->requestBody = null;\n"
+    "            if (is_resource($callbackUpload)) {\n"
+    "                fclose($callbackUpload);\n"
     "            }\n"
     "        }\n"
     "    }\n"
@@ -5632,7 +5664,6 @@ static const char* swoole_library_source_core_curl_handler =
     "        foreach ($defaults as $name => $value) {\n"
     "            $this->{$name} = $value;\n"
     "        }\n"
-    "        $this->infileSize = -1;\n"
     "        return true;\n"
     "    }\n"
     "\n"
@@ -6297,7 +6328,51 @@ static const char* swoole_library_source_core_curl_handler =
     "        return true;\n"
     "    }\n"
     "\n"
-    "    private function execute(): string|bool\n"
+    "    /**\n"
+    "     * @param resource $stream\n"
+    "     */\n"
+    "    private function readCallbackUpload($stream, int $size, ?float $deadline, float $timeBegin): ?int\n"
+    "    {\n"
+    "        $read   = $this->readFunction;\n"
+    "        $input  = $this->infile;\n"
+    "        $length = 0;\n"
+    "        while ($size < 0 || $length < $size) {\n"
+    "            $limit = $size < 0 ? 8192 : min(8192, $size - $length);\n"
+    "            $data  = $read($this, $input, $limit);\n"
+    "            if ($deadline !== null && self::remainingTimeout($deadline) <= 0) {\n"
+    "                $this->setTimeoutError($timeBegin);\n"
+    "                return null;\n"
+    "            }\n"
+    "            if ($data === self::READFUNC_ABORT) {\n"
+    "                $this->setError(CURLE_ABORTED_BY_CALLBACK, 'Upload aborted by read callback');\n"
+    "                return null;\n"
+    "            }\n"
+    "            if ($data === '' || $data === 0) {\n"
+    "                if ($size >= 0) {\n"
+    "                    $this->setError(CURLE_READ_ERROR, 'Read callback ended before the configured upload size');\n"
+    "                    return null;\n"
+    "                }\n"
+    "                break;\n"
+    "            }\n"
+    "            if (!is_string($data)) {\n"
+    "                $this->setError(CURLE_READ_ERROR, 'Upload read callback must return a string');\n"
+    "                return null;\n"
+    "            }\n"
+    "            // Match PHP's cURL binding when a callback returns more than requested.\n"
+    "            if (strlen($data) > $limit) {\n"
+    "                $data = substr($data, 0, $limit);\n"
+    "            }\n"
+    "            if (fwrite($stream, $data) !== strlen($data)) {\n"
+    "                $this->setError(CURLE_READ_ERROR, 'Failed to buffer upload read callback data');\n"
+    "                return null;\n"
+    "            }\n"
+    "            $length += strlen($data);\n"
+    "        }\n"
+    "        return $length;\n"
+    "    }\n"
+    "\n"
+    "    /** @param resource|null $callbackUpload */\n"
+    "    private function execute(mixed &$callbackUpload): string|bool\n"
     "    {\n"
     "        $this->setError(CURLE_OK, '');\n"
     "        $this->writeError             = false;\n"
@@ -6412,49 +6487,20 @@ static const char* swoole_library_source_core_curl_handler =
     "            $client->uploadFiles = null;\n"
     "            $sendBody            = $method === 'POST' || $method === 'PUT';\n"
     "            if ($sendBody && $this->readFunction !== null && ($method === 'PUT' || $this->postData === null)\n"
-    "                && $infileStream === null) {\n"
+    "                && $callbackUpload === null) {\n"
     "                // A seekable temporary stream provides a content length and can be replayed on redirects.\n"
-    "                $infileStream = fopen('php://temp', 'w+b');\n"
-    "                if ($infileStream === false) {\n"
+    "                $upload = fopen('php://temp', 'w+b');\n"
+    "                if ($upload === false) {\n"
     "                    $this->setError(CURLE_READ_ERROR, 'Failed to open a temporary upload stream');\n"
     "                    return false;\n"
     "                }\n"
-    "                $size        = $method === 'PUT' ? $this->infileSize : -1;\n"
-    "                $read        = $this->readFunction;\n"
-    "                $input       = $this->infile;\n"
-    "                $infileLength = 0;\n"
-    "                while ($size < 0 || $infileLength < $size) {\n"
-    "                    $limit = $size < 0 ? 8192 : min(8192, $size - $infileLength);\n"
-    "                    $data  = $read($this, $input, $limit);\n"
-    "                    if ($deadline !== null && self::remainingTimeout($deadline) <= 0) {\n"
-    "                        $this->setTimeoutError($timeBegin);\n"
-    "                        return false;\n"
-    "                    }\n"
-    "                    if ($data === 0x10000000 /* CURL_READFUNC_ABORT */) {\n"
-    "                        $this->setError(CURLE_ABORTED_BY_CALLBACK, 'Upload aborted by read callback');\n"
-    "                        return false;\n"
-    "                    }\n"
-    "                    if ($data === '' || $data === 0) {\n"
-    "                        if ($size >= 0) {\n"
-    "                            $this->setError(CURLE_READ_ERROR, 'Read callback ended before the configured upload size');\n"
-    "                            return false;\n"
-    "                        }\n"
-    "                        break;\n"
-    "                    }\n"
-    "                    if (!is_string($data)) {\n"
-    "                        $this->setError(CURLE_READ_ERROR, 'Upload read callback must return a string');\n"
-    "                        return false;\n"
-    "                    }\n"
-    "                    // Match PHP's cURL binding when a callback returns more than requested.\n"
-    "                    if (strlen($data) > $limit) {\n"
-    "                        $data = substr($data, 0, $limit);\n"
-    "                    }\n"
-    "                    if (fwrite($infileStream, $data) !== strlen($data)) {\n"
-    "                        $this->setError(CURLE_READ_ERROR, 'Failed to buffer upload read callback data');\n"
-    "                        return false;\n"
-    "                    }\n"
-    "                    $infileLength += strlen($data);\n"
+    "                $callbackUpload = $upload;\n"
+    "                $size           = $method === 'PUT' ? $this->infileSize : -1;\n"
+    "                $infileLength   = $this->readCallbackUpload($callbackUpload, $size, $deadline, $timeBegin);\n"
+    "                if ($infileLength === null) {\n"
+    "                    return false;\n"
     "                }\n"
+    "                $infileStream = $callbackUpload;\n"
     "                $infileOffset = 0;\n"
     "            }\n"
     "            if ($sendBody && ($infileStream !== null || $this->infile || $infileData !== null)) {\n"
@@ -6464,7 +6510,7 @@ static const char* swoole_library_source_core_curl_handler =
     "                    $metadata = stream_get_meta_data($this->infile);\n"
     "                    if ($metadata['seekable'] && in_array($metadata['stream_type'], ['STDIO', 'TEMP', 'MEMORY'], true)) {\n"
     "                        $offset = ftell($this->infile);\n"
-    "                        $stat = fstat($this->infile);\n"
+    "                        $stat   = fstat($this->infile);\n"
     "                        if ($offset !== false && $stat !== false && $stat['size'] - $offset >= $this->infileSize) {\n"
     "                            $infileStream = $this->infile;\n"
     "                            $infileOffset = $offset;\n"

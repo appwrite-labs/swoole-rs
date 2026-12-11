@@ -69,7 +69,14 @@ pub static arginfo_class_Swoole_Http_Response_rawcookie: a::ArgInfo<11> = a::Arg
 pub static arginfo_class_Swoole_Http_Response_header: a::ArgInfo<4> = a::ArgInfo::new([
     a::begin_type(2, 0, z::_IS_BOOL, false),
     a::arg_type(c"key", 0, false, z::IS_STRING, false, None),
-    a::arg_mask(c"value", 0, false, z::MAY_BE_STRING | z::MAY_BE_ARRAY, None),
+    a::arg_class_mask(
+        c"value",
+        0,
+        false,
+        c"Stringable",
+        z::MAY_BE_STRING | z::MAY_BE_ARRAY,
+        None,
+    ),
     a::arg_type(c"format", 0, false, z::_IS_BOOL, false, Some(c"true")),
 ]);
 pub static arginfo_class_Swoole_Http_Response_initHeader: a::ArgInfo<1> =

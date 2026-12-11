@@ -22,7 +22,7 @@
 
 [Swoole](https://github.com/swoole/swoole-src)'s PHP extension, rewritten in Rust.
 `swoole.so` is built by Cargo from the crates in `crates/`. It presents the same PHP
-classes, functions and constants as upstream Swoole v6.3.0, and upstream is built only
+classes, functions and constants as upstream Swoole v6.3.1, and upstream is built only
 to compare against.
 
 This page quotes no measurements, because they go stale. The badges above are live, each

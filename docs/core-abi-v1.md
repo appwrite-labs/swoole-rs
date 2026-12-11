@@ -1,6 +1,6 @@
 # Core primitives ABI v1: Base64, CRC32, error messages
 
-Reference: Swoole v6.3.0, `e0d606594e13cecd7790baafc5f1e1ead816b77c`. Feature
+Reference: Swoole v6.3.1, `16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c`. Feature
 values: base64 8, CRC32 16, error messages 32.
 
 The primitives this page describes (Base64, CRC32 and the error-message

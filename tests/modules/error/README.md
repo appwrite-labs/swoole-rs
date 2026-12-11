@@ -1,6 +1,6 @@
 # Error handling
 
-Reference: Swoole v6.3.0, commit `e0d606594e13cecd7790baafc5f1e1ead816b77c`.
+Reference: Swoole v6.3.1, commit `16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c`.
 The error overlay replaces first-party message lookup,
 error classification, unknown-message formatting and ignored-error membership
 in `src/core/error.cc`.

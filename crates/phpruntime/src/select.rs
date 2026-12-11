@@ -243,10 +243,11 @@ fn select(call: &mut Call) -> Result<(), Bailout> {
         call.set_long(0);
         return Ok(());
     }
-    let ready = fds
+    // A descriptor contributes once per ready set, independent of duplicate keys.
+    let ready: u64 = fds
         .iter()
-        .filter(|fd| !(fd.revents & fd.events).is_empty())
-        .count();
+        .map(|fd| u64::from((fd.revents & fd.events).bits().count_ones()))
+        .sum();
     for (which, (set, filter)) in sets.iter().zip(filters).enumerate() {
         arrays.edit(call, which, |array| {
             if let Some(array) = array.separate() {

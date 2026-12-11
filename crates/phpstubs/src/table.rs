@@ -67,20 +67,17 @@ pub static arginfo_class_Swoole_Table_incr: a::ArgInfo<4> = a::ArgInfo::new([
     a::begin_mask(2, 0, z::MAY_BE_FALSE | z::MAY_BE_DOUBLE | z::MAY_BE_LONG),
     a::arg_type(c"key", 0, false, z::IS_STRING, false, None),
     a::arg_type(c"column", 0, false, z::IS_STRING, false, None),
-    a::arg_mask(
-        c"incrby",
-        0,
-        false,
-        z::MAY_BE_LONG | z::MAY_BE_DOUBLE,
-        Some(c"1"),
-    ),
+    a::arg_type(c"incrby", 0, false, z::IS_MIXED, false, Some(c"1")),
 ]);
 pub use self::arginfo_class_Swoole_Table_incr as arginfo_class_Swoole_Table_decr;
-pub static arginfo_class_Swoole_Table_count: a::ArgInfo<1> =
-    a::ArgInfo::new([a::begin_type(0, 0, z::IS_LONG, false)]);
-pub use self::arginfo_class_Swoole_Table_count as arginfo_class_Swoole_Table_getSize;
-pub use self::arginfo_class_Swoole_Table_count as arginfo_class_Swoole_Table_getMemorySize;
+pub static arginfo_class_Swoole_Table_count: a::ArgInfo<2> = a::ArgInfo::new([
+    a::begin_type(0, 0, z::IS_LONG, false),
+    a::arg_type(c"mode", 0, false, z::IS_LONG, false, Some(c"0")),
+]);
 pub use self::arginfo_class_Swoole_Table_create as arginfo_class_Swoole_Table_destroy;
+pub static arginfo_class_Swoole_Table_getSize: a::ArgInfo<1> =
+    a::ArgInfo::new([a::begin_type(0, 0, z::IS_LONG, false)]);
+pub use self::arginfo_class_Swoole_Table_getSize as arginfo_class_Swoole_Table_getMemorySize;
 pub static arginfo_class_Swoole_Table_stats: a::ArgInfo<1> =
     a::ArgInfo::new([a::begin_mask(0, 0, z::MAY_BE_FALSE | z::MAY_BE_ARRAY)]);
 pub static arginfo_class_Swoole_Table_rewind: a::ArgInfo<1> =

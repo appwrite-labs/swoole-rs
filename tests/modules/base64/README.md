@@ -1,7 +1,7 @@
 # Base64 tests
 
 ABI: [`docs/core-abi-v1.md`](../../../docs/core-abi-v1.md). Upstream pin:
-`e0d606594e13cecd7790baafc5f1e1ead816b77c` (Swoole v6.3.0).
+`16a1cec6f3f76f36af59e3d7c2bb0b2631a42a5c` (Swoole v6.3.1).
 
 `crates/base64` replaces both low-level algorithms with allocation-free Rust.
 The overlay deletes `src/core/base64.cc` and `include/swoole_base64.h`: no
