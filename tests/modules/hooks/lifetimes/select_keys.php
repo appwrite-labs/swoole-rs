@@ -8,10 +8,10 @@ Swoole\Coroutine\run(function () {
         $read = [9 => $b, 'ready' => $a, 11 => $a];
         $write = ['peer' => $b, 7 => $a];
         $except = null;
-        stream_select($read, $write, $except, $timeout);
+        var_dump(stream_select($read, $write, $except, $timeout));
         var_dump($read === ['ready' => $a, 11 => $a], $write === ['peer' => $b, 7 => $a]);
         $both = [$b, $a];
-        stream_select($both, $both, $except, $timeout);
+        var_dump(stream_select($both, $both, $except, $timeout));
         var_dump($both === [1 => $a]);
     }
 });
