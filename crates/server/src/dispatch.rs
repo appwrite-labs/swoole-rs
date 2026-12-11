@@ -31,7 +31,12 @@ pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> 
     let key = c_long::from(fd);
     let dispatch_func = state.callbacks.slot(CallbackKind::DispatchFunc);
     if dispatch_func.is_set() {
-        let conn = state.connection(key, Lookup::ByFd);
+        // A datagram's routing key may coincide with a live stream descriptor.
+        let conn = if send.is_some_and(|send| send.info().kind == ServerEvent::RecvDgram.code()) {
+            None
+        } else {
+            state.connection(key, Lookup::ByFd)
+        };
         let id = state.callbacks.dispatch(serv, conn, send);
         if id != Err(USERFUNC_FALLBACK) {
             return id;
@@ -82,25 +87,13 @@ fn ip_key(state: &crate::ServerState, fd: c_int, send: Option<&SendData>) -> u32
     let bytes = match SocketType::from_raw(addr.kind) {
         Some(kind) if kind.is_inet4() => return u32::from_be(addr.addr.v4().sin_addr.s_addr),
         Some(kind) if kind.is_inet6() => &addr.addr.v6().sin6_addr.s6_addr[..],
-        Some(kind) if kind.is_local() => unix_peer_path(&addr),
+        Some(kind) if kind.is_local() => addr.unix_peer_path(),
         _ => &[],
     };
     if bytes.is_empty() {
         fd.cast_unsigned()
     } else {
         swoole_hash(bytes, 0, c_char::MIN != 0).c_cast::<u32>()
-    }
-}
-
-/// Pathnames end at their first NUL. Abstract names use every declared byte.
-fn unix_peer_path(addr: &swoole_rs_corebase::net_types::SocketAddress) -> &[u8] {
-    let start = core::mem::offset_of!(libc::sockaddr_un, sun_path);
-    let end = (addr.len as usize).min(start + addr.addr.unix().sun_path.len());
-    let path = addr.addr.as_bytes().get(start..end).unwrap_or_default();
-    if path.first() == Some(&0) {
-        path
-    } else {
-        path.split(|&byte| byte == 0).next().unwrap_or_default()
     }
 }
 
@@ -496,11 +489,11 @@ mod tests {
         addr.len = (core::mem::offset_of!(libc::sockaddr_un, sun_path) + 4)
             .try_into()
             .unwrap();
-        assert_eq!(unix_peer_path(&addr), b"\0a\0b");
+        assert_eq!(addr.unix_peer_path(), b"\0a\0b");
         addr.addr.edit_unix(|un| un.sun_path[0] = 120);
-        assert_eq!(unix_peer_path(&addr), b"xa");
+        assert_eq!(addr.unix_peer_path(), b"xa");
         addr.len = 0;
-        assert_eq!(unix_peer_path(&addr), b"");
+        assert_eq!(addr.unix_peer_path(), b"");
     }
 
     /// The live server with `n` event workers in `dispatch` mode: their records, and
@@ -631,6 +624,13 @@ mod tests {
     #[test]
     fn a_datagram_hashes_its_sender() {
         let w = Workers::new(4, DispatchMode::IP_MOD);
+        w.live
+            .state()
+            .callbacks
+            .set(crate::callbacks::Callback::DispatchFunc(|_, conn, _| {
+                assert!(conn.is_none(), "a datagram has no stream session");
+                Err(USERFUNC_FALLBACK)
+            }));
         let mut packet = crate::reactor_entry::DgramPacket::default();
         packet.socket_addr.kind = 2;
         packet.socket_addr.addr.inet_v4.sin_addr.s_addr = 0x0a00_0001_u32.to_be();

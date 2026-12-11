@@ -107,6 +107,19 @@ impl Member for libc::sockaddr_un {}
 impl Member for [u8; size_of::<libc::sockaddr_un>()] {}
 
 impl SocketAddress {
+    /// Pathnames end at their first NUL. Abstract names use every declared byte.
+    #[must_use]
+    pub fn unix_peer_path(&self) -> &[u8] {
+        let start = core::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let end = (self.len as usize).min(start + self.addr.unix().sun_path.len());
+        let path = self.addr.as_bytes().get(start..end).unwrap_or_default();
+        if path.first() == Some(&0) {
+            path
+        } else {
+            path.split(|&byte| byte == 0).next().unwrap_or_default()
+        }
+    }
+
     /// The storage's size, the most a call reads or writes of it.
     pub const CAPACITY: libc::socklen_t = crate::sys::socklen::<AddressStorage>();
 

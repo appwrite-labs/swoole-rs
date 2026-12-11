@@ -97,20 +97,17 @@ impl DgramPacket {
         }
     }
 
-    /// The session a datagram is dispatched under: an IPv4 sender's address, else
-    /// the CRC32 of its host text.
+    /// The dispatch key for a datagram's sender.
     pub(crate) fn sender(&self) -> c_long {
-        if self.socket_type.known() == Some(SocketType::SW_SOCK_UDP) {
-            let ip = self.socket_addr.addr.v4().sin_addr.s_addr;
-            return c_long::from(ip.cast_signed());
-        }
-        // Upstream hashes as many bytes of the text as the address is long.
-        let length = self.socket_addr.len as usize;
-        let text = swoole_rs_clients::address::host_bytes(&self.socket_addr, length);
-        match text.as_ref().and_then(|text| text.get(..length)) {
-            Some(text) if length > 0 => c_long::from(swoole_rs_crc32::crc32(text)),
-            _ => 0,
-        }
+        let bytes = match self.socket_type.known() {
+            Some(SocketType::SW_SOCK_UDP) => {
+                return c_long::from(self.socket_addr.addr.v4().sin_addr.s_addr.cast_signed());
+            }
+            Some(SocketType::SW_SOCK_UDP6) => &self.socket_addr.addr.v6().sin6_addr.s6_addr[..],
+            Some(SocketType::SW_SOCK_UNIX_DGRAM) => self.socket_addr.unix_peer_path(),
+            _ => return 0,
+        };
+        c_long::from(swoole_rs_crc32::crc32(bytes))
     }
 }
 
