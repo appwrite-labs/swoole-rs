@@ -16,23 +16,19 @@ pub(crate) enum SendFailure {
     Wait,
 }
 
-/// Sends `[*offset, end)` with `send` (`network::Socket::sendfile` of a length
+/// Sends `remaining` bytes from `*offset` with `send` (`network::Socket::sendfile` of a length
 /// from the offset, which it advances; errno set when it fails) and `wait` (the
 /// timer's start and the write wait), until it all went.
 pub(crate) fn send_range(
     offset: &mut libc::off_t,
-    end: usize,
+    mut remaining: usize,
     mut send: impl FnMut(&mut libc::off_t, usize) -> Option<usize>,
     mut wait: impl FnMut() -> bool,
 ) -> Result<(), SendFailure> {
-    loop {
-        let at = usize::try_from(*offset).unwrap_or(usize::MAX);
-        if at >= end {
-            return Ok(());
-        }
-        match send(offset, (end - at).min(CHUNK)) {
+    while remaining > 0 {
+        match send(offset, remaining.min(CHUNK)) {
             Some(0) => return Err(SendFailure::Zero),
-            Some(_) => {}
+            Some(sent) => remaining -= sent,
             None => {
                 let error = swoole_rs_corebase::sys::errno();
                 if error != libc::EAGAIN {
@@ -44,6 +40,7 @@ pub(crate) fn send_range(
             }
         }
     }
+    Ok(())
 }
 
 /// `SW_BUFFER_SIZE_BIG`, `UringSocket::ssl_sendfile`'s stack buffer.
@@ -56,7 +53,7 @@ pub enum TlsWarning {
 }
 
 /// `UringSocket::ssl_sendfile`'s loop over `size` bytes from `*offset`: each
-/// chunk is read (`pread`, always of upstream's `min(size, buffer)` bytes) and
+/// chunk is read from the remaining range with `pread` and
 /// sent encrypted (`send`); a failed send is classified by `catch` and retried
 /// unless it is an error or a close. Returns the bytes sent
 /// and the warning to log, if any.
@@ -70,6 +67,7 @@ pub fn tls_sendfile(
     let mut buf = vec![0_u8; size.min(TLS_CHUNK)];
     let mut total = 0;
     while total < size {
+        buf.truncate(size - total);
         let Some(n @ 1..) = pread(&mut buf, *offset) else {
             return (total, Some(TlsWarning::Read));
         };
@@ -134,24 +132,24 @@ mod tests {
         sends: &[isize],
         wait_ok: bool,
         start: libc::off_t,
-        end: usize,
+        length: usize,
     ) -> (Result<(), SendFailure>, libc::off_t, Vec<String>) {
         SENDS.with(|s| *s.borrow_mut() = sends.to_vec());
         LOG.with(|log| log.borrow_mut().clear());
         WAIT.with(|wait| *wait.borrow_mut() = wait_ok);
         let mut offset = start;
-        let outcome = send_range(&mut offset, end, send, wait);
+        let outcome = send_range(&mut offset, length, send, wait);
         (outcome, offset, LOG.with(|log| log.borrow().clone()))
     }
 
     #[test]
     fn chunks_waits_and_failures() {
         let eagain = -isize::try_from(libc::EAGAIN).unwrap();
-        // 100,000 bytes from 10: a full chunk, a would-block wait, then the rest.
-        let (outcome, offset, log) = run(&[65_536, eagain, 34_454], true, 10, 100_000);
+        // 99,990 bytes from 10: a full chunk, a would-block wait, then the rest.
+        let (outcome, offset, log) = run(&[65_536, eagain, 34_454], true, 10, 99_990);
         assert_eq!((outcome, offset), (Ok(()), 100_000));
         assert_eq!(log, ["send 65536", "send 34454", "wait", "send 34454"]);
-        assert_eq!(run(&[], true, 5, 5).0, Ok(()), "nothing to send");
+        assert_eq!(run(&[], true, 5, 0).0, Ok(()), "nothing to send");
         assert_eq!(run(&[0], true, 0, 10).0, Err(SendFailure::Zero));
         let failed = run(&[-isize::try_from(libc::EPIPE).unwrap()], true, 0, 10).0;
         // Timer cleanup in the caller must not replace the send's error.
@@ -196,12 +194,12 @@ mod tests {
 
     #[test]
     fn tls_sendfile_sends_the_range() {
-        let file = vec![7_u8; 100];
+        let file = vec![7_u8; 120];
         assert_eq!(tls(&file, 100, &[], None), (100, None, 100, vec![100]));
-        // A short send leaves the rest for the next read, always of the first size.
+        // A short send leaves the rest for the next read.
         assert_eq!(
             tls(&file, 100, &[Some(40)], None),
-            (100, None, 100, vec![100, 100])
+            (100, None, 100, vec![100, 60])
         );
     }
 
@@ -211,7 +209,7 @@ mod tests {
         // Reading past the end warns "pread() failed".
         assert_eq!(
             tls(&file, 20, &[], None),
-            (10, Some(TlsWarning::Read), 10, vec![20, 20])
+            (10, Some(TlsWarning::Read), 10, vec![20, 10])
         );
         assert_eq!(tls(&file, 10, &[Some(0)], None).1, None);
         assert_eq!(

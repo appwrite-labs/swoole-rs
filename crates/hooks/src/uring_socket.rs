@@ -452,13 +452,13 @@ pub(crate) fn accept(socket: Co, ops: &UringSocketOps<'_>, timeout: f64) -> Opti
     Some(client)
 }
 
-/// `UringSocket::sendfile`'s transfer once the file is open: as upstream, `end`
+/// `UringSocket::sendfile`'s transfer once the file is open: as upstream, `length`
 /// bytes from `offset`, through the TLS session when there is one.
 pub(crate) fn sendfile(
     ops: &UringSocketOps<'_>,
     file: c_int,
     offset: libc::off_t,
-    end: usize,
+    length: usize,
 ) -> bool {
     let mut offset = offset;
     let sent = ops.bound(Events::WRITE, || {
@@ -468,12 +468,12 @@ pub(crate) fn sendfile(
                 ops.tls.fd,
                 file,
                 Some(&mut offset),
-                end,
+                length,
                 ops.tls.write_timeout,
             )
             .ok();
         }
-        let (total, warn) = ops.tls.sendfile(file, &mut offset, end, |error| {
+        let (total, warn) = ops.tls.sendfile(file, &mut offset, length, |error| {
             ops.socket.catch_error(error)
         });
         match warn {
@@ -487,7 +487,7 @@ pub(crate) fn sendfile(
         }
         Some(total)
     });
-    sent == Some(end)
+    sent == Some(length)
 }
 
 /// The socket's `ssl_want_read` (bit 0) and `ssl_want_write` (bit 1).
