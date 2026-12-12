@@ -7,7 +7,7 @@ use swoole_rs_corebase::buffer::BoundedBytes;
 
 /// Bytes an entry costs beyond its name and value (RFC 7541 4.1).
 const ENTRY_OVERHEAD: usize = 32;
-/// `SETTINGS_HEADER_TABLE_SIZE`'s default, and the decoder's fixed limit.
+/// `SETTINGS_HEADER_TABLE_SIZE`'s default.
 const DEFAULT_TABLE_SIZE: usize = 4096;
 /// nghttp2's `NGHTTP2_HD_MAX_NV`: the longest encoded name or value.
 const MAX_STRING: usize = 65536;
@@ -491,7 +491,7 @@ enum State {
 }
 
 /// The header block decoder (`nghttp2_hd_inflater`), whose table limit is
-/// `SETTINGS_HEADER_TABLE_SIZE`'s default. Its state is in cells, so it
+/// negotiated with SETTINGS. Its state is in cells, so it
 /// decodes through a shared reference: a holder never takes it out or borrows
 /// it between steps, and the field a step emits is in the caller's `Field`.
 pub struct Decoder {
@@ -499,6 +499,7 @@ pub struct Decoder {
     /// Taken out only past the static table: a dynamic lookup, an insertion or
     /// a resize.
     table: Cell<Table>,
+    table_limit: Cell<usize>,
     state: Cell<State>,
     /// A representation opened this block, so no table size update may follow.
     in_block: Cell<bool>,
@@ -515,12 +516,21 @@ impl Decoder {
         Self {
             string_limit,
             table: Cell::new(Table::new(DEFAULT_TABLE_SIZE)),
+            table_limit: Cell::new(DEFAULT_TABLE_SIZE),
             state: Cell::new(State::Opcode),
             in_block: Cell::new(false),
             indexing: Cell::new(false),
             huffman: Cell::default(),
             bad: Cell::new(false),
         }
+    }
+
+    /// Change the allowed capacity without expanding the peer's current table.
+    /// A smaller bound takes effect when the peer acknowledges SETTINGS.
+    pub fn set_table_size(&self, size: u32) {
+        let limit = size as usize;
+        self.table_limit.set(limit);
+        self.with_table(|table| table.resize(table.max.min(limit)));
     }
 
     /// Decode up to the next header field of a block (`nghttp2_hd_inflate_hd`):
@@ -663,7 +673,7 @@ impl Decoder {
             let checked = usize::try_from(value)
                 .ok()
                 .filter(|&checked| match integer {
-                    Integer::TableSize => checked <= DEFAULT_TABLE_SIZE,
+                    Integer::TableSize => checked <= self.table_limit.get(),
                     Integer::Index | Integer::Name => {
                         checked <= STATIC.len() || checked <= self.with_table(|table| table.len())
                     }
@@ -871,5 +881,45 @@ impl Encoder {
             encode_string(out, name);
         }
         encode_string(out, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_applies_the_negotiated_receive_capacity() {
+        let mut block = Vec::new();
+        encode_integer(&mut block, 0x20, 5, 8192);
+        block.extend_from_slice(b"\x40\x01x");
+        let value = [b'a'; 5000];
+        encode_integer(&mut block, 0, 7, value.len());
+        block.extend_from_slice(&value);
+        let mut field = Field::default();
+        let decoder = Decoder::new(MAX_DECODED_STRING);
+        assert!(decoder.decode(&block, true, &mut field).is_err());
+
+        let decoder = Decoder::new(MAX_DECODED_STRING);
+        decoder.set_table_size(8192);
+        assert_eq!(
+            decoder
+                .decode(&block, true, &mut field)
+                .map(|step| step.read),
+            Ok(block.len())
+        );
+        decoder.end_headers();
+        decoder.set_table_size(8192);
+        let expected = Some((b"x".as_slice(), value.as_slice()));
+        assert_eq!(
+            decoder
+                .decode(&[0xbe], true, &mut field)
+                .map(|step| step.header),
+            Ok(expected)
+        );
+        decoder.end_headers();
+        decoder.set_table_size(0);
+        assert_eq!(decoder.table_size(), 0);
+        assert!(decoder.decode(&block, true, &mut field).is_err());
     }
 }

@@ -486,9 +486,14 @@ fn to_connection(
         let bytes = sock.read(|s| append(s, data.get(..size).unwrap_or(data)));
         conn.set_send_queued_bytes(bytes);
         let high = port.map_or(u32::MAX, |port| port.config().buffer_high_watermark.get());
-        if on_full && !conn.high_watermark() && bytes >= high {
-            crate::server_methods::notify(serv, conn, ServerEvent::BufferFull);
-            conn.set_high_watermark(true);
+        if on_full
+            && !conn.high_watermark()
+            && bytes >= high
+            && !crate::conn_io::watermark_transition(conn, *sock, true, || {
+                crate::server_methods::notify(serv, conn, ServerEvent::BufferFull);
+            })
+        {
+            return true;
         }
     }
     let idle = port.map_or(0.0, |port| port.config().max_idle_time.get());

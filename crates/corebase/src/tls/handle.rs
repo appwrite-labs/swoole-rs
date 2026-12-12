@@ -36,6 +36,14 @@ unsafe extern "C" {
     /// buffer's own, the one value [`ErrorLength`] has.
     safe fn ERR_error_string_n(error: c_ulong, buffer: &mut [u8; 512], length: ErrorLength);
     safe fn X509_check_ip_asc(cert: NonNull<X509>, name: Text<'_>, flags: c_uint) -> c_int;
+    safe fn X509_get_ext_by_NID(cert: CertRef<'_>, nid: c_int, last: c_int) -> c_int;
+    safe fn X509_get_subject_name<'a>(cert: CertRef<'a>) -> Option<Subject<'a>>;
+    safe fn X509_NAME_get_text_by_NID(
+        subject: Subject<'_>,
+        nid: c_int,
+        buffer: &mut [u8; 256],
+        length: SubjectLength,
+    ) -> c_int;
     /// Whether the certificate matches the host `name`, which OpenSSL measures up to
     /// its NUL (the length [`Measured`] gives), storing the matched name where told to.
     safe fn X509_check_host(
@@ -289,6 +297,15 @@ enum ErrorLength {
 #[repr(usize)]
 enum Measured {
     UpToNul = 0,
+}
+
+/// The certificate owns its subject. OpenSSL copies at most 255 bytes and a NUL.
+#[repr(transparent)]
+struct Subject<'a>(NonNull<openssl_sys::X509_NAME>, PhantomData<&'a X509>);
+
+#[repr(i32)]
+enum SubjectLength {
+    Buffer = 256,
 }
 
 /// `ERR_error_string_n` of `error` into a 512-byte buffer, as upstream's logs print it.
@@ -768,7 +785,28 @@ impl CertRef<'_> {
                 .to_str()
                 .is_ok_and(|s| s.parse::<std::net::IpAddr>().is_ok());
         if ip {
-            return X509_check_ip_asc(self.0, name.into(), 0) == 1;
+            if X509_check_ip_asc(self.0, name.into(), 0) == 1 {
+                return true;
+            }
+            // Swoole accepts an exact IP common name only on legacy certificates
+            // without any subjectAltName extension, even a DNS-only one.
+            if X509_get_ext_by_NID(self, openssl_sys::NID_subject_alt_name, -1) >= 0 {
+                return false;
+            }
+            let Some(subject) = X509_get_subject_name(self) else {
+                return false;
+            };
+            let mut cn = [0; 256];
+            let len = X509_NAME_get_text_by_NID(
+                subject,
+                openssl_sys::NID_commonName,
+                &mut cn,
+                SubjectLength::Buffer,
+            );
+            return usize::try_from(len).ok() == Some(name.to_bytes().len())
+                && cn
+                    .get(..name.to_bytes().len())
+                    .is_some_and(|value| value.eq_ignore_ascii_case(name.to_bytes()));
         }
         X509_check_host(self, name.into(), Measured::UpToNul, 0, None) == 1
     }

@@ -11,6 +11,11 @@ use std::{marker::PhantomData, ptr, ptr::NonNull};
 use swoole_rs_corebase::lent::{Count, Out, lend_out};
 
 unsafe extern "C" {
+    /// Whether `value` holds a stream resource (`php_stream_from_zval_no_verify`)
+    /// whose read buffer has bytes not yet read; false for any other value or
+    /// resource. It reads the zval, the resource's type and the stream's two
+    /// positions, and runs no PHP code.
+    safe fn swr_zend_stream_zval_buffered(value: &Value) -> bool;
     /// The trapped cast writes the stream and descriptor to local output slots.
     safe fn swr_zend_stream_socketd(
         value: &Value,
@@ -139,6 +144,12 @@ pub enum StreamSocket {
 }
 
 impl Value {
+    /// Whether the stream has bytes waiting in PHP's read buffer.
+    #[must_use]
+    pub fn stream_buffered(&self) -> bool {
+        swr_zend_stream_zval_buffered(self)
+    }
+
     /// Cast the resource to a socket descriptor, preserving Zend's resource error.
     /// # Errors
     /// The stream wrapper bailed out during the cast.

@@ -25,7 +25,7 @@ use swoole_rs_corebase::{
     CCast,
     lent::{Fill, ReadVec},
     net_types::{AddressStorage, SocketAddress},
-    sys::{Text, errno},
+    sys::{SendMessage, Text, errno},
 };
 use swoole_rs_zend::{
     ArrayMut, Call, E_WARNING, Message, Owned, OwnedArray, StreamContext, Value,
@@ -927,9 +927,21 @@ fn xport_api(stream: Stream<'_>, socket: &Socket, xport: Xport<'_>) -> Result<()
                 return oob(p);
             }
             let data = send.unwrap_or_default();
-            let sent = match to {
-                None => socket.send(SendOp::Send, data),
-                Some(to) => SocketAddress::from_bytes(to).sendto(socket.fd(), data, 0),
+            let sent = if stream.net().is_some_and(NetStream::wait_for_io) {
+                match to {
+                    None => socket.send(SendOp::Send, data),
+                    Some(to) => {
+                        let vectors = [IoSlice::new(data)];
+                        socket.co().sendmsg(&SendMessage::new(&vectors).to(to), 0)
+                    }
+                }
+            } else {
+                let result = match to {
+                    None => socket.send(SendOp::Once, data),
+                    Some(to) => SocketAddress::from_bytes(to).sendto(socket.fd(), data, 0),
+                };
+                socket.set_error(if result.is_none() { errno() } else { 0 });
+                result
             };
             let sent = sent.map_or(-1, usize::cast_signed);
             p.outputs.returncode = sent.c_cast::<c_int>();

@@ -160,6 +160,17 @@ pub(crate) fn defer_destroy_call(fields: &mut ReactorFields, call: fn(Running<'_
     push(&mut fields.destroy_callbacks, Task::Call(call));
 }
 
+/// Run a final batch of callbacks after the event loop returns. Do not drain new
+/// work enqueued by these callbacks until the caller checks its remaining budget.
+#[must_use]
+pub fn run_final_deferred(reactor: Running<'_>) -> bool {
+    if !reactor.has_deferred() {
+        return false;
+    }
+    run_defer(reactor);
+    true
+}
+
 /// The `PRIORITY_DEFER_TASK` end callback over `Reactor::defer_tasks`: the queue is
 /// detached first, so tasks it defers run on the next pass, then run and freed. While it
 /// runs, the reactor's `running_defer` holds any remaining tasks. A callback escape stops the pass,

@@ -447,6 +447,14 @@ pub struct CommandPipe(
     std::sync::OnceLock<std::sync::Arc<swoole_rs_corebase::tls::socket_pair::SocketPair>>,
 );
 
+impl Drop for CommandPipe {
+    fn drop(&mut self) {
+        if let Some(mut pipe) = self.0.take().and_then(std::sync::Arc::into_inner) {
+            swoole_rs_corebase::tls::socket_pair::drop(&mut pipe);
+        }
+    }
+}
+
 impl CommandPipe {
     /// `serv->pipe_command = pipe`: the server keeps it, unless it kept one already,
     /// whose place it doesn't take: then it closes.

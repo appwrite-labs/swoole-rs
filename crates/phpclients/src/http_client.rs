@@ -75,8 +75,6 @@ const INVALID_PROTOCOL: c_int = swoole_rs_error::ErrorCode::SW_ERROR_HTTP_INVALI
 const HANDSHAKE_FAILED: c_int =
     swoole_rs_error::ErrorCode::SW_ERROR_WEBSOCKET_HANDSHAKE_FAILED as c_int;
 const PACK_FAILED: c_int = swoole_rs_error::ErrorCode::SW_ERROR_WEBSOCKET_PACK_FAILED as c_int;
-/// `SW_WEBSOCKET_HEADER_LEN`.
-const WEBSOCKET_HEADER: usize = swoole_rs_websocket::HEADER_LEN as usize;
 /// `SW_WEBSOCKET_EXTENSION_DEFLATE`.
 const DEFLATE_EXTENSION: &CStr =
     c"permessage-deflate; client_no_context_takeover; server_no_context_takeover";
@@ -106,12 +104,21 @@ impl Custom for Data {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Response {
+    Idle,
+    Pending,
+    /// The application now reads a close-delimited event stream directly.
+    HandedOff,
+}
+
 /// What the socket's close hook changes, shared with the hook apart from the
 /// client so the hook never writes through a live `&mut Client`.
 struct Conn {
     /// The client object, which a conn must not keep alive.
     object: Weak<Data>,
     socket: Cell<Option<Co>>,
+    response: Cell<Response>,
     zsocket: Cell<Owned>,
     /// The write buffer the closed socket left (`tmp_write_buffer`).
     written: Cell<native::HttpBuffer>,
@@ -125,6 +132,9 @@ struct Conn {
 struct Client {
     conn: Rc<Conn>,
     host: Vec<u8>,
+    /// The default Host header is constant across requests and reconnects.
+    host_header: Vec<u8>,
+    request_buffer: Cell<Vec<u8>>,
     socket_type: i64,
     port: u16,
     ssl: bool,
@@ -151,13 +161,12 @@ struct Client {
     resolve: swoole_rs_hooks::co_socket::SharedResolve,
     /// The last response's status, which `exec` and `upgrade` read.
     status: Cell<u16>,
-    wait_response: Cell<bool>,
+    executing_request: Cell<bool>,
     body: Cell<BoundedBytes>,
     compress: Cell<Compress>,
     package_max_length: Cell<Option<usize>>,
     decoder: Cell<Option<Decoder>>,
     request_connection_close: Cell<bool>,
-    event_stream: Cell<bool>,
     in_callback: Cell<bool>,
     /// The response parser; whoever takes it out owns the socket's receive.
     parser: Cell<Option<Parser>>,
@@ -181,6 +190,8 @@ struct Hooks<'a> {
     props: Props<'a>,
     body_limit_hit: Option<usize>,
     write_aborted: bool,
+    can_retry_download: bool,
+    saw_encoding: bool,
 }
 
 /// One parse call's callbacks: the response's hooks and the header name they
@@ -229,11 +240,68 @@ impl<'i> Callbacks<'i> for Spans<'_, '_, 'i> {
                 );
             });
         }
-        if hooks.client.head.get() || i32::from(hooks.parser.status_code) == NO_CONTENT {
-            Flow::SkipBody
-        } else {
-            Flow::Go
+        if hooks.client.head.get() || i32::from(status) == NO_CONTENT {
+            return Flow::SkipBody;
         }
+        if matches!(i32::from(status), NOT_MODIFIED | SWITCHING_PROTOCOLS) {
+            return Flow::Go;
+        }
+        let unframed = status == 200
+            && hooks.parser.flags
+                & (llhttp::F_CONTENT_LENGTH | llhttp::F_TRANSFER_ENCODING | llhttp::F_SKIPBODY)
+                == 0;
+        // Only decoding and close-delimited event streams need the merged fields.
+        if !hooks.saw_encoding && !unframed {
+            return Flow::Go;
+        }
+        let headers = property(hooks.props, c"headers");
+        let Some(headers) = headers.array() else {
+            return Flow::Go;
+        };
+        let encoding = headers.find(b"content-encoding");
+        if hooks.client.body_decompression.get()
+            && features() != 0
+            && let Some(value) = encoding
+        {
+            let fields = value.bytes().into_iter().chain(
+                value
+                    .array()
+                    .into_iter()
+                    .flat_map(Array::entries)
+                    .filter_map(|(_, field)| field.bytes()),
+            );
+            let Some(method) = request::decoding(fields, features()) else {
+                return Flow::Fail;
+            };
+            hooks.client.compress.set(method);
+        }
+        // A callback, download or framed response still belongs to this parser.
+        if unframed
+            && headers
+                .find(b"content-type")
+                .and_then(Value::bytes)
+                .is_some_and(|value| {
+                    value.split(|&b| b == b';').next().is_some_and(|media| {
+                        media
+                            .trim_ascii_end()
+                            .eq_ignore_ascii_case(b"text/event-stream")
+                    })
+                })
+            && encoding.is_none_or(|value| {
+                value
+                    .bytes()
+                    .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case(b"identity"))
+            })
+            && hooks
+                .client
+                .write_func
+                .with_taken(|callback| callback.is_none())
+            && hooks.client.download_name.with_taken(|name| name.is_none())
+        {
+            hooks.client.conn.response.set(Response::HandedOff);
+            return Flow::Pause;
+        }
+        Flow::Go
     }
 
     fn on_body(&mut self, data: &[u8]) -> Flow {
@@ -398,8 +466,23 @@ impl MultipartBody {
         if !allows_multipart(&fields) {
             return Err(());
         }
+        // User conversions may yield or mutate the request. Keep their result
+        // for both sizing and sending, including subsequent attempts.
+        let fields = if let Some(array) = fields.array() {
+            let mut snapshot = OwnedArray::default();
+            for (key, value) in array.entries() {
+                if let Some(key) = key
+                    && !value.is_null()
+                {
+                    snapshot.insert(key, Owned::string(value.try_string().ok_or(())?));
+                }
+            }
+            Some(snapshot.into_owned())
+        } else {
+            (!fields.is_null()).then(|| fields.into_owned())
+        };
         Ok(Some(Self {
-            fields: (!fields.is_null()).then(|| fields.into_owned()),
+            fields,
             files: files.into_owned(),
         }))
     }
@@ -433,6 +516,7 @@ fn socket_closed(conn: &Conn, socket: Co) {
     // The buffer the conn took from its last socket goes.
     drop(conn.written.replace(socket.take_write_buffer()));
     conn.socket.set(None);
+    conn.response.set(Response::Idle);
     drop(conn.input.take());
     // Nothing to say once the object is gone, or while it is freed.
     if let Some(this) = conn.this()
@@ -537,16 +621,27 @@ impl Client {
         let conn = Rc::new(Conn {
             object,
             socket: Cell::new(None),
+            response: Cell::new(Response::Idle),
             zsocket: Cell::default(),
             written: Cell::default(),
             input: Cell::default(),
         });
         let mut host = host.to_vec();
+        let port = port.c_cast::<u16>();
+        let socket_type = request::socket_type(&mut host);
+        let mut host_header = Vec::with_capacity(host.len() + 14);
+        request::header(
+            &mut host_header,
+            b"Host",
+            &request::host_value(&host, port, ssl),
+        );
         Self {
             conn,
-            socket_type: request::socket_type(&mut host),
+            socket_type,
+            host_header,
+            request_buffer: Cell::default(),
             host,
-            port: port.c_cast::<u16>(),
+            port,
             ssl,
             use_default_port,
             connect_timeout: Cell::new(0.0),
@@ -566,13 +661,12 @@ impl Client {
             head: Cell::new(false),
             resolve: Rc::default(),
             status: Cell::new(0),
-            wait_response: Cell::new(false),
+            executing_request: Cell::new(false),
             body: Cell::new(BoundedBytes::new(0, 0)),
             compress: Cell::new(Compress::None),
             package_max_length: Cell::new(None),
             decoder: Cell::default(),
             request_connection_close: Cell::new(false),
-            event_stream: Cell::new(false),
             in_callback: Cell::new(false),
             parser: Cell::new(Some(Parser::new(llhttp::Kind::Response))),
             has_upload_files: Cell::new(false),
@@ -740,6 +834,7 @@ impl Client {
         if let WebSocket::Open(open) = self.websocket() {
             open.end();
         }
+        self.ws.reset_message();
         self.accept_websocket_compression.set(false);
         socket
             .handle()
@@ -879,7 +974,8 @@ impl Client {
         }
 
         self.request_connection_close.set(false);
-        let mut out = Vec::with_capacity(256);
+        let mut out = self.request_buffer.take();
+        out.reserve(256);
         let method = method.as_deref().map(Value::string);
         let method_name: &[u8] = match &method {
             Some(method) => method.bytes(),
@@ -898,13 +994,9 @@ impl Client {
         }
         out.extend_from_slice(b" HTTP/1.1\r\n");
 
-        match &host_header {
+        match host_header {
             Some(host) => request::header(&mut out, b"Host", host.bytes()),
-            None => request::header(
-                &mut out,
-                b"Host",
-                &request::host_value(&self.host, self.port, self.ssl),
-            ),
+            None => out.extend_from_slice(&self.host_header),
         }
 
         let compression = request::accept_encoding(features());
@@ -1042,6 +1134,11 @@ impl Client {
             return self.send_failed();
         }
         self.sent_request(out.len(), data.len());
+        // Keep a small scratch buffer for the next request, never a large upload.
+        if out.capacity() <= swoole_rs_corebase::constants::SW_BUFFER_SIZE_STD as usize {
+            out.clear();
+            self.request_buffer.set(out);
+        }
         true
     }
 
@@ -1128,7 +1225,7 @@ impl Client {
                 stats.insert_long(b"request_size", (header_size + length).c_cast());
             });
         }
-        self.wait_response.set(true);
+        self.conn.response.set(Response::Pending);
     }
 
     fn header_too_large(&self, header: &[u8]) -> bool {
@@ -1297,14 +1394,29 @@ impl Client {
         true
     }
 
-    /// `exec`: send, and unless deferred receive, retrying 502 and 503.
-    fn exec(&self, path: &[u8]) -> bool {
+    /// Check before changing the method, body or download target.
+    fn can_start_request(&self) -> bool {
         if self.in_stream_request.get() {
             swoole_rs_zend::throw_error(
                 c"The HTTP client is already sending a request body stream",
             );
             return false;
         }
+        if self.executing_request.get() || self.conn.response.get() != Response::Idle {
+            set_error_properties(
+                self.props(),
+                libc::EBUSY,
+                c"The HTTP client already has a request in progress",
+            );
+            return false;
+        }
+        true
+    }
+
+    /// `exec`: send, and unless deferred receive, retrying 502 and 503.
+    fn exec(&self, path: &[u8]) -> bool {
+        self.executing_request.set(true);
+        self.in_stream_request.set(true);
         let result = self
             .receiving(|parser| {
                 self.resolve.with_taken(|resolve| {
@@ -1317,13 +1429,15 @@ impl Client {
                     self.stats_begin.set(microtime());
                     self.props().null(c"stats");
                 }
+                let Ok(mut multipart) = MultipartBody::capture(self.props()) else {
+                    self.reset_download();
+                    return false;
+                };
                 let Ok(mut stream) = self.prepare_stream() else {
                     self.reset_download();
                     return false;
                 };
-                let Ok(mut multipart) = MultipartBody::capture(self.props()) else {
-                    return false;
-                };
+                self.in_stream_request.set(stream.is_some());
                 let mut attempt = 0;
                 while attempt < u32::from(self.max_retries.get()) + 1 {
                     if !self.send_request(path, &mut stream, &mut multipart) {
@@ -1335,10 +1449,15 @@ impl Client {
                     }
                     let retry_download = self.download_name.with_taken(|name| {
                         name.as_ref()
-                            .filter(|_| attempt < u32::from(self.max_retries.get()))
+                            .filter(|_| {
+                                attempt < u32::from(self.max_retries.get())
+                                    && stream.as_ref().is_none_or(|source| source.offset.is_some())
+                            })
                             .map(|name| (name.clone(), self.download_offset.get()))
                     });
-                    if !self.recv_response(parser, 0.0) || self.bailout.get() {
+                    if !self.recv_response(parser, 0.0, retry_download.is_some())
+                        || self.bailout.get()
+                    {
                         return false;
                     }
                     let status = self.status.get();
@@ -1382,6 +1501,7 @@ impl Client {
             })
             .unwrap_or(false);
         self.in_stream_request.set(false);
+        self.executing_request.set(false);
         result
     }
 
@@ -1407,12 +1527,15 @@ impl Client {
         received
     }
 
-    fn recv_response(&self, parser: &mut Parser, timeout: f64) -> bool {
-        if !self.wait_response.get() || self.co().is_none() {
+    fn recv_response(&self, parser: &mut Parser, timeout: f64, can_retry_download: bool) -> bool {
+        if self.conn.response.get() != Response::Pending {
             return false;
         }
+        let Some(_guard) = self.hold() else {
+            return false;
+        };
         let mut input = self.conn.input.take();
-        let result = self.recv_response_into(parser, timeout, input.input());
+        let result = self.recv_response_into(parser, timeout, input.input(), can_retry_download);
         if self.co().is_some() {
             self.conn.input.set(input);
         }
@@ -1436,6 +1559,7 @@ impl Client {
         parser: &mut Parser,
         timeout: f64,
         input: &mut swoole_rs_corebase::buffer::string::StringBuffer,
+        can_retry_download: bool,
     ) -> bool {
         input.clear();
         let Some(socket) = self.co() else {
@@ -1451,6 +1575,8 @@ impl Client {
             props: self.props(),
             body_limit_hit: None,
             write_aborted: false,
+            can_retry_download,
+            saw_encoding: false,
         };
         let timeout = if timeout == 0.0 {
             self.response_timeout.get()
@@ -1505,6 +1631,10 @@ impl Client {
             if self.bailout.get() {
                 return false;
             }
+            if self.co().is_none() || hooks.write_aborted {
+                socket.set_err(libc::ECANCELED);
+                break false;
+            }
             if socket
                 .with_net(|net| net.read(SocketFields::close_deferred))
                 .unwrap_or(false)
@@ -1518,10 +1648,6 @@ impl Client {
                 );
                 break false;
             }
-            if hooks.write_aborted {
-                socket.set_err(libc::ECANCELED);
-                break false;
-            }
             if hooks.parser.error != llhttp::HPE_OK {
                 socket.set_err(INVALID_PROTOCOL);
                 break false;
@@ -1533,23 +1659,19 @@ impl Client {
                 hooks.parser.reset();
                 continue;
             }
-            let complete = if self.event_stream.get() && hooks.parser.needs_eof() {
-                match hooks.spans().end_of_input() {
-                    EndOfInput::Complete | EndOfInput::CompleteAtEof => true,
-                    EndOfInput::Truncated => false,
-                }
-            } else {
-                hooks.parser.message_complete()
-            };
-            if complete {
-                if hooks.parser.upgrade && count > parsed + WEBSOCKET_HEADER {
-                    // Keep the bytes past the handshake (`reduce`).
-                    let parsed = i64::try_from(parsed).unwrap_or(i64::MAX);
-                    input.reduce(parsed);
+            let handoff = self.conn.response.get() == Response::HandedOff;
+            if handoff || hooks.parser.message_complete() {
+                if (handoff || hooks.parser.upgrade) && count > parsed {
+                    // Preserve even the first byte of a split WebSocket header.
+                    input.reduce(i64::try_from(parsed).unwrap_or(i64::MAX));
                     socket.with_input(|buffer| {
                         buffer.clear();
                         buffer.append(input.view());
                     });
+                }
+                if handoff {
+                    self.reset();
+                    return true;
                 }
                 break true;
             }
@@ -1832,8 +1954,9 @@ impl Open<'_> {
 
 impl Client {
     fn reset(&self) {
-        self.wait_response.set(false);
-        self.event_stream.set(false);
+        if self.conn.response.get() == Response::Pending {
+            self.conn.response.set(Response::Idle);
+        }
         self.compress.set(Compress::None);
         drop(self.decoder.take());
         if self.has_upload_files.get() {
@@ -1868,8 +1991,13 @@ impl Client {
             socket.with_net(|net| net.edit(SocketFields::defer_close));
             return true;
         }
+        // The close hook may release the client's reference while another
+        // coroutine is still returning through the socket's close barrier.
+        let Some(_guard) = self.hold() else {
+            return false;
+        };
         self.props().bool(c"connected", false);
-        if !socket.close() {
+        if !socket.handle().close_stream(true) {
             socket_error_properties(self.props(), socket);
             return false;
         }
@@ -2062,27 +2190,37 @@ impl<'a> FilePart<'a> {
     }
 }
 
-fn on_header_value(hooks: &Hooks, name: &[u8], data: &[u8]) -> Flow {
+fn on_header_value(hooks: &mut Hooks, name: &[u8], data: &[u8]) -> Flow {
     if informational(hooks.parser.status_code) {
         return Flow::Go;
     }
     let client = hooks.client;
-    let lowered = name.to_ascii_lowercase();
-    let name = lowered.as_slice();
+    let mut scratch = [0; 64];
+    let long;
+    let name: &[u8] = if let Some(short) = scratch.get_mut(..name.len()) {
+        short.copy_from_slice(name);
+        short.make_ascii_lowercase();
+        short
+    } else {
+        long = name.to_ascii_lowercase();
+        &long
+    };
     let end = data.iter().rposition(|byte| !matches!(byte, b' ' | b'\t'));
     let data = end.and_then(|last| data.get(..=last)).unwrap_or_default();
     hooks.props.edit_array(c"headers", |headers| {
         headers.merge(name, Owned::from(ZString::new(data)));
     });
     let status = hooks.parser.status_code;
-    if i32::from(status) == SWITCHING_PROTOCOLS && name == b"upgrade" {
+    if name == b"content-encoding" {
+        hooks.saw_encoding = true;
+    } else if i32::from(status) == SWITCHING_PROTOCOLS && name == b"upgrade" {
         if request::token_list_contains(data, b"websocket") {
             client.switched();
         }
-    } else if features() & 1 != 0
+    } else if name == b"sec-websocket-extensions"
+        && features() & 1 != 0
         && matches!(client.websocket(), WebSocket::Open(_))
         && client.ws.compression()
-        && name == b"sec-websocket-extensions"
     {
         if request::contains_ignore_case(data, b"permessage-deflate") {
             client.accept_websocket_compression.set(true);
@@ -2094,14 +2232,6 @@ fn on_header_value(hooks: &Hooks, name: &[u8], data: &[u8]) -> Flow {
                 parse_set_cookies(data, cookies, headers);
             })
         });
-    } else if features() != 0 && name == b"content-encoding" {
-        if let Some(method) = request::content_encoding(data, features()) {
-            client.compress.set(method);
-        }
-    } else if name == b"content-type" {
-        client
-            .event_stream
-            .set(request::starts_with_ignore_case(data, b"text/event-stream"));
     }
     Flow::Go
 }
@@ -2169,6 +2299,16 @@ fn on_body(hooks: &mut Hooks, data: &[u8]) -> Result<Flow, usize> {
         if !decoded {
             client.with_body(|body| body.append(data))?;
         }
+        return Ok(Flow::Go);
+    }
+    if hooks.can_retry_download
+        && matches!(
+            i32::from(hooks.parser.status_code),
+            BAD_GATEWAY | SERVICE_UNAVAILABLE
+        )
+    {
+        // Validate intermediate responses but never write them into the target.
+        client.with_body(BoundedBytes::clear);
         return Ok(Flow::Go);
     }
     // A plain download can write the parser's slice directly.
@@ -2658,6 +2798,9 @@ fn execute(call: &Call) {
     let Some(path) = path_arg(call) else {
         return;
     };
+    if !client.can_start_request() {
+        return call.set_bool(false);
+    }
     let result = client.exec(path);
     settle(finish(client, call, result));
 }
@@ -2669,6 +2812,9 @@ fn get(call: &Call) {
     let Some(path) = path_arg(call) else {
         return;
     };
+    if !client.can_start_request() {
+        return call.set_bool(false);
+    }
     client.props().bytes(c"requestMethod", b"GET");
     let result = client.exec(path);
     settle(finish(client, call, result));
@@ -2683,6 +2829,9 @@ fn post(call: &Call) {
         call.set_bool(false);
         return;
     };
+    if !client.can_start_request() {
+        return call.set_bool(false);
+    }
     client.props().bytes(c"requestMethod", b"POST");
     if let Some(data) = call.value(2)
         && !set_request_body(client, data, None)
@@ -2705,7 +2854,7 @@ fn download(call: &Call) {
         call.set_bool(false);
         return;
     };
-    if !nonnegative_file_argument("offset", offset) {
+    if !nonnegative_file_argument("offset", offset) || !client.can_start_request() {
         return call.set_bool(false);
     }
     if let Some(file) = call.value(2) {
@@ -2723,6 +2872,9 @@ fn upgrade(call: &Call) {
     let Some(path) = path_arg(call) else {
         return;
     };
+    if !client.can_start_request() {
+        return call.set_bool(false);
+    }
     let result = client.upgrade(path);
     settle(finish(client, call, result));
 }
@@ -2751,7 +2903,7 @@ fn receive(call: &Call) -> bool {
             open.recv(call, timeout);
             return None;
         }
-        Some(client.recv_response(parser, timeout))
+        Some(client.recv_response(parser, timeout, false))
     });
     match received {
         Some(None) => false,

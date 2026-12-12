@@ -10,7 +10,7 @@ use swoole_rs_corebase::process::worker_record::WorkerType;
 use swoole_rs_corebase::{DataHead, log};
 
 use crate::base_factory::{SendData, low16};
-use crate::dispatch::schedule_worker;
+use crate::dispatch::{DISPATCH_CLOSE_CONNECTION, DISPATCH_DISCARD_PACKET, schedule_worker};
 use crate::factory::CLOSE_ACTIVELY;
 use crate::hybrid::hybrid;
 use crate::records::Lookup;
@@ -28,9 +28,6 @@ pub(crate) enum Pipe {
     Reactor(u16),
 }
 
-/// `Server::DISPATCH_RESULT_*`.
-const DISPATCH_DISCARD_PACKET: c_int = -1;
-const DISPATCH_CLOSE_CONNECTION: c_int = -2;
 /// `SW_ERROR_*`.
 const SESSION_CLOSED: c_int = swoole_rs_error::ErrorCode::SW_ERROR_SESSION_CLOSED as c_int;
 const SESSION_NOT_EXIST: c_int = swoole_rs_error::ErrorCode::SW_ERROR_SESSION_NOT_EXIST as c_int;
@@ -67,11 +64,29 @@ pub(crate) fn dispatch(serv: view::Server<'_>, send: &mut SendData) -> bool {
     let target = match schedule_worker(serv, fd, Some(send)) {
         Ok(target) => target,
         Err(DISPATCH_DISCARD_PACKET) => return true,
-        Err(target) => {
-            if target != DISPATCH_CLOSE_CONNECTION {
-                let m = format_args!("invalid target worker id[{target}]");
-                log::warning(c"ProcessFactory::dispatch", m);
+        Err(DISPATCH_CLOSE_CONNECTION) => {
+            if send.info().event() == Some(ServerEvent::RecvDgram) {
+                return true;
             }
+            // Raw and framed reads must use the same owner-side close handshake.
+            let Some(conn) = serv
+                .state()
+                .connection(fd.into(), Lookup::ByFd)
+                .filter(|c| c.is_active())
+            else {
+                return false;
+            };
+            conn.begin_close(crate::CloseReason::Application);
+            return crate::conn_io::peer_close(
+                serv,
+                crate::reactor_handle::Reactor::thread(),
+                &conn.event(0, 0),
+                false,
+            );
+        }
+        Err(target) => {
+            let m = format_args!("invalid target worker id[{target}]");
+            log::warning(c"ProcessFactory::dispatch", m);
             return false;
         }
     };

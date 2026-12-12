@@ -529,7 +529,7 @@ fn message_header(iov: *mut libc::iovec, count: usize) -> libc::msghdr {
     header
 }
 
-/// A `sendmsg(2)` message: the buffers it borrows, with no address and no control data.
+/// A `sendmsg(2)` message: its borrowed buffers and optional destination.
 /// Transparent over its header, which [`sendmsg`] takes.
 #[repr(transparent)]
 pub struct SendMessage<'a> {
@@ -547,6 +547,14 @@ impl<'a> SendMessage<'a> {
             header: message_header(iov, vectors.len()),
             lent: PhantomData,
         }
+    }
+
+    /// Lend a destination for the lifetime of the message.
+    #[must_use]
+    pub fn to(mut self, address: &'a [u8]) -> Self {
+        self.header.msg_name = address.as_ptr().cast_mut().cast();
+        self.header.msg_namelen = libc::socklen_t::try_from(address.len()).unwrap_or_default();
+        self
     }
 
     /// The header, for a call that reads it while the message is borrowed.
@@ -602,7 +610,7 @@ impl<'a> RecvMessage<'a> {
 }
 
 // libc's, over a message only `new` makes: its header's vectors, and their bytes, are
-// borrowed for the message's lifetime, and it names no address and no control data.
+// borrowed for the message's lifetime, as is the optional destination. No control data.
 // They read the vectors (`recvmsg` fills their bytes and the header's lengths and
 // flags) and keep nothing, so they are declared `safe`.
 unsafe extern "C" {

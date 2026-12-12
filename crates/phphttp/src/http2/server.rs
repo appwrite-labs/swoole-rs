@@ -8,7 +8,11 @@ use super::session::{Session, SessionState, Stream};
 use libc::c_int;
 use std::ffi::{CStr, CString};
 use swoole_rs_corebase::timer::Deadline;
-use swoole_rs_corebase::{CCast, CellExt};
+use swoole_rs_corebase::{
+    CCast, CellExt,
+    log::{last_error, set_last_error},
+};
+use swoole_rs_error::ErrorCode as Code;
 use swoole_rs_http::status::{BAD_REQUEST, REQUEST_ENTITY_TOO_LARGE};
 use swoole_rs_http2::frame_flag::{
     ACK as FLAG_ACK, END_HEADERS as FLAG_END_HEADERS, END_STREAM as FLAG_END_STREAM,
@@ -39,6 +43,7 @@ const MAX_CONCURRENT_STREAMS: usize = 2;
 const INIT_WINDOW_SIZE: usize = 3;
 const MAX_FRAME_SIZE: usize = 4;
 /// Swoole error codes and log levels.
+const OUTPUT_SEND_YIELD: c_int = Code::SW_ERROR_OUTPUT_SEND_YIELD as c_int;
 const PHP_FATAL_ERROR: c_int = swoole_rs_error::ErrorCode::SW_ERROR_PHP_FATAL_ERROR as c_int;
 const NO_PAYLOAD: c_int = swoole_rs_error::ErrorCode::SW_ERROR_NO_PAYLOAD as c_int;
 const STREAM_NOT_FOUND: c_int =
@@ -243,6 +248,15 @@ fn with_pool<R>(f: impl FnOnce(&mut Vec<Buffers>) -> R) -> R {
     })
 }
 
+/// A newly received limit can change in both directions during a session.
+fn response_encoder(peer_limit: u32) -> Encoder {
+    let mut encoder = Encoder::new(65_536);
+    if peer_limit != swoole_rs_http2::INITIAL_PEER_SETTINGS.header_table_size {
+        encoder.set_table_size(peer_limit);
+    }
+    encoder
+}
+
 /// Upstream's `HeaderSet`: at most `size` headers, names lowercased, in one
 /// byte arena.
 struct Headers {
@@ -300,7 +314,7 @@ impl Headers {
         } = &mut self.buffers;
         frame.resize(FRAME_HEADER, 0);
         session.with_deflater(|deflater| {
-            let encoder = deflater.get_or_insert_with(|| Encoder::new(session.remote[0].get()));
+            let encoder = deflater.get_or_insert_with(|| response_encoder(session.remote[0].get()));
             encoder.encode(slots.iter().map(|slot| slot.slices(bytes)), frame);
         });
         let length = frame.len() - FRAME_HEADER;
@@ -479,8 +493,11 @@ struct Body<'a> {
 fn build_header(mut ctx: Ctx, session: &Session, body: Option<Body<'_>>) -> Option<Headers> {
     let zheader = property(ctx, ResponseArray::Header);
     let zcookie = property(ctx, ResponseArray::Cookie);
-    let mut headers =
-        Headers::new(32 + length_safe(zheader.as_ref()) + length_safe(zcookie.as_ref()));
+    // A repeated field occupies one HPACK slot per value, not per array key.
+    let fields: usize = entries(zheader.as_ref())
+        .map(|(_, value)| value.array().map_or(1, |items| items.count() as usize))
+        .sum();
+    let mut headers = Headers::new(32 + fields + length_safe(zcookie.as_ref()));
     let status =
         sw_rs_http2_response_status(get(ctx, Field::Status).c_cast::<i32>()).c_cast::<u32>();
     set(ctx, Field::Status, status);
@@ -693,7 +710,7 @@ fn send_header_then(
 }
 
 // An encoded block must retain its queue position if its request is reset.
-fn send_header_frame(mut ctx: Ctx, session: &Session, stream: &Stream, frame: &[u8]) -> bool {
+fn send_header_frame(ctx: Ctx, session: &Session, stream: &Stream, frame: &[u8]) -> bool {
     let previous = if stream.request_cid.get() != 0 {
         stream
             .header_sender
@@ -701,24 +718,97 @@ fn send_header_frame(mut ctx: Ctx, session: &Session, stream: &Stream, frame: &[
     } else {
         None
     };
-    let sent = send(ctx, frame);
+    let sent = if get(ctx, Field::CoSocket) != 0 {
+        send(ctx, frame)
+    } else {
+        ordered_header(ctx, session, frame)
+    };
     stream.header_sender.set(previous);
     if !sent {
         // The peer cannot decode subsequent blocks after missing an HPACK update.
         set(ctx, Field::End, 1);
         if get(ctx, Field::CoSocket) != 0 {
             close(ctx);
-        } else if !session.terminating.get()
-            && SessionState::of(ctx).is_some_and(|live| std::rc::Rc::ptr_eq(&live, session))
-        {
-            if swoole_rs_corebase::log::last_error() == CO_TIMEDOUT {
-                write_timed_out(session);
-            } else {
-                let state = ctx.state();
-                server_methods::close(crate::context::server(state), state.fd, true);
-            }
         }
     }
+    sent
+}
+
+/// Once encoded, losing a block invalidates the connection's HPACK state.
+/// Close before releasing the turn so a resumed follower cannot send its block.
+fn fail_header(mut ctx: Ctx, session: &Session, error: c_int) -> bool {
+    if !session.terminating.get()
+        && SessionState::of(ctx).is_some_and(|live| std::rc::Rc::ptr_eq(&live, session))
+    {
+        if error == CO_TIMEDOUT {
+            write_timed_out(session);
+        } else {
+            session.terminating.set(true);
+            let state = ctx.state();
+            server_methods::close(crate::context::server(state), state.fd, true);
+        }
+    }
+    set_last_error(error);
+    false
+}
+
+/// Async servers can send immediately until an earlier block is waiting for
+/// output space. The coroutine socket server already serializes its writes.
+fn ordered_header(mut ctx: Ctx, session: &Session, frame: &[u8]) -> bool {
+    use swoole_rs_corebase::coroutine::chan;
+    let closed = Code::SW_ERROR_SESSION_CLOSED as c_int;
+    if session.terminating.get() {
+        return fail_header(ctx, session, closed);
+    }
+    let fd = ctx.fd();
+    let server = crate::context::server(ctx.state());
+    let busy = session
+        .header_turn
+        .queue()
+        .is_some_and(|turn| turn.stats().full);
+    if !busy {
+        if server_methods::send(server, fd, frame) {
+            return true;
+        }
+        if last_error() != OUTPUT_SEND_YIELD {
+            return fail_header(ctx, session, last_error());
+        }
+    }
+    if !swoole_rs_phpcoroutines::in_coroutine() {
+        return fail_header(ctx, session, OUTPUT_SEND_YIELD);
+    }
+    let deadline = ctx.send_deadline();
+    _ = session.header_turn.try_open(1);
+    let Some(turn) = session.header_turn.queue() else {
+        return fail_header(ctx, session, closed);
+    };
+    if let Err(((), error)) = turn.clone().push((), deadline) {
+        let code = match error {
+            chan::ERROR_TIMEOUT => CO_TIMEDOUT,
+            chan::ERROR_CANCELED => Code::SW_ERROR_CO_CANCELED as c_int,
+            _ => closed,
+        };
+        return fail_header(ctx, session, code);
+    }
+    let sent = if session.terminating.get() {
+        fail_header(ctx, session, closed)
+    } else if busy {
+        ctx.send(frame)
+    } else {
+        swoole_rs_phpserver::php_swoole_server_send_yield(server, fd, frame).unwrap_or_else(
+            |bailed| {
+                bailed.defer();
+                false
+            },
+        )
+    };
+    let error = last_error();
+    if !sent {
+        fail_header(ctx, session, error);
+    }
+    // Popping can synchronously resume another PHP handler.
+    _ = turn.pop(deadline);
+    set_last_error(error);
     sent
 }
 
@@ -1050,6 +1140,43 @@ pub(crate) fn respond_with_length(ctx: Ctx, data: &[u8], length: usize) -> bool 
     }
 }
 
+/// The whole chunk must fit before a synchronous response can commit any DATA.
+fn batch_size(ctx: Ctx, session: &Session, stream: &Stream, length: usize) -> Option<usize> {
+    if session.terminating.get() || !current(session, stream) {
+        return None;
+    }
+    if length > send_credit(session, stream) {
+        set_last_error(OUTPUT_SEND_YIELD);
+        return None;
+    }
+    let frame = send_frame_size(session.remote[MAX_FRAME_SIZE].get()) as usize;
+    let wire = length + length.div_ceil(frame) * FRAME_HEADER;
+    if wire > send_limit(ctx) || u32::try_from(wire).is_err() {
+        set_last_error(Code::SW_ERROR_DATA_LENGTH_TOO_LARGE as c_int);
+        return None;
+    }
+    Some(wire)
+}
+
+/// A synchronous retry must not duplicate a prefix already queued. Submit all
+/// DATA frames together and charge the two windows only for an accepted batch.
+fn send_batch(ctx: Ctx, session: &Session, stream: &Stream, chunk: &[u8], wire: usize) -> bool {
+    let frame = send_frame_size(session.remote[MAX_FRAME_SIZE].get()) as usize;
+    let mut batch = Vec::with_capacity(wire);
+    for part in chunk.chunks(frame) {
+        batch.extend_from_slice(&frame_header(FrameType::Data, part.len(), 0, stream.id));
+        batch.extend_from_slice(part);
+    }
+    consume_window(session, stream, chunk.len());
+    if !ctx.send(&batch) {
+        let error = last_error();
+        refund_window(session, stream, chunk.len());
+        set_last_error(error);
+        return false;
+    }
+    true
+}
+
 /// `swoole_http2_server_write`: a chunk, the header first.
 pub(crate) fn write(ctx: Ctx, chunk: &[u8]) -> bool {
     if chunk.is_empty() {
@@ -1059,9 +1186,19 @@ pub(crate) fn write(ctx: Ctx, chunk: &[u8]) -> bool {
     let Some((session, stream)) = of(ctx) else {
         return false;
     };
-    set(ctx, Field::SendChunked, 1);
-    if get(ctx, Field::SendHeader) == 0 && !send_header(ctx, &session, &stream, None, false) {
+    let sync = get(ctx, Field::CoSocket) == 0 && !swoole_rs_phpcoroutines::in_coroutine();
+    let pending = get(ctx, Field::SendHeader) == 0;
+    if sync && pending && batch_size(ctx, &session, &stream, chunk.len()).is_none() {
         return false;
+    }
+    set(ctx, Field::SendChunked, 1);
+    if pending && !send_header(ctx, &session, &stream, None, false) {
+        return false;
+    }
+    if sync {
+        // PHP header conversion can spend connection credit on another stream.
+        return batch_size(ctx, &session, &stream, chunk.len())
+            .is_some_and(|wire| send_batch(ctx, &session, &stream, chunk, wire));
     }
     send_body(ctx, &session, &stream, chunk, false)
 }
@@ -1910,6 +2047,24 @@ mod tests {
             b"99999999999999999999999",
         ] {
             assert!(!valid_content_length(bytes, 123));
+        }
+    }
+
+    #[test]
+    fn peer_table_size_can_grow_after_a_small_initial_setting() {
+        let mut encoder = response_encoder(0);
+        for (size, expected) in [
+            (None, &[0x20][..]),
+            (Some(128), &[0x3f, 0x61]),
+            (Some(u32::MAX), &[0x3f, 0xe1, 0xff, 0x03]),
+            (Some(u32::MAX - 1), &[0x3f, 0xe1, 0xff, 0x03]),
+        ] {
+            if let Some(size) = size {
+                encoder.set_table_size(size);
+            }
+            let mut block = Vec::new();
+            encoder.encode([], &mut block);
+            assert_eq!(block, expected);
         }
     }
 

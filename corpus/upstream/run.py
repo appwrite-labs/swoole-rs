@@ -495,7 +495,8 @@ def group_leftovers(group, members):
                 pass
             if descriptors is not None:
                 try:
-                    descriptors += len(os.listdir(entry / 'fd'))
+                    member['descriptors'] = len(os.listdir(entry / 'fd'))
+                    descriptors += member['descriptors']
                 except PermissionError:
                     descriptors = None
         except (FileNotFoundError, ProcessLookupError):
@@ -680,6 +681,10 @@ def record_result(report, engine, case, result):
     row = {'engine': engine.name, 'test': case['path'], 'module': case['module'], 'sha256': case['sha256'], **result}
     report['results'].append(row)
     print(f'{engine.name:10} {case["path"]:65} {row["status"]}', flush=True)
+    for member in row.get('remaining_processes', ()):
+        # Show which helper holds the descriptors without printing arguments or paths.
+        print(f'  remaining pid={member["pid"]} state={member["state"]} '
+              f'wait={member.get("wait_channel", "?")} fds={member.get("descriptors", "?")}', flush=True)
 
 
 def main():

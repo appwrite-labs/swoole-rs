@@ -106,6 +106,15 @@ enum Account {
 }
 
 impl Budgeted {
+    /// Coroutine readers queue even the reset that rejects an over-budget
+    /// stream. Account for one control frame before admitting any streams.
+    fn session_footprint(&self) -> usize {
+        match self.account {
+            Account::Socket { .. } => SESSION_FOOTPRINT + super::writer::CONTROL_RESERVE,
+            Account::Server { .. } => SESSION_FOOTPRINT,
+        }
+    }
+
     /// A standalone coroutine connection's budget of `limit` bytes, which its
     /// session and streams share (`connection_max_memory`).
     pub(crate) fn socket(fd: i64, budget: swoole_rs_corebase::buffer::Budget) -> Self {
@@ -231,7 +240,7 @@ pub(crate) struct Pool {
 const SPARE: usize = STREAM_FOOTPRINT + CHARGE_BLOCK;
 
 impl Pool {
-    fn new(budget: Budgeted) -> Self {
+    pub(super) fn new(budget: Budgeted) -> Self {
         Self {
             budget,
             spare: Spare::default(),
@@ -364,7 +373,9 @@ pub(crate) struct SessionState {
     /// parses a fragment (the decoder keeps nothing in them between a step
     /// that emits and the next). Boxed, so a take moves a pointer.
     pub(crate) field: Cell<Option<Box<Field>>>,
-    /// Made on first use, sized by the peer's `SETTINGS_HEADER_TABLE_SIZE` then.
+    /// Keeps encoded blocks in order across async server output-buffer waits.
+    pub(super) header_turn: swoole_rs_phpcoroutines::channel::Channel<()>,
+    /// Made on first use, with a lifetime cap independent of the first SETTINGS.
     deflater: Cell<Option<Encoder>>,
     /// `local_settings`, in `swoole::http2::Settings` order; never changed.
     local: [u32; 6],
@@ -384,7 +395,7 @@ pub(crate) struct SessionState {
     /// The connection's context: frames that belong to no stream go out on it.
     default_ctx: Hold,
     handle: Handler,
-    /// The connection's budget, charged [`SESSION_FOOTPRINT`] for the session before
+    /// The connection's budget, charged the session footprint before
     /// it was made, and refunded with it; its streams share it.
     budget: Option<Rc<Pool>>,
     /// The last new stream the budget refused, whose header block is still
@@ -395,7 +406,7 @@ pub(crate) struct SessionState {
 impl Drop for SessionState {
     fn drop(&mut self) {
         if let Some(pool) = &self.budget {
-            pool.refund(SESSION_FOOTPRINT);
+            pool.refund(pool.budget.session_footprint());
         }
     }
 }
@@ -500,8 +511,7 @@ fn with_sessions<R>(f: impl FnOnce(&mut Sessions) -> R) -> R {
     SESSIONS.with(|cell| cell.with_taken(f))
 }
 
-fn defaults() -> [u32; 6] {
-    let settings = sw_rs_http2_default_settings();
+fn settings_array(settings: swoole_rs_http2::Http2Settings) -> [u32; 6] {
     [
         settings.header_table_size,
         settings.enable_push,
@@ -524,8 +534,6 @@ impl SessionState {
         budget: Option<Budgeted>,
     ) -> Self {
         let budget = budget.map(|budget| Rc::new(Pool::new(budget)));
-        // The peer need not send every setting: start from the defaults.
-        let local = defaults();
         Self {
             fd,
             writer: (default_ctx.ctx().get(super::Field::CoSocket) != 0)
@@ -534,8 +542,9 @@ impl SessionState {
             inflater: Decoder::new(MAX_DECODED_STRING),
             field: Cell::default(),
             deflater: Cell::default(),
-            local,
-            remote: local.map(Cell::new),
+            header_turn: swoole_rs_phpcoroutines::channel::Channel::new(),
+            local: settings_array(sw_rs_http2_default_settings()),
+            remote: settings_array(swoole_rs_http2::INITIAL_PEER_SETTINGS).map(Cell::new),
             remote_window_size: Cell::new(i64::from(swoole_rs_http2::INITIAL_CONNECTION_WINDOW)),
             local_window_size: Cell::new(swoole_rs_http2::INITIAL_CONNECTION_WINDOW),
             max_body_size,
@@ -737,7 +746,7 @@ impl StreamState {
 }
 
 /// Create a connection's session once, retaining its context and request handler.
-/// A connection with a `budget` is charged [`SESSION_FOOTPRINT`] first.
+/// A connection with a `budget` is charged the session footprint first.
 ///
 /// # Errors
 /// `default_ctx` back, to refuse the connection on, when its budget can't admit it.
@@ -752,7 +761,7 @@ pub(crate) fn session_new(
         return Ok(session);
     }
     if let Some(budget) = &budget
-        && !budget.charge(SESSION_FOOTPRINT, "HTTP/2 session")
+        && !budget.charge(budget.session_footprint(), "HTTP/2 session")
     {
         return Err(default_ctx);
     }
@@ -773,6 +782,10 @@ pub(crate) fn session_free(fd: i64) {
     let Some(session) = with_sessions(|sessions| sessions.remove(&fd)) else {
         return;
     };
+    session.terminating.set(true);
+    if let Some(turn) = session.header_turn.release() {
+        bailout::defer(turn.close().map(|_| ()));
+    }
     if let Some(writer) = &session.writer {
         writer.close();
     }
@@ -954,7 +967,10 @@ mod tests {
     fn a_session_starts_from_the_default_settings() {
         // header_table_size, enable_push, max_concurrent_streams,
         // init_window_size, max_frame_size, max_header_list_size.
-        assert_eq!(defaults(), [4096, 0, 128, 65535, 16384, u32::MAX]);
-        assert_eq!(defaults()[INIT_WINDOW_SIZE], 65535);
+        let local = settings_array(sw_rs_http2_default_settings());
+        assert_eq!(local, [4096, 0, 128, 65535, 16384, u32::MAX]);
+        assert_eq!(local[INIT_WINDOW_SIZE], 65535);
+        let peer = settings_array(swoole_rs_http2::INITIAL_PEER_SETTINGS);
+        assert_eq!(peer, [4096, 1, u32::MAX, 65535, 16384, u32::MAX]);
     }
 }

@@ -523,7 +523,6 @@ static php_stream *php_ssh2_fopen_wrapper_shell(php_stream_wrapper *wrapper,
     zend_resource *rsrc = NULL;
     int terminal_len = sizeof(PHP_SSH2_DEFAULT_TERMINAL) - 1;
     php_url *resource;
-    char *s;
 
     resource = php_ssh2_fopen_wraper_parse_path(path, "shell", context, &session, &rsrc, NULL, NULL);
     if (!resource || !session) {
@@ -542,60 +541,27 @@ static php_stream *php_ssh2_fopen_wrapper_shell(php_stream_wrapper *wrapper,
     }
 
     if (context && (tmpzval = php_stream_context_get_option(context, "ssh2", "term_width")) != NULL) {
-        zval copyval;
-        copyval = *tmpzval;
-        convert_to_long(&copyval);
-        width = Z_LVAL_P(&copyval);
-        zval_ptr_dtor(&copyval);
+        width = zval_get_long(tmpzval);
     }
 
     if (context && (tmpzval = php_stream_context_get_option(context, "ssh2", "term_height")) != NULL) {
-        zval copyval;
-        copyval = *tmpzval;
-        convert_to_long(&copyval);
-        height = Z_LVAL_P(&copyval);
-        zval_ptr_dtor(&copyval);
+        height = zval_get_long(tmpzval);
     }
 
     if (context && (tmpzval = php_stream_context_get_option(context, "ssh2", "term_units")) != NULL) {
-        zval copyval;
-        copyval = *tmpzval;
-        convert_to_long(&copyval);
-        type = Z_LVAL_P(&copyval);
-        zval_ptr_dtor(&copyval);
+        type = zval_get_long(tmpzval);
     }
 
-    s = resource->path ? ZSTR_VAL(resource->path) : NULL;
-
-    if (s && s[0] == '/') {
-        /* Terminal type encoded into URL overrides context terminal type */
-        char *p;
-
-        s++;
-        p = strchr(s, '/');
-        if (p) {
-            if (p - s) {
-                terminal = s;
-                terminal_len = p - terminal;
-                s += terminal_len + 1;
-            } else {
-                /* "null" terminal given, skip it */
-                s++;
-            }
-        } else {
-            int len;
-
-            if ((len = strlen(path + 1))) {
-                terminal = s;
-                terminal_len = len;
-                s += len;
-            }
+    // A nonempty first component overrides the context, with or without a trailing slash.
+    if (resource->path && ZSTR_VAL(resource->path)[0] == '/') {
+        const char *name = ZSTR_VAL(resource->path) + 1;
+        size_t length = strcspn(name, "/");
+        if (length) {
+            terminal = name;
+            terminal_len = length;
         }
     }
 
-    /* TODO: Accept resolution and environment vars as URL style parameters
-     * ssh2.shell://hostorresource/terminal/99x99c?envvar=envval&envvar=envval....
-     */
     stream = php_ssh2_shell_open(session, rsrc, terminal, terminal_len, environment, width, height, type);
     if (!stream) {
         zend_list_delete(rsrc);
@@ -721,27 +687,15 @@ static php_stream *php_ssh2_fopen_wrapper_exec(php_stream_wrapper *wrapper,
     }
 
     if (context && (tmpzval = php_stream_context_get_option(context, "ssh2", "term_width")) != NULL) {
-        zval copyval;
-        copyval = *tmpzval;
-        convert_to_long(&copyval);
-        width = Z_LVAL_P(&copyval);
-        zval_ptr_dtor(&copyval);
+        width = zval_get_long(tmpzval);
     }
 
     if (context && (tmpzval = php_stream_context_get_option(context, "ssh2", "term_height")) != NULL) {
-        zval copyval;
-        copyval = *tmpzval;
-        convert_to_long(&copyval);
-        height = Z_LVAL_P(&copyval);
-        zval_ptr_dtor(&copyval);
+        height = zval_get_long(tmpzval);
     }
 
     if (context && (tmpzval = php_stream_context_get_option(context, "ssh2", "term_units")) != NULL) {
-        zval *copyval;
-        copyval = tmpzval;
-        convert_to_long(copyval);
-        type = Z_LVAL_P(copyval);
-        zval_ptr_dtor(copyval);
+        type = zval_get_long(tmpzval);
     }
 
     stream = php_ssh2_exec_command(

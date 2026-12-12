@@ -149,8 +149,10 @@ pub fn socket_settings(
 fn set_protocol(s: &Array, socket: Co) -> Result<bool, Stop> {
     if let Some(v) = s.get(b"open_ssl")
         && v.truthy()
+        && socket.ssl_context().is_null()
+        && !enable_ssl(socket)
     {
-        enable_ssl(socket);
+        return Ok(false);
     }
     if let Some(v) = s.get(b"open_http2_protocol") {
         socket.set_http2(v.truthy());
@@ -735,6 +737,15 @@ fn import(call: &Call) {
     let Ok(stream_value) = call.arity(1, 1).and_then(|()| call.resource(1)) else {
         return;
     };
+    // Casting first may discard bytes that belong to the PHP reader.
+    if stream_value.stream_buffered() {
+        swoole_rs_corebase::log::set_last_error(libc::EBUSY);
+        net::warn(
+            ErrorKind::Core,
+            "cannot import a stream with unread buffered data",
+        );
+        return call.set_bool(false);
+    }
     let fd = match stream_value.stream_socket() {
         Ok(StreamSocket::Descriptor(fd)) => fd,
         Ok(StreamSocket::InvalidResource) => return,

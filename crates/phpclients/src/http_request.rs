@@ -205,13 +205,6 @@ fn trim(mut token: &[u8]) -> &[u8] {
     token
 }
 
-/// `SW_STR_ISTARTS_WITH`.
-pub(crate) fn starts_with_ignore_case(value: &[u8], prefix: &[u8]) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
 /// `swoole_strncasestr(value, needle)`.
 pub(crate) fn contains_ignore_case(value: &[u8], needle: &[u8]) -> bool {
     needle.is_empty()
@@ -245,21 +238,37 @@ pub(crate) enum Compress {
     Zstd = 4,
 }
 
-/// A `Content-Encoding` value's method, per the compression Swoole was built
-/// with; None leaves the current method.
+/// Select one non-empty coding across all field lines. Unknown single codings
+/// stay raw. Reject a stack before any response data reaches a consumer.
+pub(crate) fn decoding<'a>(
+    fields: impl Iterator<Item = &'a [u8]>,
+    features: u32,
+) -> Option<Compress> {
+    let mut codings = fields
+        .flat_map(|field| field.split(|&b| b == b','))
+        .map(trim)
+        .filter(|token| !token.is_empty());
+    let coding = codings.next().unwrap_or_default();
+    codings
+        .next()
+        .is_none()
+        .then(|| content_encoding(coding, features).unwrap_or(Compress::None))
+}
+
+/// A coding name must match the whole token.
 pub(crate) fn content_encoding(value: &[u8], features: u32) -> Option<Compress> {
-    if features & 2 != 0 && starts_with_ignore_case(value, b"br") {
+    if features & 2 != 0 && value.eq_ignore_ascii_case(b"br") {
         return Some(Compress::Br);
     }
     if features & 1 != 0 {
-        if starts_with_ignore_case(value, b"gzip") {
+        if value.eq_ignore_ascii_case(b"gzip") {
             return Some(Compress::Gzip);
         }
-        if starts_with_ignore_case(value, b"deflate") {
+        if value.eq_ignore_ascii_case(b"deflate") {
             return Some(Compress::Deflate);
         }
     }
-    if features & 4 != 0 && starts_with_ignore_case(value, b"zstd") {
+    if features & 4 != 0 && value.eq_ignore_ascii_case(b"zstd") {
         return Some(Compress::Zstd);
     }
     None
@@ -389,6 +398,16 @@ mod tests {
         assert!(token_list_contains(&list, b"b"), "last supported byte");
         list.push(b' ');
         assert!(!token_list_contains(&list, b"b"), "at the scan limit");
+    }
+
+    #[test]
+    fn content_coding_lists() {
+        let decode = |fields: &[&[u8]]| decoding(fields.iter().copied(), 7);
+        assert_eq!(decode(&[b"", b", GZip\t, ", b""]), Some(Compress::Gzip));
+        assert_eq!(decode(&[b"gzip, gzip"]), None);
+        assert_eq!(decode(&[b"other", b"br"]), None);
+        assert_eq!(decode(&[b"gzip-custom"]), Some(Compress::None));
+        assert_eq!(decode(&[b"br-custom"]), Some(Compress::None));
     }
 
     #[test]

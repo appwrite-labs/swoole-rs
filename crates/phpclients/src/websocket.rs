@@ -676,6 +676,10 @@ impl Default for ClientWebSocket {
 }
 
 impl ClientWebSocket {
+    pub(crate) fn reset_message(&self) {
+        self.message.set(Assembly::Idle);
+    }
+
     pub(crate) fn apply(&self, table: &Array) {
         self.mask
             .set(setting(table, b"websocket_mask").unwrap_or(true));
@@ -813,7 +817,12 @@ pub fn recv(settings: u8, slot: &mut Assembly, socket: co::Co, timeout: f64) -> 
         });
         match next {
             Next::Done(frame) => return frame,
-            Next::Reply(opcode, payload) => reply(settings, socket, opcode.code(), &payload),
+            Next::Reply(opcode, payload) => {
+                reply(settings, socket, opcode.code(), &payload);
+                if opcode == Opcode::Close && settings & IN_SERVER != 0 {
+                    return Owned::string(ZString::empty());
+                }
+            }
             Next::Recv => {}
         }
     }

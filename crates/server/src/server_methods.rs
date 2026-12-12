@@ -324,7 +324,7 @@ pub fn swr_v1_server_command_forget(serv: view::Server<'_>, callback: &crate::Co
 }
 
 /// `Server::call_command_callback(request_id, message)`: the reply to `request_id`
-/// reaches its callback, or the server logs an invalid command result.
+/// reaches its callback unless the request has been canceled.
 pub fn swr_v1_server_command_result(serv: view::Server<'_>, request_id: i64, message: &[u8]) {
     crate::commands::command_result(serv.state(), request_id, message);
 }

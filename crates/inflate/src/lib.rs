@@ -63,7 +63,24 @@ impl Inflate {
     /// Inflate one body chunk within the response's remaining budget.
     /// # Errors
     /// Returns the configured limit on overflow or a codec error on empty or malformed input.
-    pub fn decode(&mut self, mut input: &[u8]) -> Result<&[u8], DecodeError> {
+    pub fn decode(&mut self, input: &[u8]) -> Result<&[u8], DecodeError> {
+        self.decode_with_limit(input, usize::MAX)
+    }
+
+    /// Bound this chunk by the space left across all pending HTTP/2 responses.
+    /// # Errors
+    /// As for [`Self::decode`], with the chunk limit if reached first.
+    pub fn decode_with_limit(
+        &mut self,
+        mut input: &[u8],
+        budget: usize,
+    ) -> Result<&[u8], DecodeError> {
+        let remaining = self.remaining.min(budget);
+        let limit = if budget < self.remaining {
+            budget
+        } else {
+            self.limit
+        };
         let codec_error =
             || DecodeError::Codec("HttpClient::decompress_response failed".to_owned());
         let Some((&initial, rest)) = input.split_first() else {
@@ -100,13 +117,11 @@ impl Inflate {
                     self.stream = Some(Stream::inflate(ENCODING_GZIP).map_err(|_| codec_error())?);
                 }
                 let stream = self.stream.as_mut().ok_or_else(codec_error)?;
-                (filled, self.finished) =
-                    run(stream, &mut part, &mut self.out, self.remaining, filled).map_err(
-                        |err| match err {
-                            MessageFailure::Limit(_) => DecodeError::Limit(self.limit),
-                            _ => codec_error(),
-                        },
-                    )?;
+                (filled, self.finished) = run(stream, &mut part, &mut self.out, remaining, filled)
+                    .map_err(|err| match err {
+                        MessageFailure::Limit(_) => DecodeError::Limit(limit),
+                        _ => codec_error(),
+                    })?;
             }
         }
         self.remaining -= filled;
@@ -251,6 +266,11 @@ mod tests {
         assert!(!decoder.finished());
         assert_eq!(decoder.decode(trailer), Ok(&[][..]));
         assert!(decoder.finished());
+        let mut shared = Inflate::new(true, 10);
+        assert_eq!(
+            shared.decode_with_limit(&members, 5),
+            Err(DecodeError::Limit(5))
+        );
         let mut limited = Inflate::new(true, 5);
         assert_eq!(limited.decode(&members), Err(DecodeError::Limit(5)));
     }

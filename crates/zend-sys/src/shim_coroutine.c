@@ -79,15 +79,13 @@ void swr_zend_coroutine_save(swr_zend_coroutine_vm *vm) {
     } else {
         vm->output_ptr = NULL;
     }
-    if (BG(serialize_lock)) {
-        vm->serialize_lock = BG(serialize_lock);
-    }
-    if (BG(serialize).data) {
-        memcpy(&vm->serialize, &BG(serialize), sizeof(BG(serialize)));
-    }
-    if (BG(unserialize).data) {
-        memcpy(&vm->unserialize, &BG(unserialize), sizeof(BG(unserialize)));
-    }
+    vm->serialize_lock = BG(serialize_lock);
+    memcpy(&vm->serialize, &BG(serialize), sizeof(BG(serialize)));
+    memcpy(&vm->unserialize, &BG(unserialize), sizeof(BG(unserialize)));
+    /* A newly started coroutine has no serializer to restore. */
+    BG(serialize_lock) = 0;
+    memset(&BG(serialize), 0, sizeof(BG(serialize)));
+    memset(&BG(unserialize), 0, sizeof(BG(unserialize)));
 }
 
 /* globals: reinstall OG and BG state and release the saved output allocation. */
@@ -98,18 +96,12 @@ void swr_zend_coroutine_restore(swr_zend_coroutine_vm *vm) {
         efree(vm->output_ptr);
         vm->output_ptr = NULL;
     }
-    if (vm->serialize_lock) {
-        BG(serialize_lock) = vm->serialize_lock;
-        vm->serialize_lock = 0;
-    }
-    if (vm->serialize.data) {
-        memcpy(&BG(serialize), &vm->serialize, sizeof(BG(serialize)));
-        memset(&vm->serialize, 0, sizeof(vm->serialize));
-    }
-    if (vm->unserialize.data) {
-        memcpy(&BG(unserialize), &vm->unserialize, sizeof(BG(unserialize)));
-        memset(&vm->unserialize, 0, sizeof(vm->unserialize));
-    }
+    BG(serialize_lock) = vm->serialize_lock;
+    memcpy(&BG(serialize), &vm->serialize, sizeof(BG(serialize)));
+    memcpy(&BG(unserialize), &vm->unserialize, sizeof(BG(unserialize)));
+    vm->serialize_lock = 0;
+    memset(&vm->serialize, 0, sizeof(vm->serialize));
+    memset(&vm->unserialize, 0, sizeof(vm->unserialize));
 }
 
 /* The function of each coroutine's first frame (swoole_coroutine_internal_function). */

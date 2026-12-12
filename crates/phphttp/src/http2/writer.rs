@@ -7,6 +7,11 @@ use swoole_rs_hooks::TimeoutScope;
 use swoole_rs_phpcoroutines::{channel::Channel, get_cid};
 use swoole_rs_zend::bailout;
 
+/// Included in the coroutine session's footprint. Enough to queue one PING
+/// acknowledgement or `RST_STREAM` even when streams consume the rest.
+pub(super) const CONTROL_RESERVE: usize =
+    swoole_rs_http2::FRAME_HEADER_SIZE as usize + swoole_rs_http2::PING_PAYLOAD;
+
 pub(super) struct Writer {
     reader: Cell<i64>,
     owner: Cell<Option<(i64, Deadline)>>,
@@ -31,8 +36,11 @@ impl Charged {
         let Some(pool) = &self.pool else {
             return true;
         };
-        if more == 0 || pool.charge(more, "HTTP/2 queued frames") {
-            self.held.set(self.held.get() + more);
+        let held = self.held.get();
+        let next = held + more;
+        let extra = next.saturating_sub(held.max(CONTROL_RESERVE));
+        if extra == 0 || pool.charge(extra, "HTTP/2 queued frames") {
+            self.held.set(next);
             return true;
         }
         false
@@ -40,12 +48,11 @@ impl Charged {
 
     /// `less` queued bytes were written, or dropped.
     fn release(&self, less: usize) {
-        let less = less.min(self.held.get());
-        if let Some(pool) = &self.pool
-            && less > 0
-        {
-            self.held.set(self.held.get() - less);
-            pool.refund(less);
+        if let Some(pool) = &self.pool {
+            let held = self.held.get();
+            let next = held.saturating_sub(less);
+            self.held.set(next);
+            pool.refund(held.saturating_sub(next.max(CONTROL_RESERVE)));
         }
     }
 }
@@ -231,5 +238,40 @@ impl Writer {
         if let Some(lock) = self.lock.release() {
             bailout::defer(lock.close().map(|_| ()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http2::Budgeted;
+    use swoole_rs_corebase::buffer::Budget;
+
+    #[test]
+    fn saturated_streams_leave_room_for_one_control_frame() {
+        let budget = Budgeted::socket(1, Budget::new(512 * 1024));
+        let pool = Rc::new(Pool::new(budget));
+        let queued = Charged {
+            pool: Some(pool.clone()),
+            held: Cell::new(0),
+        };
+        // The session (including its reserve) and streams took all but 12 bytes.
+        assert!(pool.charge(512 * 1024 - 12, "session and streams"));
+        let reset = swoole_rs_http2::FRAME_HEADER_SIZE as usize + size_of::<u32>();
+        assert!(queued.charge(reset));
+        assert!(
+            !queued.charge(CONTROL_RESERVE),
+            "still bounds queued output"
+        );
+        queued.release(1);
+        assert!(
+            queued.charge(CONTROL_RESERVE),
+            "partial write freed one byte"
+        );
+        queued.release(CONTROL_RESERVE);
+        assert!(pool.charge(12, "refunded bytes beyond reserve"));
+        queued.release(reset - 1);
+        assert!(queued.charge(CONTROL_RESERVE), "reusable for a PING ACK");
+        assert!(!queued.charge(1));
     }
 }

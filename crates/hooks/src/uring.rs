@@ -952,8 +952,7 @@ fn sleep_timespec(host: &Host, ts: libc::timespec) -> io::Result<()> {
 /// `out_fd`, spliced through a pipe. Upstream's zero-copy sendmsg needs
 /// `MSG_SPLICE_PAGES`, which is kernel-internal: no build's headers have it.
 /// # Errors
-/// Pipe creation or a splice failed before any output was sent. A zero-byte
-/// splice also fails with the ambient errno, matching upstream.
+/// Pipe creation, a splice or a wait failed before any output was sent.
 pub fn sendfile(
     host: &Host,
     out_fd: c_int,
@@ -963,9 +962,11 @@ pub fn sendfile(
     timeout: f64,
 ) -> io::Result<usize> {
     if size == 0 {
+        set_errno(0);
         return Ok(0);
     }
-    let [read_end, write_end] = os::pipe().ok_or_else(io::Error::last_os_error)?;
+    let pipe = io::pipe()?;
+    let (read_end, write_end) = (pipe.0.as_raw_fd(), pipe.1.as_raw_fd());
     // The next F_GETPIPE_SZ reads the effective capacity even when the resize failed.
     let _resized = os::fcntl(write_end, libc::F_SETPIPE_SZ, 1024 * 1024);
     let pipe_size = os::fcntl(read_end, libc::F_GETPIPE_SZ, 0).unwrap_or(-1);
@@ -975,63 +976,72 @@ pub fn sendfile(
         let splice = opcode::Splice::new(Fd(fd_in), off_in, Fd(fd_out), -1, nbytes).build();
         byte_count(Event::new(host, splice).with_timeout(timeout).execute(host))
     };
-    let result = splice_copy(
+    let (sent, pending, error) = splice_copy(
         size,
         pipe_size,
         offset.as_deref().copied(),
         |from, count| splice(in_fd, from, write_end, count),
         |count| splice(read_end, -1, out_fd, count),
+        || poll_add(host, out_fd, libc::POLLOUT.cast_unsigned().into(), timeout),
     );
-    let saved = errno();
-    _ = os::close(read_end);
-    _ = os::close(write_end);
-    if result.is_err() {
-        set_errno(saved);
+    drop(pipe);
+    if let Some(offset) = offset {
+        *offset += libc::off_t::try_from(sent).unwrap_or(libc::off_t::MAX);
+    } else if pending != 0 {
+        unsafe extern "C" {
+            safe fn lseek(fd: c_int, offset: libc::off_t, whence: c_int) -> libc::off_t;
+        }
+        // Undo read-ahead when the input is seekable and uses its own position.
+        lseek(
+            in_fd,
+            -libc::off_t::try_from(pending).unwrap_or(libc::off_t::MAX),
+            libc::SEEK_CUR,
+        );
     }
-    if let Ok(total) = result
-        && total > 0
-        && let Some(offset) = offset
-    {
-        *offset += libc::off_t::try_from(total).unwrap_or(libc::off_t::MAX);
+    set_errno(error);
+    if sent == 0 && error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
     }
-    result
+    Ok(sent)
 }
 
-/// Splice through the pipe in pairs, retaining completed output on a later error.
+/// Drain each batch before refilling. Return bytes delivered, bytes still in
+/// the pipe and the final errno, including when an error follows progress.
 fn splice_copy(
     size: usize,
     pipe_size: usize,
     start: Option<libc::off_t>,
     mut read: impl FnMut(i64, c_uint) -> io::Result<usize>,
     mut write: impl FnMut(c_uint) -> io::Result<usize>,
-) -> io::Result<usize> {
+    mut wait: impl FnMut() -> io::Result<c_int>,
+) -> (usize, usize, c_int) {
     let mut total = 0_usize;
+    let mut pending = 0_usize;
     while total < size {
-        let from = start.map_or(-1, |start| start + i64::try_from(total).unwrap_or(i64::MAX));
-        let count = c_uint::try_from((size - total).min(pipe_size)).unwrap_or(c_uint::MAX);
-        let next = (|| {
-            let input = read(from, count)?;
-            if input == 0 {
-                return Err(io::Error::last_os_error());
+        if pending == 0 {
+            let from = start.map_or(-1, |start| start + i64::try_from(total).unwrap_or(i64::MAX));
+            let count = c_uint::try_from((size - total).min(pipe_size)).unwrap_or(c_uint::MAX);
+            match read(from, count) {
+                Ok(0) => break,
+                Ok(input) => pending = input,
+                Err(error) => return (total, 0, error.raw_os_error().unwrap_or(libc::EIO)),
             }
-            let output = write(c_uint::try_from(input).unwrap_or(c_uint::MAX))?;
-            if output == 0 {
-                return Err(io::Error::last_os_error());
+        }
+        match write(c_uint::try_from(pending).unwrap_or(c_uint::MAX)) {
+            Ok(0) => return (total, pending, libc::EIO),
+            Ok(n) => {
+                pending -= n;
+                total += n;
             }
-            Ok((input, output))
-        })();
-        match next {
-            Ok((input, output)) => {
-                total += output;
-                if output < input {
-                    break;
-                }
-            }
-            Err(error) if total == 0 => return Err(error),
-            Err(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => match wait() {
+                Ok(1..) => {}
+                Ok(_) => return (total, pending, libc::EIO),
+                Err(error) => return (total, pending, error.raw_os_error().unwrap_or(libc::EIO)),
+            },
+            Err(error) => return (total, pending, error.raw_os_error().unwrap_or(libc::EIO)),
         }
     }
-    Ok(total)
+    (total, 0, 0)
 }
 
 fn device(major: u32, minor: u32) -> libc::dev_t {
@@ -1795,7 +1805,7 @@ mod tests {
             sendfile(&host, -1, -1, Some(&mut offset), 0, 1.0).unwrap(),
             0
         );
-        assert_eq!(errno(), libc::EINTR);
+        assert_eq!(errno(), 0);
         let error = sendfile(&host, -1, -1, Some(&mut offset), 1, 1.0).unwrap_err();
         assert_eq!(errno(), libc::EPERM);
         set_errno(libc::EBADF);
@@ -1807,6 +1817,7 @@ mod tests {
     fn splice_copy_retains_chunk_offsets_and_short_output() {
         let mut reads = Vec::new();
         let mut writes = Vec::new();
+        let mut waits = 0;
         let copied = splice_copy(
             9,
             4,
@@ -1817,33 +1828,44 @@ mod tests {
             },
             |count| {
                 writes.push(count);
-                Ok(count as usize)
-            },
-        )
-        .unwrap();
-        assert_eq!(copied, 9);
-        assert_eq!(reads, [(7, 4), (11, 4), (15, 1)]);
-        assert_eq!(writes, [4, 4, 1]);
-        let mut calls = 0;
-        assert_eq!(
-            splice_copy(
-                9,
-                4,
-                None,
-                |from, count| {
-                    calls += 1;
-                    assert_eq!((from, count), (-1, 4));
-                    Ok(4)
-                },
-                |count| {
-                    assert_eq!(count, 4);
-                    Ok(3)
+                match writes.len() {
+                    1 => Ok(3),
+                    2 => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+                    _ => Ok(count as usize),
                 }
-            )
-            .unwrap(),
-            3
+            },
+            || {
+                waits += 1;
+                Ok(1)
+            },
         );
-        assert_eq!(calls, 1);
+        assert_eq!(copied, (9, 0, 0));
+        assert_eq!(reads, [(7, 4), (11, 4), (15, 1)]);
+        assert_eq!(writes, [4, 1, 1, 4, 1]);
+        assert_eq!(waits, 1);
+    }
+
+    #[test]
+    fn splice_copy_keeps_progress_on_wait_failure() {
+        let mut first = true;
+        let result = splice_copy(
+            8,
+            4,
+            None,
+            |from, count| {
+                assert_eq!((from, count), (-1, 4));
+                Ok(4)
+            },
+            |_| {
+                if std::mem::take(&mut first) {
+                    Ok(2)
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EAGAIN))
+                }
+            },
+            || Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+        );
+        assert_eq!(result, (2, 2, libc::ETIMEDOUT));
     }
 
     #[test]
@@ -1881,13 +1903,17 @@ mod tests {
                                 Ok(4)
                             }
                         },
+                        || unreachable!(),
                     );
-                    set_errno(libc::EINTR);
-                    if first {
-                        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
-                    } else {
-                        assert_eq!(result.unwrap(), 4);
-                    }
+                    let error = if eof && !write_fails { 0 } else { libc::EIO };
+                    assert_eq!(
+                        result,
+                        (
+                            if first { 0 } else { 4 },
+                            if write_fails { 4 } else { 0 },
+                            error
+                        )
+                    );
                     assert_eq!(read_calls, if first { 1 } else { 2 });
                     assert_eq!(
                         write_calls,

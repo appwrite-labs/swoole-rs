@@ -144,17 +144,10 @@ impl Facts for Live<'_> {
         })
     }
 
-    fn pipe_socket(&mut self, task: bool, index: u64, master: bool) -> Socket {
-        let index = usize::try_from(index).unwrap_or(usize::MAX);
-        // One of the pool's live workers: `run` asks only below its count.
-        let worker = self.pool(task).worker(index);
-        let worker = worker.unwrap_or_else(|| {
-            swoole_rs_corebase::fatal("an admin command index past the pool's workers")
-        });
-        let pipe = crate::view::worker_pipe(worker, master).unwrap_or_else(|| {
-            swoole_rs_corebase::fatal("an admin command on a worker without a pipe")
-        });
-        socket(pipe)
+    fn pipe_socket(&mut self, task: bool, index: u64, master: bool) -> Option<Socket> {
+        let worker = self.pool(task).worker(usize::try_from(index).ok()?)?;
+        // Message queue task pools have no Unix socket pair.
+        crate::view::worker_pipe(worker, master).map(socket)
     }
 
     fn has_reactor(&mut self) -> bool {

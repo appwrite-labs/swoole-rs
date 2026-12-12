@@ -132,9 +132,8 @@ def test_goaway_over_tls_survives_a_frame_after_the_error(engine, tmp_path):
     assert payload[4:8] == struct.pack('!I', 3), payload.hex()
 
 
-def test_a_command_whose_reply_never_comes_fails_at_the_read_timeout(engine):
-    """Server::command() waits for the other process's reply until the default read
-    timeout (socket_read_timeout), then fails with SWOOLE_ERROR_CO_TIMEDOUT."""
+def test_a_command_outlives_the_socket_read_timeout(engine):
+    """Since 6.3.1 an admin command waits for a reply or explicit cancellation."""
     code = r'''
     Swoole\Coroutine::set(['socket_read_timeout' => 0.5]);
     $server = new Swoole\Http\Server('127.0.0.1', 0, SWOOLE_PROCESS);
@@ -156,8 +155,8 @@ def test_a_command_whose_reply_never_comes_fails_at_the_read_timeout(engine):
     result = run_isolated(engine.command('-r', code), timeout=20)
     assert result.returncode == 0, result.stderr
     reply, timedout, waited = json.loads(result.stdout)
-    assert (reply, timedout) == (False, True), result.stdout
-    assert 0.4 < waited < 2.5, waited
+    assert (reply, timedout) == ('late', False), result.stdout
+    assert 2.5 < waited < 10, waited
 
 
 def test_sendfile_delivers_the_selected_range_with_and_without_trailers(engine, tmp_path):

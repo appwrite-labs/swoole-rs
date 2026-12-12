@@ -375,12 +375,54 @@ fn finish(
     bailout::outcome(true)
 }
 
+/// Resolve isolation settings before changing either the PHP or native configuration.
+fn isolation(s: &Settings, key: &CStr) -> Result<Option<ZString>, Stop> {
+    use swoole_rs_corebase::sys;
+    let Some(value) = s.get(key) else {
+        return Ok(None);
+    };
+    let text = value.string();
+    checked()?;
+    let option = key.to_string_lossy();
+    let Ok(name) = CStr::from_bytes_with_nul(text.bytes_with_nul()) else {
+        return Err(invalid_setting(
+            message!("{option} must not contain null bytes").as_cstr(),
+        ));
+    };
+    if !name.is_empty() {
+        let label = name.to_string_lossy();
+        if (key == c"user" && sys::user_id(name).is_none())
+            || (key == c"group" && sys::group_id(name).is_none())
+        {
+            return Err(invalid_setting(
+                message!("{option} '{label}' does not exist").as_cstr(),
+            ));
+        }
+        if key == c"chroot" {
+            let Some(st) = sys::stat(name) else {
+                return Err(invalid_setting(
+                    message!("cannot access chroot '{label}'").as_cstr(),
+                ));
+            };
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                return Err(invalid_setting(
+                    message!("chroot '{label}' is not a directory").as_cstr(),
+                ));
+            }
+        }
+    }
+    Ok(Some(text))
+}
+
 /// Parse options in upstream order, holding the bootstrap until the port accepts its settings.
 fn options(s: &Settings, object: ServerObject<'_>) -> Result<Option<ZString>, Stop> {
     use field as f;
     let Some(vht) = s.vht else {
         return Ok(None);
     };
+    let chroot = isolation(s, c"chroot")?;
+    let user = isolation(s, c"user")?;
+    let group = isolation(s, c"group")?;
     if let Some(value) = s.get(c"task_tmpdir") {
         let dir = value.string();
         checked()?;
@@ -406,9 +448,15 @@ fn options(s: &Settings, object: ServerObject<'_>) -> Result<Option<ZString>, St
     if !swoole_rs_phpswoole::php_swoole_set_aio_option(vht) {
         return Err(Stop);
     }
-    s.string_option(c"chroot", |v| s.text(ServerText::Chroot, v))?;
-    s.string_option(c"user", |v| s.text(ServerText::User, v))?;
-    s.string_option(c"group", |v| s.text(ServerText::Group, v))?;
+    for (kind, value) in [
+        (ServerText::Chroot, chroot),
+        (ServerText::User, user),
+        (ServerText::Group, group),
+    ] {
+        if let Some(text) = value {
+            s.text(kind, text.bytes());
+        }
+    }
     s.flag(c"daemonize", f::DAEMONIZE);
     s.string_option(c"pid_file", |v| s.text(ServerText::PidFile, v))?;
     if let Some(value) = s.get(c"reactor_num") {

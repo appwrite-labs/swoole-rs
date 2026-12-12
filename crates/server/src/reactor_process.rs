@@ -168,12 +168,18 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
         return false;
     }
     let waited = hybrid().step(serv, Step::ReactorWait);
-    if swoole_rs_corebase::process::pool::bailout_pending() {
+    let bailed_out = || {
+        if !swoole_rs_corebase::process::pool::bailout_pending() {
+            return false;
+        }
         // The single worker leaves its worker scope here. Release its accepted
         // sockets while their request buffers and the reactor are still live.
         if serv.ran_its_single_worker_here() {
             crate::event_worker::native::clean_worker_connections(serv);
         }
+        true
+    };
+    if bailed_out() {
         return false;
     }
     // Close every connection.
@@ -184,9 +190,40 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
             crate::server_methods::close(serv, conn.session_id(), true);
         },
     );
+    if waited {
+        if close_callbacks_need_wait(serv, reactor) {
+            hybrid().step(serv, Step::ReactorWait);
+        }
+        if bailed_out() {
+            return false;
+        }
+    }
     hybrid().step(serv, Step::EventFree);
     hybrid().step(serv, Step::WorkerStop(id));
     waited
+}
+
+/// Active closes enqueue `onClose` after the first wait. Deliver those callbacks
+/// before `WorkerStop`, and let asynchronous work consume only the original budget.
+fn close_callbacks_need_wait(serv: view::Server<'_>, reactor: Reactor) -> bool {
+    use swoole_rs_corebase::reactor::{event_api, if_exit, run_final_deferred};
+    let handle = reactor.handle();
+    let remaining = || crate::event_worker::native::exit_timeout(serv.config().max_wait_time.get());
+    if event_api::swoole_event_bailed_out() || remaining() <= 0 || !run_final_deferred(handle) {
+        return false;
+    }
+    let limit = remaining();
+    if serv.config().reload_async.get()
+        && !event_api::swoole_event_bailed_out()
+        && limit > 0
+        && !if_exit(handle)
+    {
+        if handle.timeout_msec() < 0 || handle.timeout_msec() > limit {
+            handle.set_timeout_msec(limit);
+        }
+        return true;
+    }
+    false
 }
 
 /// The worker's pipe ends, nonblocking, read by `reactor`: whether both were added.

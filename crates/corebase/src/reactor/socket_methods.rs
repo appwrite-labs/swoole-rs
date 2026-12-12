@@ -526,19 +526,24 @@ impl SocketFields {
         self.skip_recv = false;
     }
 
-    /// The framing loop's flags from the socket: removed, waiting, TLS, and paused,
-    /// which `paused` is asked only of a removed socket.
+    /// A pause can leave write interest registered while disabling reads.
+    #[must_use]
+    pub const fn reads_stopped(&self) -> bool {
+        self.removed || !self.registered_for(crate::reactor::Events::READ)
+    }
+
+    /// The framing loop treats a write-only paused socket as removed from reads.
     #[inline(always)]
     pub fn framing_flags(&self, paused: impl FnOnce() -> bool) -> u32 {
         use swoole_rs_framing::recv::{FLAG_PAUSED, FLAG_REMOVED, FLAG_TLS, FLAG_WAIT};
-        (if self.removed { FLAG_REMOVED } else { 0 })
-            | (if self.recv_wait { FLAG_WAIT } else { 0 })
+        let paused = self.reads_stopped() && paused();
+        (if self.removed || paused {
+            FLAG_REMOVED
+        } else {
+            0
+        }) | (if self.recv_wait { FLAG_WAIT } else { 0 })
             | (if self.ssl().is_null() { 0 } else { FLAG_TLS })
-            | (if self.removed && paused() {
-                FLAG_PAUSED
-            } else {
-                0
-            })
+            | (if paused { FLAG_PAUSED } else { 0 })
     }
 
     /// [`Self::framing_flags`] at a read's start, with `FLAG_SKIP` while a skip is

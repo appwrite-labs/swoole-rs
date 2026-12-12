@@ -3,7 +3,7 @@
 //! system calls stay the C++ `swoole::coroutine::System`: its static members
 //! by their own symbols; the resolver's lookups are crates/hooks'.
 use crate::host;
-use std::ffi::{CStr, CString, c_int, c_long};
+use std::ffi::{CStr, c_int, c_long};
 use swoole_rs_corebase::CCast;
 use swoole_rs_corebase::log::last_error;
 use swoole_rs_corebase::reactor::Events;
@@ -116,7 +116,7 @@ fn value_error(call: &Call, message: &CStr) {
 fn read_file(call: &Call) {
     let parsed = call
         .arity(1, 2)
-        .and_then(|()| Ok((call.path(1, b"")?, call.long(2, 0)?)));
+        .and_then(|()| Ok((call.c_path(1)?, call.long(2, 0)?)));
     let Ok((path, flags)) = parsed else {
         call.set_bool(false);
         return;
@@ -125,11 +125,7 @@ fn read_file(call: &Call) {
         value_error(call, c"Filename cannot be empty");
         return;
     }
-    let Ok(path) = CString::new(path) else {
-        call.set_bool(false);
-        return;
-    };
-    match swoole_rs_hooks::file_io::read_file(&path, flags & FILE_LOCK != 0) {
+    match swoole_rs_hooks::file_io::read_file(path, flags & FILE_LOCK != 0) {
         Ok(content) => call.set_bytes(&content),
         Err(_) => call.set_bool(false),
     }
@@ -139,7 +135,7 @@ fn read_file(call: &Call) {
 fn write_file(call: &Call) {
     let parsed = call
         .arity(2, 3)
-        .and_then(|()| Ok((call.path(1, b"")?, call.string(2, b"")?, call.long(3, 0)?)));
+        .and_then(|()| Ok((call.c_path(1)?, call.string(2, b"")?, call.long(3, 0)?)));
     let Ok((path, data, flags)) = parsed else {
         call.set_bool(false);
         return;
@@ -153,12 +149,8 @@ fn write_file(call: &Call) {
     } else {
         libc::O_TRUNC
     };
-    let Ok(path) = CString::new(path) else {
-        call.set_bool(false);
-        return;
-    };
     let written = swoole_rs_hooks::file_io::write_file(
-        &path,
+        path,
         data,
         flags & FILE_LOCK != 0,
         libc::O_NOFOLLOW | mode,
@@ -279,7 +271,7 @@ fn field(value: impl Into<u64>) -> c_long {
 
 /// `statvfs(string $path)`.
 fn statvfs(call: &Call) {
-    let Ok(path) = call.arity(1, 1).and_then(|()| call.path(1, b"")) else {
+    let Ok(path) = call.arity(1, 1).and_then(|()| call.c_path(1)) else {
         call.set_bool(false);
         return;
     };
@@ -287,10 +279,8 @@ fn statvfs(call: &Call) {
         value_error(call, c"Path cannot be empty");
         return;
     }
-    // Zend rejects a path with a NUL in it.
-    let path = CString::new(path).unwrap_or_default();
     let mut stat: libc::statvfs = swoole_rs_corebase::sys::zeroed();
-    if swoole_coroutine_statvfs(path.as_c_str().into(), &mut stat) < 0 {
+    if swoole_coroutine_statvfs(path.into(), &mut stat) < 0 {
         call.set_bool(false);
         return;
     }

@@ -763,6 +763,11 @@ pub(crate) fn on_finish(server: view::Server<'_>, task: Packed<'_>) -> Result<bo
     let id = info.id;
     let flags = TaskFlag::from_bits(task.head().ext_flags);
     let Some(data) = unpack(task)? else {
+        if flags.contains(COROUTINE) {
+            resume(id, Owned::bool(false))?;
+        } else if flags.contains(CALLBACK) {
+            release_callback(id);
+        }
         return Ok(false);
     };
     if flags.contains(COROUTINE) {

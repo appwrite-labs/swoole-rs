@@ -763,6 +763,7 @@ dependencies = [
  "swoole-rs-http2",
  "swoole-rs-inflate",
  "swoole-rs-phpclients",
+ "swoole-rs-phpcoroutines",
  "swoole-rs-phphttp",
  "swoole-rs-phpruntime",
  "swoole-rs-phpstubs",
