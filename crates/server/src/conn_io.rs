@@ -368,6 +368,14 @@ pub(crate) const fn status(ok: bool) -> c_int {
     if ok { OK } else { ERR }
 }
 
+fn write_data(conn: Connection<'_>, sock: Socket<'_>) -> bool {
+    let sent = tls::socket_handle_send(sock);
+    // A short writev advances the queue but reports SendStall::Wait.
+    // Publish that progress to getClientInfo before waiting again.
+    conn.set_send_queued_bytes(sock.read(SocketFields::queued_bytes));
+    sent
+}
+
 /// `ReactorThread_onWrite`: notify a pending close, or flush the output buffer, then
 /// report the drained buffer and stop watching for writes once it is empty.
 pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event) -> bool {
@@ -404,13 +412,7 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
         let sent = match kind {
             EntryKind::Close => return close_connection(serv, reactor, Some(sock)),
             EntryKind::Sendfile => tls::socket_handle_sendfile(*sock),
-            EntryKind::Data => {
-                let sent = tls::socket_handle_send(*sock);
-                if sent {
-                    conn.set_send_queued_bytes(sock.read(SocketFields::queued_bytes));
-                }
-                sent
-            }
+            EntryKind::Data => write_data(conn, *sock),
         };
         if !sent {
             match sock.read(SocketFields::send_stall) {
@@ -1194,6 +1196,35 @@ pub(crate) mod tests {
         assert_eq!(calls(), []);
         conn.active().store(false, Relaxed);
         assert!(!write(serv, reactor, &mut conn.event(0, 0)), "gone");
+    }
+
+    #[test]
+    fn write_publishes_partial_vectored_progress() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        use swoole_rs_corebase::{constants::SocketType, reactor::SocketRecord};
+
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let mut socket = SocketRecord::with_fd(writer.as_raw_fd(), 0);
+        socket.socket_type = SocketType::SW_SOCK_UNIX_STREAM.raw();
+        socket.set_kernel_buffer_size(false, true, 4096).unwrap();
+        socket.open_output_queue(0);
+        let chunk = [0; 2048];
+        for _ in 0..16 {
+            socket.queue_output(&chunk);
+        }
+        let sock = Socket::new(&mut socket);
+        let record = crate::records::ConnectionRecord::default();
+        let conn = Connection::from(&record);
+        let initial = sock.read(SocketFields::queued_bytes);
+        conn.set_send_queued_bytes(initial);
+        assert!(!write_data(conn, sock));
+        let remaining = sock.read(SocketFields::queued_bytes);
+        assert!(
+            remaining > 0 && remaining < initial,
+            "{remaining} of {initial}"
+        );
+        assert_eq!(conn.send_queued_bytes(), remaining);
     }
 
     #[test]

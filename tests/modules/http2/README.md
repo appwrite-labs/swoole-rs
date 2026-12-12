@@ -52,8 +52,8 @@ connection once the response's send deadline (the server's `send_timeout`) passe
 Over TLS, a WINDOW_UPDATE past 2^31-1 followed by another frame in the same record
 still gets its GOAWAY FLOW_CONTROL_ERROR (h2spec 6.9.1/2): the later frame must not
 abort the close queued behind it.
-A `Server::command()` whose reply never comes fails with `SWOOLE_ERROR_CO_TIMEDOUT`
-at the default read timeout (`socket_read_timeout`).
+Since 6.3.1, `Server::command()` waits for a reply even after `socket_read_timeout`
+expires. Explicit cancellation and shutdown interrupt that wait.
 `test_header_reentry.py` serves `tests/modules/http/header_reentry.php` over h2c
 to `Swoole\Coroutine\Http2\Client`: a header or trailer value's `__toString`
 replaces the array being sent, and the response must carry the headers as they
