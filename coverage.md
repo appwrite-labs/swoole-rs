@@ -1,6 +1,6 @@
 # Coverage of crates/
 
-Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus apps and swoole/library's suite, measured on `b05915d` (`tools/coverage.py`, nightly `.github/workflows/coverage.yml`). A process that exits by a signal or `_exit` records nothing.
+Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus apps and swoole/library's suite, measured on `a700aa3` (`tools/coverage.py`, nightly `.github/workflows/coverage.yml`). A process that exits by a signal or `_exit` records nothing.
 
 | crate | lines | covered | entry points not reached |
 | --- | ---: | ---: | ---: |
@@ -8,51 +8,51 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | curl-sys | 10 | 0.0% | 0 |
 | deflate | 61 | 0.0% | 0 |
 | firebird-sys | 12 | 0.0% | 0 |
-| protocols | 376 | 0.0% | 0 |
+| phpthread | 1,725 | 0.0% | 53 |
+| protocols | 339 | 0.0% | 0 |
 | ssh2 | 1,805 | 0.2% | 40 |
-| phpthread | 1,721 | 0.2% | 53 |
 | firebird | 1,620 | 1.2% | 0 |
 | odbc | 1,039 | 3.2% | 0 |
-| curl | 2,464 | 4.7% | 28 |
+| curl | 2,474 | 4.7% | 28 |
 | phpredis | 190 | 9.5% | 3 |
-| http | 4,466 | 21.6% | 0 |
-| clients | 2,898 | 31.0% | 1 |
+| http | 4,394 | 22.0% | 0 |
+| clients | 2,972 | 30.9% | 1 |
 | bus | 591 | 33.5% | 0 |
+| pgsql | 2,251 | 35.4% | 9 |
 | base64 | 84 | 35.7% | 0 |
-| pgsql | 2,159 | 36.6% | 9 |
+| ports | 1,756 | 38.3% | 0 |
 | error | 120 | 38.3% | 0 |
-| ports | 1,745 | 38.5% | 0 |
-| server | 12,811 | 41.8% | 0 |
+| server | 12,947 | 41.7% | 0 |
 | error-ffi | 114 | 42.1% | 6 |
-| phpprocess | 2,072 | 42.2% | 26 |
-| phpruntime | 3,001 | 47.7% | 9 |
+| phpprocess | 2,083 | 42.2% | 26 |
+| phpruntime | 3,048 | 47.7% | 9 |
 | phplocks | 456 | 48.7% | 20 |
-| phpserver | 4,788 | 49.7% | 29 |
-| inflate | 150 | 50.0% | 0 |
-| phpclients | 7,716 | 50.1% | 41 |
-| phpcoroutines | 2,961 | 51.6% | 20 |
-| hooks | 4,568 | 53.1% | 11 |
-| corebase | 23,575 | 53.3% | 3 |
+| phpclients | 8,086 | 49.3% | 41 |
+| phpserver | 4,851 | 49.4% | 29 |
+| phpcoroutines | 2,972 | 51.5% | 20 |
+| inflate | 160 | 52.5% | 0 |
+| corebase | 23,790 | 53.1% | 3 |
 | sqlite | 472 | 53.4% | 0 |
-| phphttp | 7,138 | 54.2% | 12 |
+| phphttp | 7,335 | 53.6% | 12 |
+| hooks | 4,639 | 54.3% | 11 |
 | oci | 1,462 | 54.7% | 0 |
-| framing | 388 | 55.9% | 0 |
-| phpevents | 733 | 56.3% | 4 |
+| framing | 407 | 55.5% | 0 |
+| phpevents | 740 | 56.2% | 4 |
 | zlib | 114 | 57.9% | 0 |
-| phpswoole | 1,821 | 60.0% | 11 |
+| phpswoole | 1,817 | 59.9% | 11 |
+| phphttp2 | 1,783 | 61.5% | 3 |
 | locale | 117 | 61.5% | 0 |
 | phpstubs | 18 | 66.7% | 0 |
-| zend | 4,008 | 67.3% | 7 |
-| phphttp2 | 1,354 | 68.1% | 3 |
+| zend | 4,016 | 67.0% | 7 |
 | websocket | 410 | 69.5% | 0 |
-| httpbindings | 277 | 72.9% | 0 |
+| httpbindings | 283 | 73.5% | 0 |
 | phpcollections | 710 | 74.9% | 5 |
 | phptimer | 165 | 75.8% | 1 |
-| http2 | 775 | 76.4% | 0 |
+| http2 | 792 | 77.4% | 0 |
 | brotli | 95 | 86.3% | 0 |
 | ext | 3 | 100.0% | 0 |
 | ffi | 20 | 100.0% | 0 |
-| **crates/** | 103,694 | 45.1% | 342 |
+| **crates/** | 105,389 | 45.1% | 342 |
 
 # Entry points no run reached
 
