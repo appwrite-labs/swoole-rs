@@ -1323,7 +1323,7 @@ fn process_on_start(serv: view::Server<'_>) {
         1,
         b"swoole-rs-unknown-command",
         b"",
-        std::sync::Arc::new(|_: &[u8]| {}),
+        std::sync::Arc::new(|_: Option<&[u8]>| {}),
     );
     check(
         !sent && last_error() == SW_ERROR_SERVER_INVALID_COMMAND,
@@ -1355,10 +1355,7 @@ fn process_on_start(serv: view::Server<'_>) {
     clear_last_error();
     let message = crate::TEST_STR;
     swoole_rs_server::swr_v1_server_command_result(serv.view(), 9999, message.as_bytes());
-    check(
-        last_error() == SW_ERROR_SERVER_INVALID_COMMAND,
-        "ASSERT_ERREQ(SW_ERROR_SERVER_INVALID_COMMAND)",
-    );
+    check(last_error() == 0, "ASSERT_ERREQ(0)");
 }
 
 fn process_worker_start(_: view::Server<'_>, worker: Worker<'_>) {

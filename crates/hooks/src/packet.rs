@@ -194,7 +194,6 @@ impl Packet {
                         .min(SW_BUFFER_SIZE_BIG as usize),
                 );
                 let Some(received @ 1..) = received else {
-                    self.clear();
                     return received;
                 };
                 let length = buffer.length + received;
@@ -303,7 +302,9 @@ pub fn try_recv_packet(socket: crate::co_socket::Co, timeout: f64) -> Result<usi
         }
         received
     };
-    if received <= Some(0) && !(packet.length_check && received.is_none() && packet.timed_out()) {
+    if received <= Some(0)
+        && !((packet.length_check || packet.eof_check) && received.is_none() && packet.timed_out())
+    {
         packet.clear();
     }
     packet.sync(BufferSync::Store);
@@ -415,10 +416,6 @@ pub(crate) mod tests {
         }
         *view = fake.buffer;
     }
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the scripted receiver implements Host::recv, which can fail"
-    )]
     pub(crate) fn receive(
         _: crate::co_socket::Co,
         at: usize,
@@ -442,7 +439,7 @@ pub(crate) mod tests {
             }
         }
         fake.buffer.length = fake.buffer.length.max(at + written);
-        Some(written)
+        (written != 0 || !fake.timed_out).then_some(written)
     }
     pub(crate) fn read_bytes(_: crate::co_socket::Co, read: &mut dyn FnMut(&[u8])) {
         let fake = unsafe { fake(context()) };
@@ -532,6 +529,26 @@ pub(crate) mod tests {
         let (results, fake) = run(&[b"0123456789abcdef"], 16, false, b"\r\n", 16);
         assert_eq!(results, [None]);
         assert_eq!(fake.failures, [super::Failure::NoEof]);
+    }
+
+    #[test]
+    fn eof_delimiter_survives_repeated_timeouts() {
+        let mut fake = Box::new(buffered_fake());
+        fake.timed_out = true;
+        fake.chunks = VecDeque::from([b"hello\r".to_vec()]);
+        let mut socket = socket_for(&mut fake, false, b"\r\n", 1024);
+        for _ in 0..2 {
+            assert_eq!(recv_packet(socket.co(), 0.0), None);
+            assert_eq!(fake.buffer.length, 6);
+        }
+        fake.timed_out = false;
+        fake.chunks.push_back(b"\nnext\r\ntruncated".to_vec());
+        assert_eq!(recv_packet(socket.co(), 0.0), Some(7));
+        assert_eq!(&fake.storage[..7], b"hello\r\n");
+        assert_eq!(recv_packet(socket.co(), 0.0), Some(6));
+        assert_eq!(&fake.storage[..6], b"next\r\n");
+        assert_eq!(recv_packet(socket.co(), 0.0), Some(0));
+        assert_eq!(fake.buffer.length, 0);
     }
 
     #[test]

@@ -1476,7 +1476,9 @@ static COMMAND_BASE_MODE: AtomicBool = AtomicBool::new(false);
 
 /// `serv->command(1, process_type, "test", msg, fn)`.
 fn command(serv: Server, process_type: c_int, msg: &str) {
-    let callback = std::sync::Arc::new(move |msg: &[u8]| command_callback(serv, msg));
+    let callback = std::sync::Arc::new(move |msg: Option<&[u8]>| {
+        command_callback(serv, msg.expect("command reply"))
+    });
     let sent = swoole_rs_server::swr_v1_server_command(
         serv.view(),
         1,

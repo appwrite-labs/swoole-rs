@@ -20,8 +20,8 @@ const IPC_BUFFER_SIZE: usize = swoole_rs_corebase::constants::SW_IPC_BUFFER_SIZE
 /// `Server::Command::Handler`: answers `message` to the server by appending its
 /// reply to the buffer.
 pub type CommandHandler = Arc<dyn Fn(crate::view::Server<'_>, &[u8], &mut Vec<u8>)>;
-/// `Server::Command::Callback`: takes the reply to a request.
-pub type CommandCallback = Arc<dyn Fn(&[u8])>;
+/// A command reply, or no reply when the server shuts down.
+pub type CommandCallback = Arc<dyn Fn(Option<&[u8]>)>;
 
 struct Command {
     id: i32,
@@ -68,24 +68,24 @@ pub(crate) fn handler(state: &ServerState, id: i32) -> Option<CommandHandler> {
     commands(state).handlers.get(&id).cloned()
 }
 
-/// `Server::call_command_callback`: the reply to `request_id` goes to its callback,
-/// which is then forgotten. The callback may resume a coroutine: this frame owns
-/// nothing that needs a drop then.
+/// `Server::call_command_callback`: remove the callback before it resumes its caller.
 pub(crate) fn command_result(state: &ServerState, request_id: i64, message: &[u8]) {
-    let Some(callback) = commands(state).callbacks.remove(&request_id) else {
-        let m = format_args!("Invalid command result[request_id={request_id}]");
-        return error(
-            SW_LOG_ERROR,
-            E::SW_ERROR_SERVER_INVALID_COMMAND,
-            c"Server::call_command_callback",
-            m,
-        );
-    };
-    callback(message);
+    // A late reply may arrive after cancellation.
+    let callback = commands(state).callbacks.remove(&request_id);
+    if let Some(callback) = callback {
+        callback(Some(message));
+    }
 }
 
-/// Forget `callback`, whose request stopped waiting for its reply: a reply that
-/// still comes is an invalid command result.
+/// Detach the whole registry before resuming waiters: they can call back into the server.
+pub(crate) fn cancel_all(state: &ServerState) {
+    let pending = std::mem::take(&mut commands(state).callbacks);
+    for callback in pending.into_values() {
+        callback(None);
+    }
+}
+
+/// Forget a request whose caller stopped waiting.
 pub(crate) fn forget(state: &ServerState, callback: &CommandCallback) {
     commands(state)
         .callbacks
@@ -192,18 +192,14 @@ pub(crate) fn send(
         buf.set_event(ServerEvent::CommandRequest, request_id);
         buf.set_server_fd(command_id.c_cast::<u16>());
         let task = buf.packed();
-        let (gs, pool) = (serv.counters(), serv.task_pool_ref());
-        let dispatch = || {
-            Ok(process::methods::dispatch(
-                crate::process_pool_native(),
-                pool,
-                task,
-                Some(process_id.into()),
-                false,
-            ))
-        };
-        return process::task_sync::count_task(&gs.tasking_num, &gs.task_count, dispatch)
-            .unwrap_or(false);
+        // Command traffic uses task IPC but does not run the task handler.
+        return process::methods::dispatch(
+            crate::process_pool_native(),
+            serv.task_pool_ref(),
+            task,
+            Some(process_id.into()),
+            false,
+        );
     }
     let mut info = DataHead {
         reactor_id: process_id.cast_signed(),
@@ -375,7 +371,7 @@ pub(crate) fn command(send: &SendCommand<'_>) -> bool {
             log::set_last_error(E::SW_ERROR_CO_CANCELED as c_int);
             return false;
         }
-        (send.callback)(&reply);
+        (send.callback)(Some(&reply));
         return true;
     }
     // Only a reply from another process looks the callback up.
@@ -472,19 +468,6 @@ mod tests {
         add_command(live.server(), &add)
     }
 
-    /// The command pipe's address, which the test then closes.
-    fn close_command_pipe(live: &LiveServer) -> usize {
-        let pipe = live.server().config().pipe_command.as_ptr();
-        if !pipe.is_null() {
-            // SAFETY: the pair `add_command` kept, which nothing uses after the test;
-            // the configuration frees it.
-            let pair =
-                unsafe { &mut *pipe.cast::<swoole_rs_corebase::tls::socket_pair::SocketPair>() };
-            swoole_rs_corebase::tls::socket_pair::drop(pair);
-        }
-        pipe.addr()
-    }
-
     #[test]
     #[cfg_attr(miri, ignore = "Miri's socketpair is stream-only")]
     fn commands_need_a_pipe_outside_base_mode() {
@@ -498,7 +481,10 @@ mod tests {
             .map(|c| c.id)
             .collect();
         assert_eq!(ids, vec![1, 2], "ids count from 1");
-        assert_eq!(close_command_pipe(&base), 0, "no pipe in base mode");
+        assert!(
+            base.server().config().command_pipe().is_none(),
+            "no pipe in base mode"
+        );
         drop(base);
 
         let process = live(Mode::Process);
@@ -512,7 +498,6 @@ mod tests {
             made,
             "made once"
         );
-        close_command_pipe(&process);
         drop(process);
 
         let started = live(Mode::Base);
@@ -550,11 +535,35 @@ mod tests {
             process_type: process_type.into(),
             name,
             message: b"ping",
-            callback: Arc::new(move |message| *out.lock().unwrap() = message.to_vec()),
+            callback: Arc::new(move |message| *out.lock().unwrap() = message.unwrap().to_vec()),
         }
     }
 
     use process::command::{EVENT_WORKER, MASTER};
+
+    #[test]
+    fn shutdown_cancels_each_pending_command_once_and_ignores_late_replies() {
+        let server = crate::state::TestServer::new();
+        let state = server.state();
+        let canceled = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        for id in 0..2 {
+            let count = canceled.clone();
+            commands(state).callbacks.insert(
+                id,
+                Arc::new(move |reply| {
+                    assert!(reply.is_none());
+                    count.fetch_add(1, Relaxed);
+                }),
+            );
+        }
+        cancel_all(state);
+        cancel_all(state);
+        assert_eq!(canceled.load(Relaxed), 2);
+        log::set_last_error(0);
+        command_result(state, 0, b"late");
+        assert_eq!(log::last_error(), 0);
+        assert!(commands(state).callbacks.is_empty());
+    }
 
     #[test]
     fn a_base_master_answers_its_own_commands_at_once() {

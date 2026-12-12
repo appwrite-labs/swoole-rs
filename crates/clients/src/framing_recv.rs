@@ -80,7 +80,7 @@ pub trait Packages {
     /// `onPackage` over a whole package; whether it succeeded. No reference to the
     /// protocol is held across it: the callback may run PHP that rewrites it.
     fn dispatch(&self, r: &Recv<'_, impl Source>, package: Package<'_>) -> bool;
-    /// Whether the socket, which is out of the reactor, was paused rather than closed.
+    /// Whether the live session paused receiving, possibly while still watching writes.
     fn paused(&self) -> bool;
 }
 
@@ -307,18 +307,23 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
     let eof = eof.get(..usize::from(eof_len))?;
     let mut paused_at = None;
     let delivered = buffer.split_with(eof, |b, start, length| {
+        if length > r.owner.protocol().package_max_length as usize {
+            rare(*r, b, Op::LogTooLarge, length);
+            return false;
+        }
         if !packages.dispatch(r, Package::of(b, start, length)) {
             return false;
         }
-        if r.socket.read(SocketFields::has_left_reactor) {
+        if r.socket.read(SocketFields::reads_stopped) {
             if r.owner.is_live(r.socket) && packages.paused() {
                 let end = start + length;
                 paused_at = Some(end);
                 if end < b.len() {
                     r.socket.edit(SocketFields::skip_next_recv);
                 }
+                return false;
             }
-            return false;
+            return !r.socket.read(SocketFields::has_left_reactor);
         }
         true
     });
@@ -360,7 +365,7 @@ fn rare(r: Recv<'_, impl Source>, b: &mut StringBuffer, op: Op, arg: usize) {
             let message = if length_mode {
                 format!("the received packet length {arg} is too large, remote_addr=")
             } else {
-                format!("The received data packet is too large, length={}", b.len())
+                format!("The received data packet is too large, length={arg}")
             };
             proto_error(
                 s,
@@ -410,6 +415,9 @@ pub fn receive<'a, S: Source, K: Packages>(
     }
     let status = recv(mode, head, &mut flags, &mut r);
     r.apply_wait(flags);
+    if flags & swoole_rs_framing::recv::FLAG_SKIP != 0 {
+        socket.edit(SocketFields::skip_next_recv);
+    }
     status
 }
 
@@ -625,6 +633,58 @@ mod tests {
         let mut buffer = [0; 8];
         buffer[..bytes.len()].copy_from_slice(bytes);
         buffer
+    }
+
+    #[test]
+    fn write_only_pause_keeps_buffered_frames_for_resume() {
+        use swoole_rs_corebase::reactor::Events;
+        struct Pause;
+        impl Packages for Pause {
+            const HEAD: Option<u32> = None;
+            fn dispatch(&self, r: &Recv<'_, impl Source>, package: Package<'_>) -> bool {
+                r.socket.edit(|s| s.events = Events::WRITE);
+                Callbacks.dispatch(r, package)
+            }
+            fn paused(&self) -> bool {
+                true
+            }
+        }
+        let (mut socket, _peer, _reader, mut protocol, mut buffer) = stream(b"a\nb\n");
+        protocol.package_eof[0] = b'\n';
+        protocol.package_eof_len = 1;
+        protocol.split_by_eof = true;
+        let protocol = std::cell::Cell::new(protocol);
+        let socket = Socket::new(&mut socket);
+        socket.edit(|s| s.events = Events::READ);
+        assert_eq!(
+            receive(socket, &protocol, &mut buffer, Mode::Eof, Pause, None),
+            Status::Ok
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\n".to_vec()]));
+        assert_eq!(buffer.view(), b"b\n");
+        socket.edit(|s| s.events = Events::READ | Events::WRITE);
+        assert_eq!(
+            receive(socket, &protocol, &mut buffer, Mode::Eof, Callbacks, None),
+            Status::Ok
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\n".to_vec(), b"b\n".to_vec()]));
+        buffer.dispose();
+    }
+
+    #[test]
+    fn eof_limit_is_checked_per_frame_before_dispatch() {
+        let (mut socket, _peer, _reader, mut protocol, mut buffer) = stream(b"a\nabcd\n");
+        protocol.package_eof[0] = b'\n';
+        protocol.package_eof_len = 1;
+        protocol.package_max_length = 4;
+        protocol.split_by_eof = true;
+        let protocol = std::cell::Cell::new(protocol);
+        assert_eq!(
+            client_recv::<false>(&protocol, Socket::new(&mut socket), &mut buffer),
+            -1
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\n".to_vec()]));
+        buffer.dispose();
     }
 
     #[test]

@@ -95,17 +95,23 @@ impl Co {
 
     /// `Socket::ssl_context_create()`: the socket's context, configured for it.
     pub(crate) fn ssl_context_create(self) -> bool {
-        let (owner, http2) = (self.tls_context(), self.http2());
-        let made = owner.and_then(|owner| {
-            self.with_network(|socket| {
-                freeze_socket_context(
-                    &mut owner.borrow_configuration(),
-                    socket,
-                    http2,
-                    true,
-                    self.ssl_is_server(),
-                )
-            })
+        let Some(owner) = self.tls_context() else {
+            crate::co_io::borrowed_err(
+                self,
+                swoole_rs_error::ErrorCode::SW_ERROR_SSL_NOT_READY as c_int,
+                crate::co_io::Message::Static(c"Enable TLS before starting the handshake"),
+            );
+            return false;
+        };
+        let http2 = self.http2();
+        let made = self.with_network(|socket| {
+            freeze_socket_context(
+                &mut owner.borrow_configuration(),
+                socket,
+                http2,
+                true,
+                self.ssl_is_server(),
+            )
         });
         match made.unwrap_or(Err(SocketContextError::Create)) {
             Ok(settings) => self
@@ -229,6 +235,7 @@ impl Co {
         state.timer.stop();
         if done {
             self.set_ssl_handshaked(true);
+            set_err(self, 0);
         }
         done
     }

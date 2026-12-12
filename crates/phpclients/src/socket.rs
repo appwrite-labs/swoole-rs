@@ -905,7 +905,9 @@ fn set_protocol(call: &Call) {
 /// `sslHandshake(): bool`.
 fn ssl_handshake(call: &Call) {
     let Some(socket) = open(call) else { return };
-    call.set_bool(socket.ssl_handshake());
+    let success = socket.ssl_handshake();
+    sync(call, socket);
+    call.set_bool(success);
 }
 
 /// `isClosed(): bool`: unconstructed counts as closed.

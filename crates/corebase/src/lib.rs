@@ -296,47 +296,35 @@ format_exports! {
 const TOO_MANY_LISTEN_PORT: c_int =
     swoole_rs_error::ErrorCode::SW_ERROR_SERVER_TOO_MANY_LISTEN_PORT as c_int;
 
-/// Why `LISTEN_FDS` gives no count, which picks the log line.
-#[derive(Debug, PartialEq, Eq)]
-enum ListenFdsError {
-    /// Missing or not a number.
-    Invalid,
-    /// It reaches `SW_MAX_LISTEN_PORT`.
-    TooBig,
-}
-
-/// `LISTEN_FDS`'s verdict: the count to return, or why there is none.
-fn systemd_listen_fds(count: Option<c_int>) -> Result<c_int, ListenFdsError> {
-    match count {
-        None => Err(ListenFdsError::Invalid),
-        Some(count) if u32::try_from(count).is_ok_and(|n| n >= constants::SW_MAX_LISTEN_PORT) => {
-            Err(ListenFdsError::TooBig)
-        }
-        Some(count) => Ok(count),
-    }
-}
-
-/// `swoole_get_systemd_listen_fds()`: `LISTEN_FDS`; `None` (logged) when it is
-/// missing or reaches `SW_MAX_LISTEN_PORT`.
+/// `swoole_get_systemd_listen_fds()`: only the intended process may import sockets.
 #[must_use]
 pub fn get_systemd_listen_fds() -> Option<c_int> {
-    let origin = c"swoole_get_systemd_listen_fds";
-    match systemd_listen_fds(get_env(c"LISTEN_FDS")) {
-        Ok(count) => Some(count),
-        Err(ListenFdsError::Invalid) => {
-            log::warning(origin, format_args!("invalid LISTEN_FDS"));
-            None
-        }
-        Err(ListenFdsError::TooBig) => {
-            log::error_log(
-                LOG_ERROR,
-                TOO_MANY_LISTEN_PORT,
-                origin,
-                format_args!("LISTEN_FDS is too big"),
-            );
-            None
-        }
+    systemd_listen_fds(get_env(c"LISTEN_PID"), || std::env::var_os("LISTEN_FDS"))
+}
+
+fn systemd_listen_fds(
+    owner: Option<c_int>,
+    count: impl FnOnce() -> Option<std::ffi::OsString>,
+) -> Option<c_int> {
+    // Missing activation and sockets inherited by another PID are both silent.
+    if owner != Some(sys::getpid()) {
+        return None;
     }
+    let origin = c"swoole_get_systemd_listen_fds";
+    let Some(count) = parse_env_int(count()?.as_encoded_bytes()).filter(|&n| n >= 0) else {
+        log::warning(origin, format_args!("invalid LISTEN_FDS"));
+        return None;
+    };
+    if count.cast_unsigned() >= constants::SW_MAX_LISTEN_PORT {
+        log::error_log(
+            LOG_ERROR,
+            TOO_MANY_LISTEN_PORT,
+            origin,
+            format_args!("LISTEN_FDS is too big"),
+        );
+        return None;
+    }
+    Some(count)
 }
 
 /// `int swoole_itoa(char *buf, long value)`: the decimal digits and a NUL into `output`,
@@ -610,12 +598,24 @@ mod tests {
     }
 
     #[test]
-    fn systemd_listener_policy_preserves_missing_limit_and_signed_values() {
-        assert_eq!(systemd_listen_fds(None), Err(ListenFdsError::Invalid));
-        assert_eq!(systemd_listen_fds(Some(59999)), Ok(59999));
-        assert_eq!(systemd_listen_fds(Some(60000)), Err(ListenFdsError::TooBig));
-        assert_eq!(systemd_listen_fds(Some(60001)), Err(ListenFdsError::TooBig));
-        assert_eq!(systemd_listen_fds(Some(-1)), Ok(-1));
+    fn systemd_ignores_missing_or_foreign_activation_without_warnings() {
+        log::capture::install();
+        let pid = sys::getpid();
+        for owner in [None, Some(0), Some(pid - 1)] {
+            assert_eq!(systemd_listen_fds(owner, || unreachable!()), None);
+        }
+        assert_eq!(systemd_listen_fds(Some(pid), || None), None);
+        assert_eq!(log::capture::logged(), Vec::<log::capture::Logged>::new());
+    }
+
+    #[test]
+    fn systemd_listener_count_must_be_nonnegative_and_below_the_limit() {
+        let count = |value: &str| systemd_listen_fds(Some(sys::getpid()), || Some(value.into()));
+        assert_eq!(count("0"), Some(0));
+        assert_eq!(count("59999"), Some(59999));
+        for value in ["", "1x", "-1", "60000", "60001"] {
+            assert_eq!(count(value), None);
+        }
     }
 
     #[test]

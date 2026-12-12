@@ -623,6 +623,27 @@ mod tests {
             assert_eq!(check(named("IP:::1"), "::1", true), 1);
             assert_eq!(check(named("DNS:127.0.0.1"), "127.0.0.1", true), 2);
 
+            let with_ip_cn = |cert: *mut X509| {
+                assert_eq!(
+                    X509_NAME_add_entry_by_NID(
+                        X509_get_subject_name(cert),
+                        NID_commonName,
+                        MBSTRING_ASC,
+                        c"127.0.0.1".as_ptr().cast(),
+                        -1,
+                        -1,
+                        0,
+                    ),
+                    1
+                );
+                cert
+            };
+            assert_eq!(check(with_ip_cn(X509_new()), "127.0.0.1", true), 1);
+            assert_eq!(check(with_ip_cn(X509_new()), "127.0.0.2", true), 2);
+            for san in ["DNS:localhost", "IP:127.0.0.2"] {
+                assert_eq!(check(with_ip_cn(named(san)), "127.0.0.1", true), 2);
+            }
+
             let (ssl, _) = client();
             assert_eq!(
                 swr_v1_socket_ssl_verify(handle(ssl), false),

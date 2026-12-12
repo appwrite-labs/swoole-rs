@@ -68,6 +68,7 @@ fn idle_timeout(idle: f64) -> Duration {
 }
 
 struct State {
+    config: Config,
     running: bool,
     queue: VecDeque<(usize, Instant)>,
     retired: Option<JoinHandle<()>>,
@@ -89,7 +90,6 @@ struct Workers {
 }
 
 pub struct Pool {
-    config: Config,
     hooks: PoolHooks,
     state: Mutex<State>,
     ready: Condvar,
@@ -107,9 +107,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Pool {
     fn new(config: Config, hooks: PoolHooks) -> Self {
         Self {
-            config,
             hooks,
             state: Mutex::new(State {
+                config,
                 running: false,
                 queue: VecDeque::new(),
                 retired: None,
@@ -129,9 +129,13 @@ impl Pool {
 
     fn start_with(&'static self, mut spawn: impl FnMut(&'static Self) -> bool) -> bool {
         lock(&self.threads).activity = PoolActivity::default();
-        lock(&self.state).running = true;
+        let core = {
+            let mut state = lock(&self.state);
+            state.running = true;
+            state.config.core
+        };
         self.task_id.store(0, Ordering::Relaxed);
-        for _ in 0..self.config.core {
+        for _ in 0..core {
             if !spawn(self) {
                 self.shutdown();
                 return false;
@@ -198,14 +202,14 @@ impl Pool {
         let wanted = demand(
             self.waiting.load(Ordering::SeqCst),
             state.queue.len(),
-            self.config.wait,
+            state.config.wait,
             age,
         );
         if wanted == 0 {
             return;
         }
         let mut threads = lock(&self.threads);
-        let n = wanted.min(self.config.workers.saturating_sub(threads.handles.len()));
+        let n = wanted.min(state.config.workers.saturating_sub(threads.handles.len()));
         threads.activity.scale_ups += usize::from(n > 0);
         drop(threads);
         for _ in 0..n {
@@ -254,16 +258,17 @@ impl Pool {
             let pending = |state: &mut State| {
                 state.retired.is_none() && state.queue.is_empty() && state.running
             };
-            let timeout = if core || self.config.idle <= 0.0 {
+            let timeout = if core || state.config.idle <= 0.0 {
                 state = self
                     .ready
                     .wait_while(state, pending)
                     .unwrap_or_else(PoisonError::into_inner);
                 false
             } else {
+                let idle = idle_timeout(state.config.idle);
                 let (guard, result) = self
                     .ready
-                    .wait_timeout_while(state, idle_timeout(self.config.idle), pending)
+                    .wait_timeout_while(state, idle, pending)
                     .unwrap_or_else(PoisonError::into_inner);
                 state = guard;
                 result.timed_out()
@@ -313,8 +318,15 @@ impl Pool {
         idle: f64,
     ) -> Option<&'static Self> {
         let mut refs = lock(&REFS);
-        let pool = SHARED.get_or_init(|| Self::new(config(cpu, core, workers, wait, idle), hooks));
-        let running = lock(&pool.state).running;
+        let settings = config(cpu, core, workers, wait, idle);
+        let pool = SHARED.get_or_init(|| Self::new(settings, hooks));
+        let running = {
+            let mut state = lock(&pool.state);
+            if !state.running {
+                state.config = settings;
+            }
+            state.running
+        };
         if !running && !pool.start() {
             return None;
         }
@@ -595,14 +607,14 @@ mod tests {
             "shutdown joins every worker"
         );
 
-        // Reacquiring restarts the same pool, with its original configuration.
+        // Reacquiring restarts the same pool, with the new configuration.
         SLOW.store(false, Ordering::SeqCst);
-        let pool = Pool::acquire(HOOKS, 0, 0, 0, 0.0, 0.0).unwrap();
+        let pool = Pool::acquire(HOOKS, 2, 2, 2, 0.0, 0.0).unwrap();
         assert_eq!(pool.task_id(), 0, "task ids restart");
-        assert_eq!(pool.worker_num(), 1, "the original core size is kept");
+        assert_eq!(pool.worker_num(), 2, "the new core size applies");
         assert_eq!(
             pool.activity().created,
-            1,
+            2,
             "the restarted pool counts only its own workers"
         );
         pool.dispatch(99);

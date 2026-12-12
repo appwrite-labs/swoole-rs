@@ -166,9 +166,6 @@ pub(crate) fn end(mut ctx: Ctx, data: Option<&ZStr>) -> Result<bool, Bailout> {
 fn body(mut ctx: Ctx, data: Option<&ZStr>) -> Result<bool, Bailout> {
     if ctx.state().upgrade {
         crate::websocket::accept(ctx);
-        if ctx.flags() & CO_SOCKET == 0 {
-            crate::websocket::switching(ctx);
-        }
     }
     let raw = of(data);
     let (large, sent) = header::header(ctx, data.map(ZStr::bytes), raw.len(), |out| {
@@ -176,6 +173,11 @@ fn body(mut ctx: Ctx, data: Option<&ZStr>) -> Result<bool, Bailout> {
         let large = body.len() > MAX_APPEND_DATA;
         if !large {
             out.extend_from_slice(body);
+        }
+        // Header conversion can yield into PHP. Only expose the connection
+        // once all header values have been encoded.
+        if ctx.state().upgrade && ctx.flags() & CO_SOCKET == 0 {
+            crate::websocket::switching(ctx);
         }
         (large, send(ctx, out))
     })?;

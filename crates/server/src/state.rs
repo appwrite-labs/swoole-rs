@@ -46,6 +46,7 @@ pub struct ServerState {
     local_bounds: crate::shared::FdBounds,
     /// The reactor threads and the heartbeat thread, by `start_thread`'s `arg`.
     threads: std::sync::Mutex<Vec<(u64, std::thread::JoinHandle<()>)>>,
+    pub(crate) master_shutdown_started: AtomicBool,
     heartbeat_stopped: AtomicBool,
     /// The interface addresses `Server::create` first read (`local_addr`); none before.
     pub(crate) local_addrs: std::sync::OnceLock<crate::local_addr::LocalAddrs>,
@@ -248,6 +249,7 @@ impl ServerState {
             locked: FdLock::default(),
             local_bounds: crate::shared::FdBounds::default(),
             threads: std::sync::Mutex::new(Vec::new()),
+            master_shutdown_started: AtomicBool::new(false),
             heartbeat_stopped: AtomicBool::new(false),
             local_addrs: std::sync::OnceLock::new(),
             msg_ids: std::sync::OnceLock::new(),

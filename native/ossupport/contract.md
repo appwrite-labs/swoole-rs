@@ -9,7 +9,7 @@ sendfile and entropy.
 
 `crates/corebase/src/ossupport/pool.rs` is upstream's `async::ThreadPool`: one process-wide
 pool (created on first `Pool::acquire` with that call's configuration,
-restarted with fresh activity counters after a full shutdown), its queue, `std::thread` workers, growth
+restarted with new settings and fresh activity counters after a full shutdown), its queue, `std::thread` workers, growth
 scheduling and idle retirement. Each `AsyncThreads` holds one reference; the last
 release shuts the pool down and joins every worker, as upstream's `use_count() == 1`.
 

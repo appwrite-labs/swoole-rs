@@ -440,6 +440,9 @@ pub fn stop_async_worker(serv: view::Server<'_>, worker: Worker<'_>) {
     if worker.kind() == Some(WorkerType::Event) {
         crate::worker_methods::reset_worker_counter(serv, worker);
     }
+    if config.mode_ == Mode::Base {
+        crate::commands::cancel_all(serv.state());
+    }
     let reactor = Reactor::thread();
     // Forced termination.
     if !config.reload_async.get() {

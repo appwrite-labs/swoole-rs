@@ -719,6 +719,9 @@ fn respond_on(call: &Call, mut object: &Value, mut fd: zend_long) {
         let Some(hold) = request.0.get() else {
             return invalid(c"parameter $1.second has no valid Http\\Request context");
         };
+        if hold.ctx().state().response.zobject.get().is_some() {
+            return invalid(c"the request already has a response");
+        }
         ctx = Some(hold.clone());
     }
     if object.object().is_some() {

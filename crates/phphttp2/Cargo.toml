@@ -18,6 +18,8 @@ php = [
     "swoole-rs-zend/php",
     "dep:swoole-rs-phpstubs",
     "swoole-rs-phpstubs/php",
+    "dep:swoole-rs-phpcoroutines",
+    "swoole-rs-phpcoroutines/php",
     "dep:swoole-rs-phphttp",
     "swoole-rs-phphttp/php",
     "dep:swoole-rs-phpclients",
@@ -39,6 +41,7 @@ swoole-rs-http2 = { path = "../http2", optional = true }
 swoole-rs-hooks = { path = "../hooks", optional = true }
 swoole-rs-zend = { path = "../zend", optional = true }
 swoole-rs-phpstubs = { path = "../phpstubs", optional = true }
+swoole-rs-phpcoroutines = { path = "../phpcoroutines", optional = true }
 swoole-rs-phphttp = { path = "../phphttp", optional = true }
 swoole-rs-phpruntime = { path = "../phpruntime", optional = true }
 swoole-rs-corebase = { path = "../corebase", optional = true }

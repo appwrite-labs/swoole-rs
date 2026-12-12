@@ -1020,27 +1020,24 @@ fn command_run(callable: &Weak<Kept>, message: &[u8], reply: &mut Vec<u8>) {
 }
 
 /// `command()`'s wait, which it shares with the reply's callback: the reply's
-/// bytes, which become the call's return value once it resumes. Only Rust
-/// memory: the server's callback table may keep the callback, and so this,
-/// past the request (a master-handled command's stays until shutdown).
+/// bytes, or no reply when shutdown cancels it.
 struct Wait {
     reply: Cell<Option<Vec<u8>>>,
     waiter: Waiter,
-    replied: Cell<bool>,
 }
 
-/// The command's reply (`Server::Command::Callback`): into `reply`, then the
-/// waiting coroutine resumes, if it has yielded yet. This frame owns nothing
-/// that needs a drop.
-fn command_done(wait: Rc<Wait>) -> impl Fn(&[u8]) {
+fn command_done(wait: Rc<Wait>) -> impl Fn(Option<&[u8]>) {
     move |message| {
-        wait.reply.replace(Some(message.to_vec()));
-        wait.replied.set(true);
+        wait.reply.set(message.map(<[u8]>::to_vec));
         bailout::defer(wait.waiter.wake());
         crate::dispatch::stop_if_bailed();
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "admin commands wait for a reply, explicit cancellation or server shutdown"
+)]
 fn command(call: &Call) {
     let Some(serv) = running(call) else { return };
     let parsed = call.arity(4, 5).and_then(|()| {
@@ -1075,7 +1072,6 @@ fn command(call: &Call) {
     let wait = Rc::new(Wait {
         reply: Cell::default(),
         waiter: Waiter::default(),
-        replied: Cell::new(false),
     });
     let data = encoded.bytes();
     #[expect(
@@ -1090,17 +1086,18 @@ fn command(call: &Call) {
     if !sent {
         return call.set_bool(false);
     }
-    // `command_done` resumes it. Upstream waits forever; a reply that never comes
-    // ends it at the default read timeout (`socket_read_timeout`, else 60 s), and
-    // the call fails as `Server::command`'s refusals do: false, with the last error.
-    // The server forgets the callback, so abandoned requests don't pile up.
-    let deadline = Deadline::of_read(swoole_rs_corebase::reactor::SOCKET_DEFAULTS.read.get());
-    if !wait.replied.get() && !wait.waiter.wait(deadline) {
-        swr_v1_server_command_forget(serv, &callback);
-        return call.set_bool(false);
-    }
-    let Some(reply) = wait.reply.take() else {
-        return;
+    let reply = if let Some(reply) = wait.reply.take() {
+        reply
+    } else {
+        if !wait.waiter.wait_for(Deadline::never()) {
+            swr_v1_server_command_forget(serv, &callback);
+            return call.set_bool(false);
+        }
+        let Some(reply) = wait.reply.take() else {
+            set_last_error(swoole_rs_error::ErrorCode::SW_ERROR_CO_CANCELED as c_int);
+            return call.set_bool(false);
+        };
+        reply
     };
     if json_decode {
         call.set_owned(Owned::json_decode(&reply));

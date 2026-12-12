@@ -13,11 +13,6 @@ use swoole_rs_zend::{
 };
 
 unsafe extern "C" {
-    /// Whether `value` holds a stream resource (`php_stream_from_zval_no_verify`)
-    /// whose read buffer has bytes not yet read; false for any other value or
-    /// resource. It reads the zval, the resource's type and the stream's two
-    /// positions, and runs no PHP code.
-    safe fn swr_zend_stream_zval_buffered(value: &Value) -> bool;
     /// `stream_select`'s `ZEND_PARSE_PARAMETERS` block over the call's frame
     /// (Zend reports a failure): 1 if the arguments parsed, each output then
     /// written, the arrays as null (`None`) or the array zval a by-reference
@@ -125,7 +120,7 @@ fn emulate_read(array: &mut ArrayMut) -> usize {
         let mut entries = table.entries();
         while let Some((key, index, value)) = entries.next_stored() {
             let value = value.dereferenced();
-            if swr_zend_stream_zval_buffered(&value) {
+            if value.stream_buffered() {
                 ready.push(Entry::new(key, index, &value));
             }
         }

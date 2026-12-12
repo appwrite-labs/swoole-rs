@@ -153,10 +153,8 @@ fn push_frame(server: view::Server<'_>, fd: zend_long, head: &[u8], payload: &[u
         host::fatal(&format!("fd[{fd}] is invalid"));
         return false;
     }
-    // Past the start of its handshake.
-    let unconnected = |conn: swoole_rs_server::Connection<'_>| {
-        matches!(conn.websocket(), WebSocket::Http | WebSocket::Requested(_))
-    };
+    let unconnected =
+        |conn: swoole_rs_server::Connection<'_>| !matches!(conn.websocket(), WebSocket::Open(_));
     if server.by_session(fd).is_none_or(unconnected) {
         host::set_last_error(WEBSOCKET_UNCONNECTED);
         host::fatal(&format!(
@@ -237,11 +235,7 @@ fn is_established(call: &Call) {
         let fd = call.arity(1, 1).and_then(|()| call.long(1, 0)).ok()?;
         let established = |conn: swoole_rs_server::Connection<'_>| {
             let state = conn.websocket();
-            conn.closed().load(Relaxed) == 0
-                && matches!(
-                    state,
-                    WebSocket::Open(_) | WebSocket::Closing(_) | WebSocket::Failed
-                )
+            conn.closed().load(Relaxed) == 0 && matches!(state, WebSocket::Open(_))
         };
         Some(server.verified(fd).is_some_and(established))
     };
@@ -610,7 +604,7 @@ fn handshaking(context: &mut Ctx) -> Option<swoole_rs_server::Handshaking<'stati
     }
 }
 
-/// Before a server handshake's 101 is built: the client may send frames as soon as
+/// After encoding a server handshake's 101: the client may send frames as soon as
 /// it is on the wire, so the connection opens now, and nothing it sent before is
 /// read as a frame.
 pub(crate) fn switching(mut context: Ctx) {

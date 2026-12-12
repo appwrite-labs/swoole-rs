@@ -13,7 +13,9 @@ use swoole_rs_corebase::constants::SocketType;
 use swoole_rs_corebase::log::LogLevel::{SW_LOG_ERROR, SW_LOG_TRACE, SW_LOG_WARNING};
 use swoole_rs_corebase::utilities::swoole_hash;
 
-/// `DISPATCH_RESULT_USERFUNC_FALLBACK`.
+/// `Server::DISPATCH_RESULT_*`.
+pub(crate) const DISPATCH_DISCARD_PACKET: c_int = -1;
+pub(crate) const DISPATCH_CLOSE_CONNECTION: c_int = -2;
 const USERFUNC_FALLBACK: c_int = -3;
 
 /// `SW_SOCK_SSL`, `SW_MAX_LISTEN_PORT`, `SW_SYSTEMD_FDS_START`.
@@ -39,7 +41,12 @@ pub fn schedule_worker(serv: Server<'_>, fd: c_int, send: Option<&SendData>) -> 
             state.connection(key, Lookup::ByFd)
         };
         let id = state.callbacks.dispatch(serv, conn, send);
-        if id != Err(USERFUNC_FALLBACK) {
+        // Packet controls do not suppress lifecycle notifications or worker lookups.
+        let data =
+            is_datagram || send.is_some_and(|s| s.info().kind == ServerEvent::RecvData.code());
+        if id != Err(USERFUNC_FALLBACK)
+            && (data || !matches!(id, Err(DISPATCH_DISCARD_PACKET | DISPATCH_CLOSE_CONNECTION)))
+        {
             return id;
         }
     }
@@ -207,10 +214,17 @@ pub fn sendwait(serv: Server<'_>, session_id: c_long, data: &[u8]) -> bool {
         );
         return false;
     };
-    let sent = conn
-        .socket()
-        .and_then(|socket| swoole_rs_corebase::tls::upstream::send_sync(*socket, data, 0));
-    sent == Some(data.len())
+    let Some(socket) = conn.socket() else {
+        return false;
+    };
+    // A synchronous write cannot overtake queued asynchronous output.
+    if !socket.read(swoole_rs_corebase::reactor::SocketFields::output_drained) {
+        swoole_rs_corebase::log::set_last_error(
+            swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT as c_int,
+        );
+        return false;
+    }
+    swoole_rs_corebase::tls::upstream::send_sync(*socket, data, 0) == Some(data.len())
 }
 
 const IPC_BUFFER_SIZE: usize = swoole_rs_corebase::constants::SW_IPC_BUFFER_SIZE;
@@ -423,38 +437,31 @@ fn keep_port(serv: Server<'_>, port: Box<PortConfig>) -> Port<'_> {
 /// imported.
 #[must_use]
 pub fn add_systemd_socket(serv: Server<'_>) -> u32 {
-    use swoole_rs_corebase::get_env;
-    let count = || swoole_rs_corebase::get_systemd_listen_fds();
-    let start = || get_env(c"LISTEN_FDS_START");
-    import_sockets(serv, get_env(c"LISTEN_PID"), count, start)
+    let start = || {
+        std::env::var_os("LISTEN_FDS_START").map_or(Some(SYSTEMD_FDS_START), |value| {
+            swoole_rs_corebase::parse_env_int(value.as_encoded_bytes())
+        })
+    };
+    import_sockets(serv, swoole_rs_corebase::get_systemd_listen_fds(), start)
 }
 
-/// [`add_systemd_socket`] over `LISTEN_PID`, the `LISTEN_FDS` count and
-/// `LISTEN_FDS_START`; each is read only once the ones before it pass, as upstream's.
 fn import_sockets(
     serv: Server<'_>,
-    listen_pid: Option<c_int>,
-    count: impl FnOnce() -> Option<c_int>,
+    count: Option<c_int>,
     start: impl FnOnce() -> Option<c_int>,
 ) -> u32 {
-    let origin = c"Server::add_systemd_socket";
-    if listen_pid != Some(swoole_rs_corebase::sys::getpid()) {
-        swoole_rs_corebase::log::warning(origin, format_args!("invalid LISTEN_PID"));
-        return 0;
-    }
-    let Some(count) = count().filter(|&count| count > 0) else {
+    let Some(count) = count.filter(|&count| count > 0) else {
         return 0;
     };
-    let start = match start() {
-        None => SYSTEMD_FDS_START,
-        Some(start) if start < 0 => {
-            swoole_rs_corebase::log::warning(origin, format_args!("invalid LISTEN_FDS_START"));
-            return 0;
-        }
-        Some(start) => start,
+    let Some(start) = start().filter(|&fd| fd >= 0 && fd <= c_int::MAX - (count - 1)) else {
+        swoole_rs_corebase::log::warning(
+            c"Server::add_systemd_socket",
+            format_args!("invalid LISTEN_FDS_START"),
+        );
+        return 0;
     };
     let mut imported = 0;
-    for fd in start..start.saturating_add(count) {
+    for fd in start..=start + (count - 1) {
         let mut port = PortConfig::new_port(serv.raw());
         if !(methods().import)(&mut port, fd) {
             port.delete();
@@ -620,6 +627,19 @@ mod tests {
             Err(USERFUNC_FALLBACK)
         }));
         assert_eq!(w.schedule(10), 2, "user function falls back");
+        callbacks.set(crate::callbacks::Callback::DispatchFunc(|_, _, _| Err(-2)));
+        assert_eq!(w.schedule(10), 2, "routing-only requests still resolve");
+        let route = |event: ServerEvent| {
+            let packet = SendData::empty(swoole_rs_corebase::DataHead {
+                kind: event.code(),
+                ..Default::default()
+            });
+            schedule_worker(w.serv(), 10, Some(&packet))
+        };
+        assert_eq!(route(ServerEvent::Connect), Ok(2));
+        assert_eq!(route(ServerEvent::Close), Ok(2));
+        assert_eq!(route(ServerEvent::RecvData), Err(-2));
+        assert_eq!(route(ServerEvent::RecvDgram), Err(-2));
     }
 
     #[test]
@@ -806,30 +826,19 @@ mod tests {
         let live = LiveServer::new();
         let serv = live.server();
         let before = serv.ports().len();
-        let pid = swoole_rs_corebase::sys::getpid();
-        assert_eq!(
-            import_sockets(serv, Some(pid - 1), || unreachable!(), || unreachable!()),
-            0,
-            "foreign LISTEN_PID"
-        );
-        assert_eq!(
-            import_sockets(serv, None, || unreachable!(), || unreachable!()),
-            0,
-            "no LISTEN_PID"
-        );
-        assert_eq!(
-            import_sockets(serv, Some(pid), || None, || unreachable!()),
-            0,
-            "no LISTEN_FDS"
-        );
-        assert_eq!(
-            import_sockets(serv, Some(pid), || Some(3), || Some(-1)),
-            0,
-            "bad start"
-        );
+        for count in [None, Some(0)] {
+            assert_eq!(import_sockets(serv, count, || unreachable!()), 0);
+        }
+        for start in [None, Some(-1), Some(c_int::MAX - 1)] {
+            assert_eq!(
+                import_sockets(serv, Some(3), || start),
+                0,
+                "invalid or overflowing descriptor range"
+            );
+        }
         assert_eq!(serv.ports().len(), before);
         assert_eq!(
-            import_sockets(serv, Some(pid), || Some(3), || None),
+            import_sockets(serv, Some(3), || Some(SYSTEMD_FDS_START)),
             2,
             "from fd 3; 5 refused"
         );

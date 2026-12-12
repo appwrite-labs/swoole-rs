@@ -57,6 +57,16 @@ pub const GOAWAY_SIZE: usize = 2 * std::mem::size_of::<u32>();
 pub const WINDOW_UPDATE_SIZE: usize = std::mem::size_of::<u32>();
 const HEADER_BYTES: usize = FRAME_HEADER_SIZE as usize;
 pub const SETTING_BYTES: usize = size_of::<u16>() + size_of::<u32>();
+/// RFC 9113 peer defaults before receiving any SETTINGS.
+pub const INITIAL_PEER_SETTINGS: Http2Settings = Http2Settings {
+    header_table_size: 4096,
+    enable_push: 1,
+    max_concurrent_streams: u32::MAX,
+    init_window_size: INITIAL_CONNECTION_WINDOW,
+    max_frame_size: 16384,
+    max_header_list_size: u32::MAX,
+};
+
 /// Wire identifiers from `swHttp2SettingId`.
 pub mod setting_id {
     pub const HEADER_TABLE_SIZE: u16 = 1;

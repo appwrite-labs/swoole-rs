@@ -4,8 +4,8 @@ use crate::hybrid::hybrid;
 use crate::reactor_handle::Reactor;
 use crate::view::Server;
 use core::ffi::{CStr, c_int};
-use core::sync::atomic::AtomicI64;
 use core::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 use swoole_rs_corebase::log;
 use swoole_rs_corebase::reactor::SocketFields;
 use swoole_rs_error::ErrorCode as E;
@@ -177,9 +177,21 @@ fn signal_shutdown(serv: Server<'_>) {
         }
         return;
     }
+    if serv.state().master_shutdown_started.swap(true, Relaxed) {
+        return;
+    }
+    let wait = serv.config().max_wait_time.get();
+    let deadline = Instant::now() + Duration::from_secs(u64::from(wait));
     hybrid().before_shutdown(serv);
     serv.state().set_running(false);
     stop_master_thread(serv);
+    if wait > 0 && arm_shutdown(deadline) {
+        // The watchdog must wake an idle reactor but never prevent a drained one exiting.
+        swoole_rs_corebase::reactor::swr_v1_event_set_exit_condition(
+            swoole_rs_corebase::reactor::ExitCondition::Timer,
+            |_| swoole_rs_corebase::timer::thread_timer_count() <= 1,
+        );
+    }
 }
 
 /// `Server::signal_handler_child_exit`: reap and report the manager's exit.
@@ -203,6 +215,7 @@ fn child_exit(serv: Server<'_>) -> bool {
 
 /// `Server::stop_master_thread`: stop accepting and let the reactor drain.
 pub(crate) fn stop_master_thread(serv: Server<'_>) {
+    crate::commands::cancel_all(serv.state());
     let reactor = Reactor::thread();
     reactor.handle().set_wait_exit(true);
     let mode = mode(serv);
@@ -225,40 +238,30 @@ pub(crate) fn stop_master_thread(serv: Server<'_>) {
         reactor.del(*master);
     }
     clear_timer(serv);
-    if serv.config().max_wait_time.get() > 0 {
-        exit_after_max_wait_time(serv);
-    }
     if mode == Mode::Process && serv.config().single_thread.get() {
         hybrid().thread0_shutdown(serv);
     }
 }
 
-/// When the forced-termination exit condition stops the loop: `max_wait_time` after
-/// the shutdown began.
-static FORCED_EXIT_DEADLINE: AtomicI64 = AtomicI64::new(0);
-
-/// The loop stops by force once the server's `max_wait_time` has passed.
-fn exit_after_max_wait_time(serv: Server<'_>) {
-    let wait = i64::from(serv.config().max_wait_time.get());
-    FORCED_EXIT_DEADLINE.store(swoole_rs_corebase::time_now() + wait, Relaxed);
-    swoole_rs_corebase::reactor::swr_v1_event_set_exit_condition(
-        swoole_rs_corebase::reactor::ExitCondition::ForcedTermination,
-        forced_exit,
-    );
-}
-
-/// The forced-termination exit condition: past `max_wait_time`, stop the loop.
-fn forced_exit(_: &mut usize) -> bool {
-    if swoole_rs_corebase::time_now() > FORCED_EXIT_DEADLINE.load(Relaxed) {
-        let m = format_args!("graceful shutdown failed, forced termination");
-        warn(
-            E::SW_ERROR_SERVER_WORKER_EXIT_TIMEOUT,
-            c"Server::stop_master_thread",
-            m,
-        );
-        Reactor::thread().handle().set_running(false);
+/// Wake the master even if another exit condition (timer, idle FD) blocks shutdown.
+fn arm_shutdown(deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let delay = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+    if delay > 0
+        && swoole_rs_corebase::timer::add_fn(delay.into(), false, move || {
+            arm_shutdown(deadline);
+        })
+        .is_some()
+    {
+        return true;
     }
-    true
+    Reactor::thread().handle().set_running(false);
+    warn(
+        E::SW_ERROR_SERVER_WORKER_EXIT_TIMEOUT,
+        c"Server::stop_master_thread",
+        format_args!("graceful shutdown failed, forced termination"),
+    );
+    false
 }
 
 /// `Server::clear_timer`: each armed timer is deleted and forgotten.
@@ -514,17 +517,24 @@ mod tests {
             live.port_socket(),
             swoole_rs_corebase::reactor::Events::from_bits(1),
         );
-        stop_master_thread(serv);
+        signal_shutdown(serv);
         assert!(live.reactor().handle().wait_exit(), "draining");
         assert!(
             !live.reactor().del(*live.port_socket()),
             "the stream port left the reactor"
         );
-        assert_eq!(calls(), [Call::Thread0Shutdown], "single thread");
+        assert_eq!(
+            calls(),
+            [Call::BeforeShutdown, Call::Thread0Shutdown],
+            "single thread"
+        );
+        assert_eq!(swoole_rs_corebase::timer::thread_timer_count(), 1);
         assert!(
-            FORCED_EXIT_DEADLINE.load(Relaxed) >= swoole_rs_corebase::time_now() + 2,
+            (2000..=3000).contains(&swoole_rs_corebase::timer::swoole_timer_get_next_msec()),
             "max_wait_time"
         );
+        signal_shutdown(serv);
+        assert_eq!(calls(), [], "shutdown already started");
 
         set_mode(&live, Mode::Thread);
         stop_master_thread(serv);

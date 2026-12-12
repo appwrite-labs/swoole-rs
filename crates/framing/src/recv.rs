@@ -84,7 +84,7 @@ pub enum Op {
     ClearSkip,
     LogMalformed,
     LogNoLength,
-    /// arg: the packet length (length protocol).
+    /// arg: the packet length.
     LogTooLarge,
     /// Make the close that follows a reset (`SO_LINGER` 0): the length loop holds bytes
     /// past a bad package's header that upstream, reading only the header, would have
@@ -251,7 +251,11 @@ impl<E: Effects> Recv<'_, E> {
         let mut drained = false;
         let mut at = if self.flag(FLAG_SKIP) {
             self.op(Op::ClearSkip, 0);
-            Step::GetLength
+            if self.flag(FLAG_WAIT) && self.complete() {
+                Step::Dispatch
+            } else {
+                Step::GetLength
+            }
         } else {
             Step::Recv
         };
@@ -282,13 +286,16 @@ impl<E: Effects> Recv<'_, E> {
                 }
                 Step::GetLength => self.get_length(head, drained),
                 Step::Dispatch => {
+                    if self.flag(FLAG_PAUSED) {
+                        self.settle();
+                        self.flags |= FLAG_SKIP;
+                        return Status::Ok;
+                    }
                     if !self.effects.dispatch(self.start, &mut self.flags) {
                         self.settle();
                         return Status::Err;
                     }
-                    // A closed socket stops here, as upstream's does. A paused one
-                    // still delivers the whole packages already read: only a partial
-                    // one can be left, and the rest of it is still in the kernel.
+                    // A close may free the buffer. A paused owner retains the unread tail.
                     if self.flag(FLAG_REMOVED) && !self.flag(FLAG_PAUSED) {
                         self.settle();
                         return Status::Ok;
@@ -298,6 +305,11 @@ impl<E: Effects> Recv<'_, E> {
                     if self.pending() > offset {
                         self.start += offset;
                         self.set_offset(0);
+                        if self.flag(FLAG_PAUSED) {
+                            self.settle();
+                            self.flags |= FLAG_SKIP;
+                            return Status::Ok;
+                        }
                         Step::GetLength
                     } else {
                         self.clear();
@@ -395,12 +407,13 @@ impl<E: Effects> Recv<'_, E> {
     fn eof_protocol(&mut self) -> Status {
         if self.flag(FLAG_SKIP) {
             self.op(Op::ClearSkip, 0);
-            if self.effects.protocol().split_by_eof && self.length() >= self.eof_len() {
-                match self.split_by_eof() {
-                    Status::Continue => {}
-                    Status::Close => return Status::Err,
-                    Status::Err | Status::Ok => return Status::Ok,
-                }
+            if !self.effects.protocol().split_by_eof {
+                return Status::Ok;
+            }
+            match self.split_by_eof() {
+                Status::Continue => {}
+                Status::Close => return Status::Err,
+                Status::Err | Status::Ok => return Status::Ok,
             }
         }
         let mut again = false;
@@ -409,7 +422,7 @@ impl<E: Effects> Recv<'_, E> {
             if let Err(status) = self.read(size.min(BUFFER_SIZE_STD)) {
                 return status;
             }
-            if self.length() < self.eof_len() {
+            if self.length() < self.eof_len() && self.length() < self.max() as usize {
                 return Status::Ok;
             }
             if self.effects.protocol().split_by_eof {
@@ -418,7 +431,7 @@ impl<E: Effects> Recv<'_, E> {
                     Status::Close => return Status::Err,
                     Status::Ok | Status::Err => return Status::Ok,
                 }
-            } else if self.ends_with_eof() {
+            } else if self.length() <= self.max() as usize && self.ends_with_eof() {
                 let length = self.length();
                 self.set_offset(length.cast_signed() as i64);
                 if !self.effects.dispatch(0, &mut self.flags) {
@@ -437,7 +450,7 @@ impl<E: Effects> Recv<'_, E> {
                 return Status::Ok;
             }
             let (length, size, max) = (self.length(), self.size(), self.max());
-            if length == max as usize {
+            if length >= max as usize {
                 self.op(Op::LogTooLarge, length);
                 return Status::Err;
             }
@@ -469,17 +482,15 @@ impl<E: Effects> Recv<'_, E> {
     }
 
     fn split_by_eof(&mut self) -> Status {
-        if self.length() < self.eof_len() {
-            return Status::Continue;
-        }
-        let n = self.effects.split(&mut self.flags);
+        let n = if self.length() < self.eof_len() {
+            Some(0)
+        } else {
+            self.effects.split(&mut self.flags)
+        };
         let Some(n) = n.filter(|_| !self.flag(FLAG_REMOVED) || self.flag(FLAG_PAUSED)) else {
             return Status::Close;
         };
-        if n == 0 {
-            return Status::Continue;
-        }
-        if n < self.length() {
+        if n > 0 && n < self.length() {
             self.op(Op::Reduce, n);
             if self.flag(FLAG_PAUSED) {
                 self.set_offset(0);
@@ -487,11 +498,17 @@ impl<E: Effects> Recv<'_, E> {
             }
             let offset = self.length().saturating_sub(self.eof_len());
             self.set_offset(offset.cast_signed() as i64);
-        } else {
+        } else if n > 0 {
             self.clear();
         }
+        // An unfinished packet needs at least one more byte for the delimiter.
+        let length = self.length();
+        if length >= self.max() as usize {
+            self.op(Op::LogTooLarge, length);
+            return Status::Close;
+        }
         // A TLS socket may hold decrypted bytes the kernel no longer reports.
-        if self.flag(FLAG_TLS) && !self.flag(FLAG_REMOVED) {
+        if n == 0 || (self.flag(FLAG_TLS) && !self.flag(FLAG_REMOVED)) {
             Status::Continue
         } else {
             Status::Ok
@@ -505,6 +522,9 @@ impl<E: Effects> Recv<'_, E> {
 /// length loop: each caller's `mode` is a constant, and the loop shares its caller's frame.
 #[inline(always)]
 pub fn recv<E: Effects>(mode: Mode, head: u32, flags: &mut u32, effects: &mut E) -> Status {
+    if *flags & FLAG_PAUSED != 0 {
+        return Status::Ok;
+    }
     let mut recv = Recv {
         flags: *flags,
         start: 0,
@@ -775,11 +795,19 @@ mod tests {
         let mut native = Native::new(Mode::Length, 16, vec![b"\x01a"]);
         native.length_result = Some((Some(2), FLAG_REMOVED | FLAG_PAUSED));
         assert_eq!(run(&mut native), Status::Ok);
+        assert_eq!(native.events, ["recv:16", "length:2"]);
+        assert_eq!(
+            native.flags & (FLAG_SKIP | FLAG_WAIT),
+            FLAG_SKIP | FLAG_WAIT
+        );
+        native.flags &= !(FLAG_REMOVED | FLAG_PAUSED);
+        native.gone = 0;
+        assert_eq!(run(&mut native), Status::Ok);
         assert_eq!(native.events, ["recv:16", "length:2", "package:\x01a"]);
     }
 
     #[test]
-    fn length_protocol_closed_mid_buffer_stops_and_paused_delivers_the_rest() {
+    fn length_protocol_stops_on_close_and_retains_the_tail_until_resume() {
         let mut native = Native::new(Mode::Length, 16, vec![b"\x01a\x01b"]);
         native.gone_on_dispatch = FLAG_REMOVED;
         assert_eq!(run(&mut native), Status::Ok);
@@ -807,16 +835,26 @@ mod tests {
         assert_eq!(run(&mut native), Status::Ok);
         assert_eq!(
             native.events,
+            ["recv:16", "length:5", "package:\x01a", "reduce:2"]
+        );
+        assert_eq!(native.data(), b"\x01b\x02");
+        assert!(native.flags & FLAG_SKIP != 0);
+        assert_eq!(run(&mut native), Status::Ok);
+        assert_eq!(native.events.len(), 4, "no read while paused");
+        native.flags &= !(FLAG_REMOVED | FLAG_PAUSED);
+        native.gone = 0;
+        native.events.clear();
+        native.chunks.clear();
+        assert_eq!(run(&mut native), Status::Ok);
+        assert_eq!(
+            native.events,
             [
-                "recv:16",
-                "length:5",
-                "package:\x01a",
                 "length:3",
                 "package:\x01b",
                 "length:1",
-                "reduce:4"
-            ],
-            "no read while paused"
+                "reduce:2",
+                "recv:15"
+            ]
         );
         assert!(native.wait, "the partial package waits for resume");
     }
@@ -932,6 +970,26 @@ mod tests {
         );
         assert_eq!(native.data(), b"c");
         assert_eq!(native.buffer.offset, 0);
+    }
+
+    #[test]
+    fn eof_limit_applies_to_the_packet_even_when_the_allocation_is_larger() {
+        let mut over = Native::new(Mode::Eof, 16, vec![b"abcd\r\n"]);
+        over.protocol.package_max_length = 5;
+        assert_eq!(run(&mut over), Status::Err);
+        assert_eq!(over.events, ["recv:16", "LogTooLarge:6"]);
+        let mut exact = Native::new(Mode::Eof, 16, vec![b"abc\r\n"]);
+        exact.protocol.package_max_length = 5;
+        assert_eq!(run(&mut exact), Status::Ok);
+        assert_eq!(exact.events, ["recv:16", "package:abc\r\n"]);
+        let mut tail = Native::new(Mode::Eof, 16, vec![b"ab\r\n12345"]);
+        tail.protocol.package_max_length = 5;
+        tail.protocol.split_by_eof = true;
+        assert_eq!(run(&mut tail), Status::Err);
+        assert_eq!(
+            tail.events,
+            ["recv:16", "package:ab\r\n", "reduce:4", "LogTooLarge:5"]
+        );
     }
 
     #[test]

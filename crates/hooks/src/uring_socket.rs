@@ -461,9 +461,9 @@ pub(crate) fn sendfile(
     length: usize,
 ) -> bool {
     let mut offset = offset;
-    let sent = ops.bound(Events::WRITE, || {
+    let (sent, error) = ops.bound(Events::WRITE, || {
         if !ops.ssl() {
-            return uring::sendfile(
+            let sent = uring::sendfile(
                 ops.host(),
                 ops.tls.fd,
                 file,
@@ -472,10 +472,12 @@ pub(crate) fn sendfile(
                 ops.tls.write_timeout,
             )
             .ok();
+            return (sent, errno());
         }
         let (total, warn) = ops.tls.sendfile(file, &mut offset, length, |error| {
             ops.socket.catch_error(error)
         });
+        let error = errno();
         match warn {
             Some(crate::sendfile::TlsWarning::Read) => {
                 log::sys_warning(c"UringSocket::ssl_sendfile", format_args!("pread() failed"));
@@ -485,9 +487,17 @@ pub(crate) fn sendfile(
             }
             None => {}
         }
-        Some(total)
+        (Some(total), error)
     });
-    sent == Some(length)
+    if sent == Some(length) {
+        ops.check(sent);
+        return true;
+    }
+    // A partial TLS write may already have published a detailed socket error.
+    if !ops.ssl() || ops.socket.err_code() == 0 {
+        (ops.set_err)(ops.socket, if error == 0 { libc::EIO } else { error });
+    }
+    false
 }
 
 /// The socket's `ssl_want_read` (bit 0) and `ssl_want_write` (bit 1).

@@ -115,7 +115,7 @@ pub(crate) trait Facts {
     /// The event or task worker count.
     fn pipe_workers(&mut self, task: bool) -> u64;
     /// One end of worker `index`'s pipe.
-    fn pipe_socket(&mut self, task: bool, index: u64, master: bool) -> Socket;
+    fn pipe_socket(&mut self, task: bool, index: u64, master: bool) -> Option<Socket>;
     fn has_reactor(&mut self) -> bool;
     /// Collects the reactor's sockets; how many.
     fn sockets(&mut self) -> u64;
@@ -189,7 +189,9 @@ fn all_unix_sockets<F: Facts>(f: &mut F, msg: &[u8]) -> Json {
     let mut sockets = Vec::new();
     for index in 0..f.pipe_workers(task) {
         for master in [true, false] {
-            let s = f.pipe_socket(task, index, master);
+            let Some(s) = f.pipe_socket(task, index, master) else {
+                continue;
+            };
             sockets.push(Json::object([
                 ("fd", i(s.fd)),
                 ("events", i(s.events)),
@@ -440,15 +442,15 @@ mod tests {
             self.log.push(("pipe_workers", task.into()));
             self.workers
         }
-        fn pipe_socket(&mut self, task: bool, index: u64, master: bool) -> Socket {
+        fn pipe_socket(&mut self, task: bool, index: u64, master: bool) -> Option<Socket> {
             let arg = (index << 2) | (u64::from(task) << 1) | u64::from(master);
             self.log.push(("pipe_socket", arg));
-            Socket {
+            Some(Socket {
                 fd: i64::try_from(arg).unwrap_or(0),
                 events: 1,
                 total_recv_bytes: 2,
                 ..Socket::default()
-            }
+            })
         }
         fn has_reactor(&mut self) -> bool {
             self.log.push(("has_reactor", 0));

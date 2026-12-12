@@ -416,9 +416,11 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
     }
     let buffer_empty = state.callbacks.slot(CallbackKind::BufferEmpty).is_set();
     let low_watermark = port.map_or(0, |port| port.buffer_low_watermark.get());
-    if buffer_empty && conn.high_watermark() && queued <= low_watermark {
+    if conn.high_watermark() && queued <= low_watermark {
         conn.set_high_watermark(false);
-        crate::server_methods::notify(serv, conn, ServerEvent::BufferEmpty);
+        if buffer_empty {
+            crate::server_methods::notify(serv, conn, ServerEvent::BufferEmpty);
+        }
     }
     // Read after the notification, which may queue more.
     let (timer, removed, empty) =
@@ -488,7 +490,12 @@ pub(crate) fn peer_close(
     }
     // The connection is no longer available.
     conn.set_peer_closed(fin_ends(BUILT_PREQUEUE, serv.state(), conn));
-    if conn.peer_closed() && !conn.close_reset() {
+    // An early FIN masks the reset from closing over unread or malformed input.
+    if conn.peer_closed()
+        && !conn.close_reset()
+        && (reason == crate::CloseReason::PeerEof
+            || conn.first_close_is(crate::CloseReason::IdleTimeout))
+    {
         sock.read(|s| s.finish_stream(false));
     }
     let session = conn.session_id();
@@ -1139,6 +1146,12 @@ pub(crate) mod tests {
         let (serv, reactor) = (live.server(), live.reactor());
         let conn = session(&live, 1);
         queue(conn, b"queued");
+        conn.set_high_watermark(true);
+        assert!(!crate::dispatch::sendwait(serv, 1, b"overtake"));
+        assert_eq!(
+            swoole_rs_corebase::log::last_error(),
+            swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT as c_int
+        );
         let sock = conn.socket().unwrap();
         reactor.change(
             sock,
@@ -1154,6 +1167,10 @@ pub(crate) mod tests {
             (0, true)
         );
         assert_eq!(conn.send_queued_bytes(), 0);
+        assert!(
+            !conn.high_watermark(),
+            "rearm without a BufferEmpty callback"
+        );
         let events = sock.read(|s| s.events);
         assert!(!events.intersects(Events::WRITE), "reads only");
         assert_eq!(calls(), []);
