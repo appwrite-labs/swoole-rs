@@ -191,7 +191,9 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
         },
     );
     if waited {
-        drain_close_callbacks(serv, reactor);
+        if close_callbacks_need_wait(serv, reactor) {
+            hybrid().step(serv, Step::ReactorWait);
+        }
         if bailed_out() {
             return false;
         }
@@ -203,12 +205,12 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
 
 /// Active closes enqueue `onClose` after the first wait. Deliver those callbacks
 /// before `WorkerStop`, and let asynchronous work consume only the original budget.
-fn drain_close_callbacks(serv: view::Server<'_>, reactor: Reactor) {
+fn close_callbacks_need_wait(serv: view::Server<'_>, reactor: Reactor) -> bool {
     use swoole_rs_corebase::reactor::{event_api, if_exit, run_final_deferred};
     let handle = reactor.handle();
     let remaining = || crate::event_worker::native::exit_timeout(serv.config().max_wait_time.get());
     if event_api::swoole_event_bailed_out() || remaining() <= 0 || !run_final_deferred(handle) {
-        return;
+        return false;
     }
     let limit = remaining();
     if serv.config().reload_async.get()
@@ -219,8 +221,9 @@ fn drain_close_callbacks(serv: view::Server<'_>, reactor: Reactor) {
         if handle.timeout_msec() < 0 || handle.timeout_msec() > limit {
             handle.set_timeout_msec(limit);
         }
-        hybrid().step(serv, Step::ReactorWait);
+        return true;
     }
+    false
 }
 
 /// The worker's pipe ends, nonblocking, read by `reactor`: whether both were added.

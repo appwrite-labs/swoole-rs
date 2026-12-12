@@ -177,7 +177,7 @@ fn signal_shutdown(serv: Server<'_>) {
         }
         return;
     }
-    if serv.state().master_shutdown_started.swap(true, Relaxed) {
+    if !serv.state().begin_master_shutdown() {
         return;
     }
     let wait = serv.config().max_wait_time.get();
