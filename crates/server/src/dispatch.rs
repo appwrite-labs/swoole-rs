@@ -219,8 +219,13 @@ pub fn sendwait(serv: Server<'_>, session_id: c_long, data: &[u8]) -> bool {
     };
     // A synchronous write cannot overtake queued asynchronous output.
     if !socket.read(swoole_rs_corebase::reactor::SocketFields::output_drained) {
-        swoole_rs_corebase::log::set_last_error(
-            swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT as c_int,
+        log_error(
+            swoole_rs_corebase::log::LogLevel::SW_LOG_NOTICE,
+            swoole_rs_error::ErrorCode::SW_ERROR_OPERATION_NOT_SUPPORT,
+            c"Server::sendwait",
+            format_args!(
+                "sendwait() cannot bypass queued output, session#{session_id}; use send()"
+            ),
         );
         return false;
     }

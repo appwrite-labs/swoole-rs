@@ -106,6 +106,15 @@ enum Account {
 }
 
 impl Budgeted {
+    /// Coroutine readers queue even the reset that rejects an over-budget
+    /// stream. Account for one control frame before admitting any streams.
+    fn session_footprint(&self) -> usize {
+        match self.account {
+            Account::Socket { .. } => SESSION_FOOTPRINT + super::writer::CONTROL_RESERVE,
+            Account::Server { .. } => SESSION_FOOTPRINT,
+        }
+    }
+
     /// A standalone coroutine connection's budget of `limit` bytes, which its
     /// session and streams share (`connection_max_memory`).
     pub(crate) fn socket(fd: i64, budget: swoole_rs_corebase::buffer::Budget) -> Self {
@@ -231,7 +240,7 @@ pub(crate) struct Pool {
 const SPARE: usize = STREAM_FOOTPRINT + CHARGE_BLOCK;
 
 impl Pool {
-    fn new(budget: Budgeted) -> Self {
+    pub(super) fn new(budget: Budgeted) -> Self {
         Self {
             budget,
             spare: Spare::default(),
@@ -386,7 +395,7 @@ pub(crate) struct SessionState {
     /// The connection's context: frames that belong to no stream go out on it.
     default_ctx: Hold,
     handle: Handler,
-    /// The connection's budget, charged [`SESSION_FOOTPRINT`] for the session before
+    /// The connection's budget, charged the session footprint before
     /// it was made, and refunded with it; its streams share it.
     budget: Option<Rc<Pool>>,
     /// The last new stream the budget refused, whose header block is still
@@ -397,7 +406,7 @@ pub(crate) struct SessionState {
 impl Drop for SessionState {
     fn drop(&mut self) {
         if let Some(pool) = &self.budget {
-            pool.refund(SESSION_FOOTPRINT);
+            pool.refund(pool.budget.session_footprint());
         }
     }
 }
@@ -737,7 +746,7 @@ impl StreamState {
 }
 
 /// Create a connection's session once, retaining its context and request handler.
-/// A connection with a `budget` is charged [`SESSION_FOOTPRINT`] first.
+/// A connection with a `budget` is charged the session footprint first.
 ///
 /// # Errors
 /// `default_ctx` back, to refuse the connection on, when its budget can't admit it.
@@ -752,7 +761,7 @@ pub(crate) fn session_new(
         return Ok(session);
     }
     if let Some(budget) = &budget
-        && !budget.charge(SESSION_FOOTPRINT, "HTTP/2 session")
+        && !budget.charge(budget.session_footprint(), "HTTP/2 session")
     {
         return Err(default_ctx);
     }

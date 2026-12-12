@@ -7,7 +7,7 @@ use crate::{
     sys::{zend_string, zval},
     zval::Zvals,
 };
-use std::ptr;
+use std::{ffi::CStr, ptr};
 
 unsafe extern "C" {
     /// `zend_call_known_function(function, NULL, NULL, retval, args, NULL)`
@@ -81,6 +81,17 @@ impl Call<'_> {
             return Err(Self::wrong(n, self.arg_value(n), Expected::Path));
         }
         Ok(path)
+    }
+
+    /// A required `Z_PARAM_PATH` borrowed with Zend's trailing NUL. The
+    /// frame keeps the path alive while the handler waits for file I/O.
+    /// # Errors
+    /// As [`Call::path`].
+    #[inline]
+    pub fn c_path(&self, n: u32) -> Result<&CStr, Invalid> {
+        let path = self.parse_str(n, Expected::String)?;
+        CStr::from_bytes_with_nul(path.bytes_with_nul())
+            .map_err(|_| Self::wrong(n, self.arg_value(n), Expected::Path))
     }
 
     /// The frame Zend passed (`execute_data`), to pass on to another handler.

@@ -81,6 +81,9 @@ pub(crate) fn command_result(state: &ServerState, request_id: i64, message: &[u8
 pub(crate) fn cancel_all(state: &ServerState) {
     let pending = std::mem::take(&mut commands(state).callbacks);
     for callback in pending.into_values() {
+        if swoole_rs_corebase::process::pool::bailout_pending() {
+            break;
+        }
         callback(None);
     }
 }

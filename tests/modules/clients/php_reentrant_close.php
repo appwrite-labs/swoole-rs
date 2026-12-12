@@ -20,7 +20,9 @@ function http_reentry():array {
         check($client->set(['timeout'=>5,'write_func'=>static function($c,string $data)use(&$first,&$nested,$later):void{
             $first[]=$data;
             foreach(['get'=>static fn()=>$c->get('/'),'post'=>static fn()=>$c->post('/','x'),'recv'=>static fn()=>$c->recv()] as $name=>$call){
-                $nested[$name]=[$call(),$c->errCode===SWOOLE_ERROR_CO_HAS_BEEN_BOUND];
+                // Since 6.3.1 new requests fail before they can touch the active parser.
+                $expected=$name==='recv' ? SWOOLE_ERROR_CO_HAS_BEEN_BOUND : SOCKET_EBUSY;
+                $nested[$name]=[$call(),$c->errCode===$expected];
             }
             check($c->set(['write_func'=>$later,'timeout'=>5]),'replace write_func from itself');
         }]),'set write_func');

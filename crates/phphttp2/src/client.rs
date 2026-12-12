@@ -453,7 +453,10 @@ impl Client {
         if !self.conn.closed.replace(false) {
             return;
         }
-        _ = timer::delete_held(self.drain_timer.take());
+        // A client with unbounded I/O may never have initialized a timer.
+        if let Some(timer) = self.drain_timer.take() {
+            timer::cancel_held(timer);
+        }
         self.queue.take();
         self.streams.take();
         self.hpack.take();

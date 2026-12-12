@@ -156,10 +156,11 @@ fn push_frame(server: view::Server<'_>, fd: zend_long, head: &[u8], payload: &[u
     let unconnected =
         |conn: swoole_rs_server::Connection<'_>| !matches!(conn.websocket(), WebSocket::Open(_));
     if server.by_session(fd).is_none_or(unconnected) {
-        host::set_last_error(WEBSOCKET_UNCONNECTED);
-        host::fatal(&format!(
-            "the connected client of connection[{fd}] is not a websocket client or closed"
-        ));
+        host::report(
+            WEBSOCKET_UNCONNECTED,
+            true,
+            format!("the connected client of connection[{fd}] is not a websocket client or closed"),
+        );
         return false;
     }
     context::server_send_parts(server, fd, head, payload)

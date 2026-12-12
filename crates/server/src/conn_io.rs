@@ -232,6 +232,20 @@ fn same_transport(conn: Connection<'_>, session: c_long, sock: Socket<'_>) -> bo
             .is_some_and(|own| own.as_ptr() == sock.as_ptr())
 }
 
+/// Publish the transition before synchronous callbacks or send-yield waiters
+/// can send again. They may also close the session and retire the socket.
+pub(crate) fn watermark_transition(
+    conn: Connection<'_>,
+    sock: Socket<'_>,
+    full: bool,
+    notify: impl FnOnce(),
+) -> bool {
+    let session = conn.session_id();
+    conn.set_high_watermark(full);
+    notify();
+    same_transport(conn, session, sock)
+}
+
 /// Publish receive policy before Connect, then honor any close, pause or resume it performed.
 fn complete_handshake(
     reactor: Reactor,
@@ -416,11 +430,15 @@ pub(crate) fn write(serv: view::Server<'_>, reactor: Reactor, event: &mut Event)
     }
     let buffer_empty = state.callbacks.slot(CallbackKind::BufferEmpty).is_set();
     let low_watermark = port.map_or(0, |port| port.buffer_low_watermark.get());
-    if conn.high_watermark() && queued <= low_watermark {
-        conn.set_high_watermark(false);
-        if buffer_empty {
-            crate::server_methods::notify(serv, conn, ServerEvent::BufferEmpty);
-        }
+    if conn.high_watermark()
+        && queued <= low_watermark
+        && !watermark_transition(conn, *sock, false, || {
+            if buffer_empty {
+                crate::server_methods::notify(serv, conn, ServerEvent::BufferEmpty);
+            }
+        })
+    {
+        return true;
     }
     // Read after the notification, which may queue more.
     let (timer, removed, empty) =
@@ -1176,6 +1194,55 @@ pub(crate) mod tests {
         assert_eq!(calls(), []);
         conn.active().store(false, Relaxed);
         assert!(!write(serv, reactor, &mut conn.event(0, 0)), "gone");
+    }
+
+    #[test]
+    fn watermark_transition_stops_on_close_or_session_reuse() {
+        use swoole_rs_corebase::reactor::{OwnedSocket, SocketRecord};
+        let record = crate::records::ConnectionRecord::default();
+        let conn = Connection::from(&record);
+        conn.active().store(true, Relaxed);
+        conn.set_session_id(1);
+        conn.hold_socket(OwnedSocket::new(Box::new(SocketRecord::with_fd(-1, 0))));
+        let sock = *conn.socket().unwrap();
+        assert!(!watermark_transition(conn, sock, true, || {
+            assert!(conn.high_watermark());
+            conn.set_session_id(2);
+        }));
+        assert!(!watermark_transition(conn, sock, false, || {
+            assert!(!conn.high_watermark());
+            conn.active().store(false, Relaxed);
+            conn.free_socket(|| conn.clear());
+        }));
+    }
+
+    #[test]
+    fn buffer_notifications_can_send_again() {
+        let (live, _clients) = accepted();
+        let conn = session(&live, 1);
+        let sock = conn.socket().unwrap();
+        sock.edit(|s| s.direct_send = false);
+        live.port().buffer_high_watermark.set(1);
+        live.state()
+            .callbacks
+            .set(crate::callbacks::Callback::BufferFull(|_, _| {}));
+        let send = || {
+            let info = DataHead {
+                fd: 1,
+                kind: ServerEvent::SendData.code(),
+                ..DataHead::default()
+            };
+            assert!(crate::send::send_event_to_connection(
+                live.server(),
+                &info,
+                b"x"
+            ));
+        };
+        assert!(watermark_transition(conn, *sock, true, send));
+        assert_eq!(calls(), [], "nested send must not notify Full again");
+        assert!(watermark_transition(conn, *sock, false, send));
+        assert!(conn.high_watermark(), "nested send began a new cycle");
+        assert_eq!(calls().len(), 1);
     }
 
     #[test]

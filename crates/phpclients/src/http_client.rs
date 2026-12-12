@@ -132,6 +132,9 @@ struct Conn {
 struct Client {
     conn: Rc<Conn>,
     host: Vec<u8>,
+    /// The default Host header is constant across requests and reconnects.
+    host_header: Vec<u8>,
+    request_buffer: Cell<Vec<u8>>,
     socket_type: i64,
     port: u16,
     ssl: bool,
@@ -188,6 +191,7 @@ struct Hooks<'a> {
     body_limit_hit: Option<usize>,
     write_aborted: bool,
     can_retry_download: bool,
+    saw_encoding: bool,
 }
 
 /// One parse call's callbacks: the response's hooks and the header name they
@@ -242,6 +246,14 @@ impl<'i> Callbacks<'i> for Spans<'_, '_, 'i> {
         if matches!(i32::from(status), NOT_MODIFIED | SWITCHING_PROTOCOLS) {
             return Flow::Go;
         }
+        let unframed = status == 200
+            && hooks.parser.flags
+                & (llhttp::F_CONTENT_LENGTH | llhttp::F_TRANSFER_ENCODING | llhttp::F_SKIPBODY)
+                == 0;
+        // Only decoding and close-delimited event streams need the merged fields.
+        if !hooks.saw_encoding && !unframed {
+            return Flow::Go;
+        }
         let headers = property(hooks.props, c"headers");
         let Some(headers) = headers.array() else {
             return Flow::Go;
@@ -264,10 +276,7 @@ impl<'i> Callbacks<'i> for Spans<'_, '_, 'i> {
             hooks.client.compress.set(method);
         }
         // A callback, download or framed response still belongs to this parser.
-        if status == 200
-            && hooks.parser.flags
-                & (llhttp::F_CONTENT_LENGTH | llhttp::F_TRANSFER_ENCODING | llhttp::F_SKIPBODY)
-                == 0
+        if unframed
             && headers
                 .find(b"content-type")
                 .and_then(Value::bytes)
@@ -618,11 +627,21 @@ impl Client {
             input: Cell::default(),
         });
         let mut host = host.to_vec();
+        let port = port.c_cast::<u16>();
+        let socket_type = request::socket_type(&mut host);
+        let mut host_header = Vec::with_capacity(host.len() + 14);
+        request::header(
+            &mut host_header,
+            b"Host",
+            &request::host_value(&host, port, ssl),
+        );
         Self {
             conn,
-            socket_type: request::socket_type(&mut host),
+            socket_type,
+            host_header,
+            request_buffer: Cell::default(),
             host,
-            port: port.c_cast::<u16>(),
+            port,
             ssl,
             use_default_port,
             connect_timeout: Cell::new(0.0),
@@ -955,7 +974,8 @@ impl Client {
         }
 
         self.request_connection_close.set(false);
-        let mut out = Vec::with_capacity(256);
+        let mut out = self.request_buffer.take();
+        out.reserve(256);
         let method = method.as_deref().map(Value::string);
         let method_name: &[u8] = match &method {
             Some(method) => method.bytes(),
@@ -974,13 +994,9 @@ impl Client {
         }
         out.extend_from_slice(b" HTTP/1.1\r\n");
 
-        match &host_header {
+        match host_header {
             Some(host) => request::header(&mut out, b"Host", host.bytes()),
-            None => request::header(
-                &mut out,
-                b"Host",
-                &request::host_value(&self.host, self.port, self.ssl),
-            ),
+            None => out.extend_from_slice(&self.host_header),
         }
 
         let compression = request::accept_encoding(features());
@@ -1118,6 +1134,11 @@ impl Client {
             return self.send_failed();
         }
         self.sent_request(out.len(), data.len());
+        // Keep a small scratch buffer for the next request, never a large upload.
+        if out.capacity() <= swoole_rs_corebase::constants::SW_BUFFER_SIZE_STD as usize {
+            out.clear();
+            self.request_buffer.set(out);
+        }
         true
     }
 
@@ -1555,6 +1576,7 @@ impl Client {
             body_limit_hit: None,
             write_aborted: false,
             can_retry_download,
+            saw_encoding: false,
         };
         let timeout = if timeout == 0.0 {
             self.response_timeout.get()
@@ -2168,27 +2190,37 @@ impl<'a> FilePart<'a> {
     }
 }
 
-fn on_header_value(hooks: &Hooks, name: &[u8], data: &[u8]) -> Flow {
+fn on_header_value(hooks: &mut Hooks, name: &[u8], data: &[u8]) -> Flow {
     if informational(hooks.parser.status_code) {
         return Flow::Go;
     }
     let client = hooks.client;
-    let lowered = name.to_ascii_lowercase();
-    let name = lowered.as_slice();
+    let mut scratch = [0; 64];
+    let long;
+    let name: &[u8] = if let Some(short) = scratch.get_mut(..name.len()) {
+        short.copy_from_slice(name);
+        short.make_ascii_lowercase();
+        short
+    } else {
+        long = name.to_ascii_lowercase();
+        &long
+    };
     let end = data.iter().rposition(|byte| !matches!(byte, b' ' | b'\t'));
     let data = end.and_then(|last| data.get(..=last)).unwrap_or_default();
     hooks.props.edit_array(c"headers", |headers| {
         headers.merge(name, Owned::from(ZString::new(data)));
     });
     let status = hooks.parser.status_code;
-    if i32::from(status) == SWITCHING_PROTOCOLS && name == b"upgrade" {
+    if name == b"content-encoding" {
+        hooks.saw_encoding = true;
+    } else if i32::from(status) == SWITCHING_PROTOCOLS && name == b"upgrade" {
         if request::token_list_contains(data, b"websocket") {
             client.switched();
         }
-    } else if features() & 1 != 0
+    } else if name == b"sec-websocket-extensions"
+        && features() & 1 != 0
         && matches!(client.websocket(), WebSocket::Open(_))
         && client.ws.compression()
-        && name == b"sec-websocket-extensions"
     {
         if request::contains_ignore_case(data, b"permessage-deflate") {
             client.accept_websocket_compression.set(true);
