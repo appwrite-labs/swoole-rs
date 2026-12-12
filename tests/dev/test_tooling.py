@@ -98,6 +98,7 @@ Path(sys.argv[1]).write_text('PASSED ' + sys.argv[2] + '\n')
                 proc = Path('/proc') / str(pid)
                 fields = dict(line.split(':', 1) for line in (proc / 'status').read_text().splitlines())
                 expected.update(pid=pid, parent=int(fields['PPid']), state=fields['State'].split()[0], name='sleep')
+                expected['descriptors'] = len(list((proc / 'fd').iterdir()))
                 try:
                     expected['wait_channel'] = (proc / 'wchan').read_text().strip()
                 except OSError:
