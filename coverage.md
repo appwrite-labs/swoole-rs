@@ -34,9 +34,9 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | corebase | 23,790 | 53.1% | 3 |
 | sqlite | 472 | 53.4% | 0 |
 | phphttp | 7,335 | 53.6% | 12 |
-| framing | 407 | 54.3% | 0 |
 | hooks | 4,639 | 54.3% | 11 |
 | oci | 1,462 | 54.7% | 0 |
+| framing | 407 | 54.8% | 0 |
 | phpevents | 740 | 56.2% | 4 |
 | zlib | 114 | 57.9% | 0 |
 | phpswoole | 1,817 | 59.9% | 11 |
