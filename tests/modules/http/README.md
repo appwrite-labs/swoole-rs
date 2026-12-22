@@ -214,7 +214,7 @@ the `Address::assign` body (crates/clients' `address::assign`).
 | `schedule_1` | `DISPATCH_ROUND` |
 | `schedule_4` | `DISPATCH_IPMOD`: IPv4 and IPv6 connections and a UDP packet in `sw_tg_buffer()` |
 | `schedule_5` | `DISPATCH_UIDMOD` |
-| `schedule_8` | `DISPATCH_CO_CONN_LB` |
+| `schedule_8` | `DISPATCH_CO_CONN_LB`. While creating the server, reserve a table slot for synthetic descriptor 9999 even on hosts with a lower socket limit. |
 | `schedule_9` | `DISPATCH_CO_REQ_LB` (`Worker::coroutine_num`) |
 | `schedule_10` | `DISPATCH_CONCURRENT_LB` (`Worker::concurrency`) |
 
@@ -263,8 +263,8 @@ The older port's extra decrement and zero-clamping assertion are absent from the
 final pinned test. Counter snapshots and concurrent conservation are covered in
 the server unit regressions under `tests/modules/ports/`.
 
-`task_worker2` and `test_kill_worker` give their server 50 ms to replace a worker before it
-shuts down. Each one logs every fork, process exit and its own marks, with the thread's
+`test_kill_worker` gives its server 50 ms to replace a worker before it
+shuts down. It logs every fork, process exit and its own marks, with the thread's
 schedstat, to a shared log (`server/src/http1/timeline.rs`) and prints the log when its
 worker-start count fails. Under CPU contention, a process in the replacement chain can sit
 runnable past that window. That happens in upstream's build as well as this one (#4046).
@@ -287,6 +287,10 @@ then fails, unchanged:
 `onManagerStart` and `onBeforeReload`'s three-second wait for the handlers, are upstream's own
 loops and stay as upstream has them. So do the five-second reload watchdog and
 `task_worker_3`'s manager timer, which are reactor timers, not waits.
+
+`task_worker2` waits for the restarted task worker and the pipe-message receiver to
+acknowledge completion. `task_worker4` sends one synchronous task and checks its
+payload in both processes. Each case fails if its five-second manager timer fires.
 
 `core-tests/src/server/server.cpp`'s task-worker TESTs are `server/src/http1/task.rs`, suite
 `server`, in the same binary and phase, one function per TEST under its own name with the
@@ -323,6 +327,8 @@ starts no server and is a crates/ports unit test (tests/modules/ports/README.md)
   so unlike the cases above a process-mode worker's failure fails the case.
 - An `ASSERT` in the client thread fails the case and signals the master down, where
   upstream's returned from the thread and left the server running.
+- `ssl` checks the certificate against `127.0.0.1` and `localhost`. The plaintext
+  client expects EOF or a TCP reset, optionally preceded by one fatal TLS alert.
 - `ssl_write`'s 4 MiB of random bytes (`append_random_bytes`) are read from `/dev/urandom`.
 - `ssl_client_cert`'s `test::dump_cert_info` prints the certificate's subject and issuer
   entries and the subject's one-line form; its validity and public-key lines, which the
@@ -336,8 +342,9 @@ crates/ports' `methods::tests::server_protocols` (tests/modules/ports/README.md)
 
 | Upstream TEST | Rust case | Notes |
 | --- | --- | --- |
-| `max_connection`, `min_connection`, `worker_num` | same names | `SwooleG.max_sockets` is read and set through the `SwooleG` symbol, whose first member it is |
-| `reactor_num_base`, `reactor_num_large`, `reactor_num_large2`, `reactor_num_zero` | same names | `SW_CPU_NUM` is `swr_v1_core_cpu_num()`, which `swoole_init` sets |
+| `max_connection`, `min_connection` | same names | `SwooleG.max_sockets` is read and set through the `SwooleG` symbol, whose first member it is |
+| `worker_num`, `reactor_num_large` | same names | Explicit worker and reactor limits use `cpu_num_for_limits()`. |
+| `reactor_num_base`, `reactor_num_large2`, `reactor_num_zero` | same names | `SW_CPU_NUM` is `swr_v1_core_cpu_num()`, which `swoole_init` sets |
 | `startup_error` | same name | its `new` Server leaks, as upstream's |
 | `protocols` | crates/ports `methods::tests::server_protocols` | |
 | `sendwait`, `forward_message`, `pause_and_resume`, `max_queued_bytes` | same names (`server_conn.rs`) | the client thread starts before `serv.start()`, as upstream's |

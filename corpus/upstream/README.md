@@ -208,9 +208,12 @@ corpus/upstream/families.sh target/reports/phpt target/upstream/src/modules/swoo
 Those run on Ubuntu's PHP 8.3. Every night `.github/workflows/php-versions.yml`
 builds upstream and the Cargo build against each other release upstream supports
 (8.2, 8.4, 8.5, from source by `.devcontainer/php.sh` with `PHP_SERIES` set)
-and gates every PHPT the same way, in 4 shards per version and without services.
-Its thread-safe PHP 8.4 entry runs `tests/swoole_thread/` alone: the `entry_result`
-tests there need both ZTS and PHP 8.4.
+and gates every PHPT the same way, in 4 shards per version. PHP 8.5 includes
+`php-cgi` for tests that reuse one FastCGI process across requests. Its shards
+also start the PostgreSQL service and run both engines with the PDO PostgreSQL
+hook. The other versions run without services. The thread-safe PHP 8.4 entry
+runs only `tests/swoole_thread/`, whose `entry_result` tests need both ZTS and
+PHP 8.4.
 
 ## On a debug PHP
 

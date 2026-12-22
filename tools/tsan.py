@@ -46,7 +46,21 @@ def sanitized(reports, name):
     (reports / name).mkdir(parents=True)
     # A worker forked from a threaded process may start threads; TSan would kill it.
     options = f'log_path={reports / name}/report:die_after_fork=0:second_deadlock_stack=1'
+    if name == 'canary':
+        # llvm-symbolizer would inherit the probe's LD_PRELOAD but has no TSan runtime.
+        # The module name is enough to identify the planted race.
+        options += ':symbolize=0'
     return {'TSAN_OPTIONS': options}
+
+
+def canary_reported(directory):
+    """Require a report of the planted race, including when symbols are unavailable."""
+    for path in directory.iterdir():
+        for report in path.read_text(errors='replace').split('=================='):
+            if 'WARNING: ThreadSanitizer: data race' in report and (
+                    'canary.so' in report or 'tsan_canary.rs' in report):
+                return True
+    return False
 
 
 def named(php, reports):
@@ -83,6 +97,22 @@ def kept(reports, output):
         for run in sorted(path for path in reports.iterdir() if not path.name.startswith('upstream')):
             for report in sorted(run.iterdir()):
                 text.write(f'==== {run.name}: {report.name.rsplit(".", 1)[0]} ({report.name})\n{report.read_text(errors="replace")}\n')
+
+
+def check_canary(php, canary, run, out, timeout):
+    """Require the planted race and keep any partial report if PHP times out."""
+    reports = out / 'reports'
+    env = {**run, **sanitized(reports, 'canary'), 'LD_PRELOAD': str(canary)}
+    try:
+        probe = subprocess.run([php, '-n', '-r', ''], timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        print(f'sanitizer run: canary timed out after {timeout}s')
+    else:
+        if probe.returncode >= 0 and canary_reported(reports / 'canary'):
+            return True
+        print(f'sanitizer run: expected a canary data race, PHP returned {probe.returncode}')
+    kept(reports, out / 'phpt' / 'reports.txt')
+    return False
 
 
 def outside_upstream(counts):
@@ -137,9 +167,7 @@ def main():
     subprocess.run(['rustc', '--edition=2024', '--crate-type=cdylib', *rust['RUSTFLAGS'].split(),
                     '-Cunsafe-allow-abi-mismatch=sanitizer', '-o', canary,
                     ROOT / 'tools/tsan_canary.rs'], env={**os.environ, **rust}, check=True)
-    subprocess.run([php / 'bin/php', '-n', '-r', ''], env={**run, **sanitized(reports, 'canary'), 'LD_PRELOAD': str(canary)})
-    if not any((reports / 'canary').iterdir()):
-        print('sanitizer run: the planted race went unreported')
+    if not check_canary(php / 'bin/php', canary, run, OUT, args.timeout):
         return 1
     shutil.rmtree(reports / 'canary')
 

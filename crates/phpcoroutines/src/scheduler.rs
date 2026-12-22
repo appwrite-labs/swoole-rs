@@ -401,22 +401,9 @@ fn can_exit() -> Result<bool, Bailout> {
     Ok(exit)
 }
 
-/// RSHUTDOWN: drop the PHP name resolvers and the exit condition.
+/// Drop the scheduler's exit condition at request shutdown.
 pub extern "C" fn php_swoole_coroutine_scheduler_rshutdown() {
-    bailout::defer(rshutdown());
-}
-
-fn rshutdown() -> Result<(), Bailout> {
-    let Some(families) = swoole_rs_phpswoole::families() else {
-        return Ok(());
-    };
-    // Every PHP resolver matches `None`; each match is unlinked and its
-    // reference returned (crates/phpclients), released here inside `zend_try`.
-    while let Some(resolver) = (families.name_resolver_remove)(None) {
-        drop(resolver);
-        bailout::outcome(())?;
-    }
-    release_exit_condition()
+    bailout::defer(release_exit_condition());
 }
 
 /// `Co::getOptions()`/`Scheduler::getOptions()`.

@@ -55,7 +55,7 @@ pub fn signal_kqueue_set(kq: c_int, signo: c_int, handler: Handler, failed: &mut
 /// `swoole_signal_kqueue_clear`: removes every
 /// registered signal from `kq` (as [`signal_kqueue_set`]'s); then empties the table.
 pub fn signal_kqueue_clear(kq: c_int) {
-    for slot in &SIGNALS {
+    for slot in crate::process::signal::clearable() {
         if slot.activated.load(Relaxed) {
             slot.activated.store(false, Relaxed);
             slot.handler.store(0, Relaxed);

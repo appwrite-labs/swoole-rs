@@ -272,10 +272,9 @@ pub struct Families {
         SocketSettings,
     ) -> Result<bool, Bailout>,
 
-    /// `php_swoole_name_resolver_add(resolver)` and
-    /// `swoole_name_resolver_php_remove(resolver)`, for crates/phpcoroutines.
+    pub name_resolver_rshutdown: Hook,
+    /// `php_swoole_name_resolver_add(resolver)`, for crates/phpcoroutines.
     pub name_resolver_add: fn(&swoole_rs_zend::Value) -> bool,
-    pub name_resolver_remove: fn(Option<&swoole_rs_zend::Value>) -> Option<swoole_rs_zend::Owned>,
     /// `swoole_socket_coro_ce` and `swoole_client_ce`, for `Swoole\Event`
     /// (crates/phpevents).
     pub socket_class: fn() -> &'static Class,
@@ -674,13 +673,18 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rinit(_kind: c_int, request: Request<'
 /// `PHP_RSHUTDOWN_FUNCTION(swoole)`.
 pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Request<'_>) -> c_int {
     let globals = globals();
-    if !globals.cli.get() {
-        return SUCCESS;
-    }
-    globals.req_status.set(ReqStatus::RshutdownBegin);
     let Some(families) = families() else {
         return SUCCESS;
     };
+    let mut steps = vec![
+        Step::Hook(families.name_resolver_rshutdown),
+        Step::Hook(families.client_rshutdown),
+    ];
+    if !globals.cli.get() {
+        bailout::defer(run(steps, Phase::Request(request)));
+        return SUCCESS;
+    }
+    globals.req_status.set(ReqStatus::RshutdownBegin);
     // Reject shutdown before any request or runtime state is torn down. The thread
     // hook repeats this check later and retains its established cleanup ordering.
     if swoole_rs_zend::is_main_thread() {
@@ -695,10 +699,9 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
             std::process::exit(200);
         }
     }
-    let mut steps = vec![
+    steps.extend([
         Step::Hook(families.server_rshutdown),
         Step::Hook(families.http.server_rshutdown),
-        Step::Hook(families.client_rshutdown),
         Step::Hook(families.redis_rshutdown),
         Step::Hook(families.process.rshutdown),
         Step::Hook(families.http.response_rshutdown),
@@ -707,7 +710,7 @@ pub(crate) extern "C" fn swr_v1_phpswoole_rshutdown(_kind: c_int, request: Reque
         Step::Hook(families.coroutine_rshutdown[1]),
         Step::Hook(families.timer_rshutdown),
         Step::Hook(families.runtime.rshutdown),
-    ];
+    ]);
     steps.extend(optional::rshutdown(families));
     steps.extend([
         Step::Hook(families.tracer_rshutdown),

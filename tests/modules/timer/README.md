@@ -24,8 +24,18 @@ swoole_timer`); the network-dependent ones run only with `--external-network`.
 `bug_4794_4` prints from two processes without an ordering guarantee, so it is
 recorded RACY (`corpus/upstream/run.py`, #3001). The native probe's scenarios (equal deadlines, removal and
 updates from callbacks and destructors, nested selection, fork teardown, the
-`swoole_timer_clear` wrapper) are Rust tests in `crates/corebase/src/timer/owner.rs`. `core-tests/src/os/timer.cpp` is Rust:
-the `timer.*` cases of `hooks-system-rust` (tests/modules/hooks/README.md).
+`swoole_timer_clear` wrapper) are Rust tests in `crates/corebase/src/timer/owner.rs`.
+The same file ports these `core-tests/src/os/timer.cpp` cases under their original names.
+
+| Case | What it checks |
+| --- | --- |
+| `reactor_round` | Selecting a timer alone cannot advance the reactor round. |
+| `reactor_reinit_manual_round` | A manual timer waits for explicit selection and survives loop shutdown. |
+| `free_unregisters_live_reactor_callbacks` | A replacement timer runs normally on the same loop. |
+| `old_reactor_destruction_preserves_rebound_timer` | Only the new reactor owns the rebound timer. |
+| `old_reactor_destruction_preserves_manual_replacement` | The manual replacement keeps its pending callback. |
+
+The [hooks test guide](../hooks/README.md) maps the `timer.*` cases in `hooks-system-rust`.
 
 The `php::Reservation::commit` rustdoc compile-fail case rejects raw callback/data pairs.
 PHP reserves a node before retaining `zend::Parsed` with the tick id. A refused
