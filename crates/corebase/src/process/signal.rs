@@ -551,6 +551,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sigaction or setitimer")]
+    fn release_system_timer_with_a_replaced_handler() {
+        if crate::utilities::isolated_process::run_in_child(
+            "process::signal::tests::release_system_timer_with_a_replaced_handler",
+        ) {
+            return;
+        }
+        let _state = crate::process::signal_state_lock();
+        assert!(crate::swr_v1_core_init());
+        let _timer = crate::timer::add_fn(60_000, true, || {}).unwrap();
+        let alarm = libc::SIGALRM;
+        let replacement = Handler::new(record);
+        _ = crate::process::signal_upstream::set(alarm, replacement, false);
+        assert!(!crate::timer::owns_alarm());
+        crate::timer::free_system_timer();
+        assert!(!crate::timer::swoole_timer_is_available());
+        assert_eq!(crate::process::signal_upstream::get(alarm), replacement);
+        crate::swoole_clean();
+        assert_eq!(sigaction(alarm, None).unwrap().sa_sigaction, libc::SIG_DFL);
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "Miri has no sigfillset")]
     fn registers_dispatches_and_clears() {
         let _state = crate::process::signal_state_lock();
