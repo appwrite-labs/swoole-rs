@@ -529,14 +529,14 @@ impl SocketFields {
     /// A pause can leave write interest registered while disabling reads.
     #[must_use]
     pub const fn reads_stopped(&self) -> bool {
-        self.removed || !self.registered_for(crate::reactor::Events::READ)
+        self.removed || self.recv_paused || !self.registered_for(crate::reactor::Events::READ)
     }
 
     /// The framing loop treats a write-only paused socket as removed from reads.
     #[inline(always)]
     pub fn framing_flags(&self, paused: impl FnOnce() -> bool) -> u32 {
         use swoole_rs_framing::recv::{FLAG_PAUSED, FLAG_REMOVED, FLAG_TLS, FLAG_WAIT};
-        let paused = self.reads_stopped() && paused();
+        let paused = self.recv_paused || (self.reads_stopped() && paused());
         (if self.removed || paused {
             FLAG_REMOVED
         } else {

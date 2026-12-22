@@ -18,7 +18,7 @@ use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use std::ffi::{CStr, CString};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use swoole_rs_corebase::buffer::string::{OwnedString, StringBuffer};
 use swoole_rs_corebase::constants::{
@@ -193,6 +193,8 @@ pub struct ClientRecord {
 
 /// One client's state: `network::Client`.
 pub struct Client {
+    /// A queued wakeup must neither retain the client nor follow a reused fd.
+    identity: Weak<Client>,
     framing: Rc<ClientFraming>,
     /// `socket`: the record the constructor made, freed with the client (an async
     /// one's free is deferred past its callbacks).
@@ -750,7 +752,8 @@ fn create_with(kind: c_int, is_async: bool, socket_ops: &'static SocketOps) -> O
         record.send_in_chunks();
         record.socket_type
     });
-    let mut client = Client {
+    let own = Rc::new_cyclic(|identity| Client {
+        identity: identity.clone(),
         socket,
         socket_ops,
         framing: Rc::new(ClientFraming {
@@ -777,7 +780,7 @@ fn create_with(kind: c_int, is_async: bool, socket_ops: &'static SocketOps) -> O
             }),
         }),
         flags: Cell::new(0),
-        domain: 0,
+        domain: socket_domain_and_type(kind).map_or(0, |(domain, _)| domain),
         sock_flags: Cell::new(0),
         server_host: Cell::new(None),
         server_port: Cell::new(0),
@@ -791,13 +794,9 @@ fn create_with(kind: c_int, is_async: bool, socket_ops: &'static SocketOps) -> O
         tls_settings: OnceCell::new(),
         socks5: Cell::new(None),
         http_proxy: Cell::new(None),
-    };
-    client.set(Flag::Async, is_async);
-    client.set(Flag::Stream, is_stream(socket_type));
-    if let Some((domain, _)) = socket_domain_and_type(kind) {
-        client.domain = domain;
-    }
-    let own = Rc::new(client);
+    });
+    own.set(Flag::Async, is_async);
+    own.set(Flag::Stream, is_stream(socket_type));
     let client = Rc::as_ptr(&own).cast_mut();
     Handle::raw(client)
         .socket()
@@ -1045,27 +1044,60 @@ pub fn shutdown(this: Handle<'_>, how: c_int) -> bool {
 /// `Client::sleep()`: stop reading (keeping write interest). Whether it worked.
 #[must_use]
 pub fn sleep(this: Handle<'_>) -> bool {
-    if this
-        .socket()
-        .read(|socket| socket.registered_for(Events::WRITE))
-    {
+    let socket = this.socket();
+    let stopped = if socket.read(|s| s.registered_for(Events::WRITE)) {
         this.event(EventOp::Set, Events::WRITE)
     } else {
         this.event(EventOp::Del, Events::NONE)
+    };
+    if stopped {
+        socket.edit(|s| s.recv_paused = true);
     }
+    stopped
+}
+
+struct ResumeBuffered(Weak<Client>);
+
+impl swoole_rs_corebase::reactor::event_api::Deferred for ResumeBuffered {
+    fn run(self) {
+        // Only the owner holds a strong reference on this thread. Drop the
+        // weak one before the callback, which may release the owner or bail out.
+        if self.0.strong_count() == 0 {
+            return;
+        }
+        let this = Handle::raw(self.0.as_ptr().cast_mut());
+        drop(self);
+        if !this.flag(Flag::Closed) && this.socket().read(|s| s.skip_recv && !s.reads_stopped()) {
+            on_read(this);
+        }
+    }
+
+    fn dispose(self) {}
 }
 
 /// `Client::wakeup()`: read again. Whether it worked.
 #[must_use]
 pub fn wakeup(this: Handle<'_>) -> bool {
-    if this
-        .socket()
-        .read(|socket| socket.registered_for(Events::WRITE))
-    {
+    let socket = this.socket();
+    let resumed = if socket.read(|s| s.registered_for(Events::WRITE)) {
         this.event(EventOp::Set, Events::READ | Events::WRITE)
     } else {
         this.event(EventOp::Add, Events::READ)
+    };
+    if !resumed {
+        return false;
     }
+    // A second frame may already be in the client buffer. The kernel need
+    // not report another readable event until the peer sends more data.
+    let pending = socket.edit(|s| {
+        s.recv_paused = false;
+        s.skip_recv
+    });
+    !pending
+        || swoole_rs_corebase::reactor::event_api::swoole_event_defer_value(ResumeBuffered(
+            this.get().identity.clone(),
+        ))
+        .is_ok()
 }
 
 /// `swoole_event_set(socket, SW_EVENT_WRITE)`, to finish a handshake: whether it

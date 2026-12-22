@@ -51,6 +51,7 @@ cases in [protocol.rs](protocol.rs), built into the http server case binary
 | `protocol.length_2` | `protocol.length_2` (http-server-rust) |
 | `protocol.length_3` | `protocol.length_3` (http-server-rust) |
 | `protocol.eof` | `protocol.eof` (http-server-rust) |
+| `ProtocolFramingTest.split_stops_on_callback_failure_or_removal` | `clients::framing_recv::tests::split_stops_on_callback_failure_or_removal` checks the CRLF packets, then resumes without another peer write. |
 | `protocol.socks5_strerror` | `swoole-rs-clients` `owned_proxy::tests::socks5_strerror` |
 | `protocol.socks5_dns_tunnel_target_host_max_length` | `swoole-rs-clients` `owned_proxy::tests::socks5_dns_tunnel_target_host_max_length` |
 | `protocol.swap_byte_order` | `swoole-rs-clients` `framing_recv::tests::swap_byte_order` |

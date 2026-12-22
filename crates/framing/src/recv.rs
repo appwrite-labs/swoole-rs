@@ -23,9 +23,8 @@ pub trait Effects {
     /// `onPackage` of the buffer's `offset` bytes (the awaited package) from byte
     /// `from`: false fails the receive.
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool;
-    /// `buffer->split` on the EOF, each part to `onPackage`: the bytes handed on, or
-    /// `None` when a part failed.
-    fn split(&mut self, flags: &mut u32) -> Option<usize>;
+    /// `buffer->split` on the EOF, each part to `onPackage`.
+    fn split(&mut self, flags: &mut u32) -> Split;
     /// TLS holds decrypted bytes the kernel no longer reports.
     fn ssl_pending(&mut self, flags: &mut u32) -> bool;
     /// `swoole_pagesize()`.
@@ -43,6 +42,17 @@ pub trait Effects {
     /// budget, which logs a refusal. A refused growth fails the receive, as a package
     /// past `package_max_length` does.
     fn admits(&mut self, size: usize) -> bool;
+}
+
+/// The result of dispatching EOF-delimited packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// The delivered prefix, including a pause at a packet boundary.
+    Delivered(usize),
+    /// The handler closed the read side with a reply still queued.
+    Draining,
+    /// A packet failed or the transport closed.
+    Failed,
 }
 
 /// A length callback's result, including a transport it closed before returning.
@@ -483,16 +493,20 @@ impl<E: Effects> Recv<'_, E> {
 
     fn split_by_eof(&mut self) -> Status {
         let n = if self.length() < self.eof_len() {
-            Some(0)
+            0
         } else {
-            self.effects.split(&mut self.flags)
-        };
-        let Some(n) = n.filter(|_| !self.flag(FLAG_REMOVED) || self.flag(FLAG_PAUSED)) else {
-            return Status::Close;
+            match self.effects.split(&mut self.flags) {
+                Split::Delivered(n) => n,
+                Split::Draining => {
+                    self.clear();
+                    return Status::Ok;
+                }
+                Split::Failed => return Status::Close,
+            }
         };
         if n > 0 && n < self.length() {
             self.op(Op::Reduce, n);
-            if self.flag(FLAG_PAUSED) {
+            if self.flag(FLAG_REMOVED) {
                 self.set_offset(0);
                 return Status::Ok;
             }
@@ -500,6 +514,10 @@ impl<E: Effects> Recv<'_, E> {
             self.set_offset(offset.cast_signed() as i64);
         } else if n > 0 {
             self.clear();
+            // The last callback may have released the client and its protocol.
+            if self.flag(FLAG_REMOVED) {
+                return Status::Ok;
+            }
         }
         // An unfinished packet needs at least one more byte for the delimiter.
         let length = self.length();
@@ -522,7 +540,9 @@ impl<E: Effects> Recv<'_, E> {
 /// length loop: each caller's `mode` is a constant, and the loop shares its caller's frame.
 #[inline(always)]
 pub fn recv<E: Effects>(mode: Mode, head: u32, flags: &mut u32, effects: &mut E) -> Status {
-    if *flags & FLAG_PAUSED != 0 {
+    // A stopped EOF reader must keep its pending skip until it can actually
+    // deliver the buffered tail.
+    if *flags & FLAG_PAUSED != 0 || (mode != Mode::Length && *flags & FLAG_REMOVED != 0) {
         return Status::Ok;
     }
     let mut recv = Recv {
@@ -685,7 +705,7 @@ mod tests {
                 true
             })
         }
-        fn split(&mut self, flags: &mut u32) -> Option<usize> {
+        fn split(&mut self, flags: &mut u32) -> Split {
             self.sync(flags, |n| {
                 let mut end = 0;
                 while let Some(at) = n.storage[end..n.buffer.length]
@@ -696,7 +716,7 @@ mod tests {
                     n.events.push(format!("package:{packet}"));
                     end += at + 2;
                 }
-                Some(end)
+                Split::Delivered(end)
             })
         }
         fn ssl_pending(&mut self, flags: &mut u32) -> bool {

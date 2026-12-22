@@ -397,6 +397,32 @@ fn connect(client: *mut Client, host: &CStr, timeout: f64, flags: c_int) -> c_in
 }
 
 #[test]
+fn buffered_wakeup_respects_another_pause_and_client_release() {
+    use swoole_rs_corebase::reactor::event_api::Deferred;
+
+    let client = client(1, true, false);
+    let this = Handle::raw(client);
+    sock().events = Events::READ | Events::WRITE;
+    let resume = || ResumeBuffered(this.get().identity.clone());
+    let paused = resume();
+    let released = resume();
+    sock().skip_recv = true;
+    assert!(sleep(this));
+    assert!(sock().recv_paused);
+    paused.run();
+    assert!(sock().skip_recv);
+    assert_eq!(taken(), ["event Set 1024"]);
+
+    sock().skip_recv = false;
+    assert!(wakeup(this));
+    assert!(!sock().recv_paused);
+    assert_eq!(taken(), ["event Set 1536"]);
+    free(client);
+    released.run();
+    assert_eq!(taken(), ["event Del 0", "free"]);
+}
+
+#[test]
 fn construction_makes_a_cloexec_socket_nonblocking_when_async() {
     mock(|m| *m = Mock::default());
     log::set_last_error(0);

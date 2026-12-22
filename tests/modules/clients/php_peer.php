@@ -17,7 +17,13 @@ if (($argv[1] ?? '') === 'receive') {
         $received .= $chunk;
     }
     if ($received !== 'ping') { throw new RuntimeException('request bytes differ'); }
-    if (fwrite($socket, 'pong') !== 4) { throw new RuntimeException('peer write failed'); }
+    // One write, then no more bytes or EOF until the client closes.
+    $response = match ($argv[2] ?? '') {
+        'wake-eof' => "a\nb\n",
+        'wake-length' => "\x01a\x01b",
+        default => 'pong',
+    };
+    if (fwrite($socket, $response) !== 4) { throw new RuntimeException('peer write failed'); }
 }
 while (!feof($socket)) {
     $chunk = fread($socket, 1024);

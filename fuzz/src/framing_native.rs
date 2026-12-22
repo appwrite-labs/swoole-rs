@@ -5,7 +5,7 @@
 //! `io.flags`. The hybrid runs the loop over crates/ports' effects instead.
 use std::ffi::c_void;
 use swoole_rs_framing::recv::{
-    self, Buffer, Effects, FLAG_PAUSED, FLAG_REMOVED, Length, Mode, Op, Received, recv,
+    self, Buffer, Effects, FLAG_PAUSED, FLAG_REMOVED, Length, Mode, Op, Received, Split, recv,
 };
 
 const SW_ERR: i32 = -1;
@@ -148,8 +148,9 @@ impl Effects for NativeEffects {
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool {
         self.call(DISPATCH, from, flags).is_some_and(|n| n >= 0)
     }
-    fn split(&mut self, flags: &mut u32) -> Option<usize> {
+    fn split(&mut self, flags: &mut u32) -> Split {
         self.count(SPLIT, 0, flags)
+            .map_or(Split::Failed, Split::Delivered)
     }
     fn ssl_pending(&mut self, flags: &mut u32) -> bool {
         self.call(SSL_PENDING, 0, flags).is_some_and(|n| n > 0)
