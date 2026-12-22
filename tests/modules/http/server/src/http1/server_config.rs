@@ -102,26 +102,17 @@ fn min_connection() {
 /// `TEST(server, worker_num)`.
 fn worker_num() {
     let serv = Server::new(MODE_BASE);
+    let limit = u32::from(swoole_rs_corebase::cpu_num_for_limits()) * SW_MAX_WORKER_NCPU;
 
-    serv.config()
-        .worker_num
-        .set(cpu_num() * SW_MAX_WORKER_NCPU + 99);
-    serv.config()
-        .task_worker_num
-        .set(cpu_num() * SW_MAX_WORKER_NCPU + 99);
+    serv.config().worker_num.set(limit + 99);
+    serv.config().task_worker_num.set(limit + 99);
 
     assert!(serv.add_port(SW_SOCK_TCP, TEST_HOST, 0).is_some());
 
     serv.create();
 
-    assert_eq!(
-        serv.config().worker_num.get(),
-        cpu_num() * SW_MAX_WORKER_NCPU
-    );
-    assert_eq!(
-        serv.config().task_worker_num.get(),
-        cpu_num() * SW_MAX_WORKER_NCPU
-    );
+    assert_eq!(serv.config().worker_num.get(), limit);
+    assert_eq!(serv.config().task_worker_num.get(), limit);
     serv.delete();
 }
 
@@ -147,15 +138,16 @@ fn reactor_num_base() {
 /// `TEST(server, reactor_num_large)`.
 fn reactor_num_large() {
     let serv = Server::new(MODE_PROCESS);
-    serv.config().worker_num.set(cpu_num() * SW_MAX_WORKER_NCPU);
-    serv.config().reactor_num.set(too_many_reactors());
+    let cpus = u32::from(swoole_rs_corebase::cpu_num_for_limits());
+    let limit = cpus * SW_MAX_THREAD_NCPU;
+    serv.config().worker_num.set(cpus * SW_MAX_WORKER_NCPU);
+    serv.config()
+        .reactor_num
+        .set(u16::try_from(limit + 99).unwrap());
     assert!(serv.add_port(SW_SOCK_TCP, TEST_HOST, 0).is_some());
     serv.create();
 
-    assert_eq!(
-        u32::from(serv.config().reactor_num.get()),
-        cpu_num() * SW_MAX_THREAD_NCPU
-    );
+    assert_eq!(u32::from(serv.config().reactor_num.get()), limit);
     serv.delete();
 }
 

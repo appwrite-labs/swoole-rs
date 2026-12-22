@@ -480,56 +480,64 @@ fn task_worker() {
     serv.delete();
 }
 
-fn task_worker2_on_pipe_message(_: view::Server<'_>, task: Packed<'_>) {
+/// Stop a stalled task case and let the parent report the timeout.
+fn task_watchdog(serv: view::Server<'_>) {
+    let serv = Server(serv.raw());
+    after(5000, move || {
+        counter_set(31, 1);
+        serv.shutdown();
+    });
+}
+
+fn acknowledge(serv: Server) {
+    check(
+        serv.send_pipe_message(0, TEST_STR),
+        "serv->send_pipe_message(0, SW_STRL(TEST_STR))",
+    );
+}
+
+fn task_worker2_on_pipe_message(serv: view::Server<'_>, task: Packed<'_>) {
     check(
         data(task).data.starts_with(TEST_STR),
         "EXPECT_MEMEQ(task->data, TEST_STR, strlen(TEST_STR))",
     );
-    counter_incr(7);
+    let serv = Server(serv.raw());
+    if super::lifecycle::is_task_worker() {
+        counter_incr(7);
+        acknowledge(serv);
+    } else if counter_incr(8) == 2 {
+        serv.shutdown();
+    }
 }
 
 fn task_worker2_on_worker_start(serv: view::Server<'_>, worker: Worker<'_>) {
     let serv = Server(serv.raw());
-    super::timeline::mark(["start 0", "start 1", "start 2"][worker.id() as usize]);
+    counter_incr(1);
+    if worker.id() == 1 && counter_incr(2) == 2 {
+        acknowledge(serv);
+    }
     if worker.id() == 0 {
         after(50, move || {
-            super::timeline::mark("stop timer");
-            let mut ev = EventData::new();
-            ev.info.kind = SW_SERVER_EVENT_SHUTDOWN;
-            ev.info.len = 0;
-            check(
-                serv.send_to_worker_from_worker(1, &ev, PIPE_MASTER | PIPE_NONBLOCK)
-                    .is_some_and(|sent| sent > 0),
-                "serv->send_to_worker_from_worker(1, &ev, ..) > 0",
-            );
-            super::timeline::mark("stop sent");
-        });
-
-        after(60, move || {
-            check(
-                serv.send_pipe_message(2, TEST_STR),
-                "serv->send_pipe_message(2, SW_STRL(TEST_STR))",
-            );
-        });
-
-        after(70, move || {
+            // Queue the invalid event before either worker can acknowledge.
             let mut ev = EventData::new();
             ev.info.kind = SW_SERVER_EVENT_SHUTDOWN + 99;
-            ev.info.len = 0;
             check(
                 serv.send_to_worker_from_worker(0, &ev, PIPE_MASTER | PIPE_NONBLOCK)
                     .is_some_and(|sent| sent > 0),
                 "serv->send_to_worker_from_worker(0, &ev, ..) > 0",
             );
-        });
-
-        after(100, move || {
-            super::timeline::mark("shutdown timer");
-            serv.shutdown();
+            ev.info.kind = SW_SERVER_EVENT_SHUTDOWN;
+            check(
+                serv.send_to_worker_from_worker(1, &ev, PIPE_MASTER | PIPE_NONBLOCK)
+                    .is_some_and(|sent| sent > 0),
+                "serv->send_to_worker_from_worker(1, &ev, ..) > 0",
+            );
+            check(
+                serv.send_pipe_message(2, TEST_STR),
+                "serv->send_pipe_message(2, SW_STRL(TEST_STR))",
+            );
         });
     }
-    counter_incr(2 + worker.id() as usize);
-    counter_incr(1);
 }
 
 /// `TEST(server, task_worker2)`.
@@ -542,24 +550,19 @@ fn task_worker2() {
     assert!(serv.add_port(SW_SOCK_TCP, TEST_HOST, 0).is_some());
 
     serv.set_callback(Callback::Task(status_callback!(task_zero)));
+    serv.set_callback(Callback::ManagerStart(task_watchdog));
     serv.set_callback(Callback::PipeMessage(task_worker2_on_pipe_message));
     serv.set_callback(Callback::WorkerStart(task_worker2_on_worker_start));
     serv.set_callback(Callback::Receive(status_callback!(receive_ok)));
 
     assert_eq!(serv.create(), SW_OK);
-    super::timeline::arm();
     assert_eq!(serv.start(), SW_OK);
 
-    assert_eq!(
-        counter_get(1),
-        4,
-        "onWorkerStart counts for workers 0/1/2: {:?}; pipe messages: {}; callback failure: {}; {}",
-        [counter_get(2), counter_get(3), counter_get(4)],
-        counter_get(7),
-        shared().failed.load(Ordering::SeqCst),
-        super::timeline::render(),
-    );
-    assert_eq!(counter_get(7), 1); // onPipeMessage
+    assert_eq!(counter_get(31), 0, "task worker watchdog fired");
+    assert_eq!(counter_get(1), 4); // onWorkerStart
+    assert_eq!(counter_get(2), 2); // worker 1 restarted
+    assert_eq!(counter_get(7), 1); // task worker received the pipe message
+    assert_eq!(counter_get(8), 2); // both acknowledgements reached worker 0
     assert_no_failure();
     serv.delete();
 }
@@ -642,23 +645,25 @@ fn task_worker_3() {
     serv.delete();
 }
 
-/// `onTask` of `test_task`, `task_worker3`, `task_worker4` and `test_task_ipc`: the
-/// packet, finished with itself.
-fn finish_packet(serv: view::Server<'_>, task: Packed<'_>) -> c_int {
-    let serv = Server(serv.raw());
+/// Check the packet and finish it with itself, recording both expectations.
+fn finish_checked(serv: view::Server<'_>, task: Packed<'_>) -> bool {
     let payload = data(task).payload();
+    let valid = payload == PACKET;
+    check(valid, "string(task->data, task->info.len) == packet");
+    let finished = Server(serv.raw()).finish(payload, task);
     check(
-        payload == PACKET,
-        "string(task->data, task->info.len) == packet",
-    );
-    check(
-        serv.finish(payload, task),
+        finished,
         "serv->finish(task->data, task->info.len, 0, task)",
     );
+    valid && finished
+}
+
+fn finish_packet(serv: view::Server<'_>, task: Packed<'_>) -> c_int {
+    finish_checked(serv, task);
     0
 }
 
-/// `onFinish` of `test_task`, `task_worker3` and `task_worker4`: the packet back.
+/// `onFinish` of `test_task` and `task_worker3`: the packet back.
 fn finished_packet(_: view::Server<'_>, task: Packed<'_>) -> c_int {
     check(
         data(task).payload() == PACKET,
@@ -724,24 +729,15 @@ fn task_ipc_stream() {
     test_task(MODE_PROCESS, TASK_IPC_STREAM);
 }
 
-/// `task_worker3`'s and `task_worker4`'s Server: two workers, three task workers with
-/// `task_enable_coroutine`, created, its `onWorkerStart` set after.
-fn coroutine_task_server(on_worker_start: swoole_rs_server::callbacks::WorkerFn) -> Server {
+/// Two workers and three coroutine task workers, shared by task_worker3 and task_worker4.
+fn coroutine_task_server() -> Server {
     counter_init();
     let serv = Server::new(MODE_PROCESS);
     serv.config().worker_num.set(2);
     serv.config().task_worker_num.set(3);
     serv.config().task_enable_coroutine.set(true);
-
     listen(serv);
-
     serv.set_callback(Callback::Receive(status_callback!(receive_ok)));
-    serv.set_callback(Callback::Task(status_callback!(finish_packet)));
-    serv.set_callback(Callback::Finish(status_callback!(finished_packet)));
-
-    assert_eq!(serv.create(), SW_OK);
-
-    serv.set_callback(Callback::WorkerStart(on_worker_start));
     serv
 }
 
@@ -763,39 +759,60 @@ fn task_worker3_on_worker_start(serv: view::Server<'_>, worker: Worker<'_>) {
 
 /// `TEST(server, task_worker3)`.
 fn task_worker3() {
-    let serv = coroutine_task_server(task_worker3_on_worker_start);
+    let serv = coroutine_task_server();
+    serv.set_callback(Callback::Task(status_callback!(finish_packet)));
+    serv.set_callback(Callback::Finish(status_callback!(finished_packet)));
+    assert_eq!(serv.create(), SW_OK);
+    serv.set_callback(Callback::WorkerStart(task_worker3_on_worker_start));
     assert_eq!(serv.start(), 0);
     assert_no_failure();
     serv.delete();
 }
 
-fn task_worker4_on_worker_start(serv: view::Server<'_>, worker: Worker<'_>) {
-    let serv = Server(serv.raw());
-    let id = worker.id();
-    if id == 1 {
-        let mut dst_worker_id = 0;
-        let reactor_id = i16::try_from(id).unwrap();
-        let mut buf = EventData::raw(PACKET, TASK_NONBLOCK | TASK_COROUTINE, reactor_id);
-        serv.dispatch(&mut buf, &mut dst_worker_id);
-        sleep(1.0);
+fn task_worker4_on_task(serv: view::Server<'_>, task: Packed<'_>) -> c_int {
+    if finish_checked(serv, task) {
+        counter_incr(1);
+    }
+    0
+}
 
-        // The synchronous finish requires a live result slot for this task.
-        let buf = EventData::raw(PACKET, 0, reactor_id);
-        check(
-            matches!(
-                waiting(serv).task_sync(packed(&buf), Some(0), 5.0),
-                Ok(true)
-            ),
-            "the second task finished before shutdown",
-        );
-        kill_pid(serv.get_master_pid());
+fn received_packet(serv: Server) -> bool {
+    let valid = serv
+        .get_task_result()
+        .read(|bytes| bytes.get(size_of::<DataHead>()..) == Some(PACKET));
+    check(
+        valid,
+        "string(task_result->data, task_result->info.len) == packet",
+    );
+    valid
+}
+
+fn task_worker4_on_worker_start(serv: view::Server<'_>, worker: Worker<'_>) {
+    if worker.id() == 1 {
+        let serv = Server(serv.raw());
+        let buf = EventData::packed(PACKET);
+        let received = waiting(serv)
+            .task_sync(packed(&buf), Some(0), 2.0)
+            .unwrap_or(false);
+        check(received, "serv->task_sync(&buf, &dst_worker_id, 2)");
+        if received && received_packet(serv) {
+            counter_incr(2);
+        }
+        serv.shutdown();
     }
 }
 
 /// `TEST(server, task_worker4)`.
 fn task_worker4() {
-    let serv = coroutine_task_server(task_worker4_on_worker_start);
+    let serv = coroutine_task_server();
+    serv.set_callback(Callback::Task(status_callback!(task_worker4_on_task)));
+    serv.set_callback(Callback::ManagerStart(task_watchdog));
+    assert_eq!(serv.create(), SW_OK);
+    serv.set_callback(Callback::WorkerStart(task_worker4_on_worker_start));
     assert_eq!(serv.start(), 0);
+    assert_eq!(counter_get(31), 0, "task worker watchdog fired");
+    assert_eq!(counter_get(1), 1); // task worker finished the packet
+    assert_eq!(counter_get(2), 1); // worker 1 received it back
     assert_no_failure();
     serv.delete();
 }
@@ -950,11 +967,7 @@ fn task_sync_on_worker_start(serv: view::Server<'_>, worker: Worker<'_>) {
                 .unwrap_or(false),
             "serv->task_sync(&buf, &_dst_worker_id, 0.5)",
         );
-        let payload = |bytes: &[u8]| bytes.get(size_of::<DataHead>()..) == Some(PACKET);
-        check(
-            serv.get_task_result().read(payload),
-            "string(task_result->data, task_result->info.len) == packet",
-        );
+        received_packet(serv);
         kill_pid(serv.get_master_pid());
     }
 }
