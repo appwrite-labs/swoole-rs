@@ -1,7 +1,7 @@
 <?php
 // Actual async Client close/GC/reentry witnesses. No fixed ports or global files.
 $mode = $argv[1] ?? 'prefix';
-if (!in_array($mode, ['prefix', 'empty', 'nul', 'replace', 'refused', 'bailout'], true)) { throw new RuntimeException('invalid mode'); }
+if (!in_array($mode, ['prefix', 'empty', 'nul', 'replace', 'refused', 'bailout', 'wake-eof', 'wake-length'], true)) { throw new RuntimeException('invalid mode'); }
 function check(bool $condition, string $message): void {
     if (!$condition) { throw new RuntimeException($message); }
 }
@@ -39,7 +39,12 @@ if ($mode === 'refused' || $mode === 'bailout') {
     echo json_encode(['mode' => $mode, 'trace' => $trace, 'collected' => true, 'warnings' => $warnings]), "\n";
     exit;
 }
-$process = proc_open([PHP_BINARY, '-n', __DIR__ . '/php_peer.php', 'receive'],
+$frames = match ($mode) {
+    'wake-eof' => ["a\n", "b\n"],
+    'wake-length' => ["\x01a", "\x01b"],
+    default => [],
+};
+$process = proc_open([PHP_BINARY, '-n', __DIR__ . '/php_peer.php', 'receive', $mode],
     [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
 check(is_resource($process), 'spawn private peer');
 fclose($pipes[0]);
@@ -52,6 +57,11 @@ try {
     $received = '';
     $chunks = [];
     $client = new Swoole\Async\Client(SWOOLE_SOCK_TCP);
+    if ($frames) {
+        check($client->set($mode === 'wake-eof'
+            ? ['open_eof_split' => true, 'package_eof' => "\n"]
+            : ['open_length_check' => true, 'package_length_type' => 'C', 'package_body_offset' => 1]), 'set framing');
+    }
     $weak = WeakReference::create($client);
     $connectName = match ($mode) {
         'empty' => '',
@@ -86,13 +96,22 @@ try {
     }
     check($client->on($connectName, $onConnect), 'connect callback registered');
     check($released === ($mode === 'replace' ? ['released'] : []), 'old callback capture release');
-    $client->on('receive', static function ($connection, string $bytes) use (&$trace, &$received, &$chunks): void {
+    $client->on('receive', static function ($connection, string $bytes) use (&$trace, &$received, &$chunks, $frames): void {
         $chunks[] = $bytes;
         $received .= $bytes;
+        if ($frames && count($chunks) === 1) {
+            check($bytes === $frames[0] && $connection->sleep(), 'sleep on first frame');
+            $trace[] = 'sleep';
+            Swoole\Timer::after(5, static function () use ($connection, &$trace): void {
+                check($connection->wakeup(), 'resume buffered input');
+                $trace[] = 'wake';
+            });
+            return;
+        }
         check(strlen($received) <= 4, 'bounded response');
         if (strlen($received) === 4) {
             $trace[] = 'receive';
-            check($received === 'pong', 'exact response');
+            check($frames ? $chunks === $frames : $received === 'pong', 'exact response');
             check($connection->close(), 'close from receive');
             $trace[] = 'receive-return';
         }
@@ -124,6 +143,7 @@ try {
     $peer = json_decode(trim($peerOutput), true, 512, JSON_THROW_ON_ERROR);
     check($peer['eof'] === true, 'peer observes close EOF');
     $expected = ['connect', 'receive', 'close', 'reenter-false', 'release-owner', 'receive-return'];
+    if ($frames) { array_splice($expected, 1, 0, ['sleep', 'wake']); }
     check($trace === $expected, 'exact callback order: ' . json_encode($trace));
     echo json_encode(['mode' => $mode, 'trace' => $trace, 'client_collected' => true,
         'capture_releases' => $released, 'response' => $received, 'receive_chunks' => $chunks, 'peer' => $peer, 'warnings' => $warnings], JSON_THROW_ON_ERROR), "\n";

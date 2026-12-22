@@ -315,9 +315,13 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
         if !packages.dispatch(r, Package::of(b, start, length)) {
             return false;
         }
-        let (closing, removed, stopped) = r
-            .socket
-            .read(|s| (s.close_deferred(), s.has_left_reactor(), s.reads_stopped()));
+        let (closing, paused_or_removed, stopped) = r.socket.read(|s| {
+            (
+                s.close_deferred(),
+                s.recv_paused || s.has_left_reactor(),
+                s.reads_stopped(),
+            )
+        });
         if closing {
             return false;
         }
@@ -325,7 +329,7 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
             if !r.owner.is_live(r.socket) {
                 return false;
             }
-            if removed || packages.paused() {
+            if paused_or_removed || packages.paused() {
                 let end = start + length;
                 paused_at = Some(end);
                 if end < b.len() {

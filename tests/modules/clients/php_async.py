@@ -26,7 +26,7 @@ def main():
         else:
             if not a.build_manifest:raise ValueError('Selected async Client proof requires --build-manifest')
             report['attestation']=attest(a.build_manifest,identities)
-        outcomes={mode:[] for mode in ['prefix','empty','nul','replace','refused','bailout']}
+        outcomes={mode:[] for mode in ['prefix','empty','nul','replace','refused','bailout','wake-eof','wake-length']}
         for engine,identity in zip(engines,identities):
             for mode in outcomes:
                 result=run_isolated(engine.command(fixture,mode),timeout=35)
