@@ -501,6 +501,10 @@ impl<E: Effects> Recv<'_, E> {
             self.set_offset(offset.cast_signed() as i64);
         } else if n > 0 {
             self.clear();
+            // The last callback may have released the client and its protocol.
+            if self.flag(FLAG_REMOVED) {
+                return Status::Ok;
+            }
         }
         // An unfinished packet needs at least one more byte for the delimiter.
         let length = self.length();

@@ -668,6 +668,37 @@ mod tests {
     }
 
     #[test]
+    fn split_ends_when_the_last_callback_releases_the_client() {
+        struct Release<'a>(&'a std::cell::Cell<Protocol>);
+        impl Packages for Release<'_> {
+            const HEAD: Option<u32> = None;
+            fn dispatch(&self, r: &Recv<'_, impl Source>, packet: Package<'_>) -> bool {
+                let delivered = Callbacks.dispatch(r, packet);
+                r.socket.edit(|s| s.removed = true);
+                self.0.set(Protocol::EMPTY);
+                delivered
+            }
+            fn paused(&self) -> bool {
+                false
+            }
+        }
+        let (mut socket, _peer, _reader, mut protocol, mut buffer) = stream(b"a\n");
+        protocol.package_eof[0] = b'\n';
+        protocol.package_eof_len = 1;
+        protocol.split_by_eof = true;
+        let owner = std::cell::Cell::new(protocol);
+        let socket = Socket::new(&mut socket);
+        let release = Release(&owner);
+        assert_eq!(
+            receive(socket, &owner, &mut buffer, Mode::Eof, release, None),
+            Status::Ok
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\n".to_vec()]));
+        assert_eq!(buffer.len(), 0);
+        buffer.dispose();
+    }
+
+    #[test]
     fn split_stops_when_a_callback_defers_close() {
         fn close(p: *const Protocol, s: Socket<'_>, packet: Package<'_>) -> bool {
             s.edit(SocketFields::defer_close);
