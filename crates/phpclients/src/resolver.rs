@@ -5,7 +5,6 @@
 //! `swr_v1_core_name_resolver_*`), shared with the coroutine socket's lookup; a PHP
 //! resolver's entry names its object, whose reference crates/phpcoroutines keeps.
 use crate::socket::warn;
-pub use native::swoole_name_resolver_php_remove;
 use std::{
     cell::Cell,
     ffi::{CString, c_void},
@@ -84,7 +83,7 @@ mod native {
     /// Remove this thread's first PHP resolver for `resolver`'s object (any, when
     /// `None`) and return the reference kept for it, or none if there was none (or
     /// `resolver` is no object).
-    pub fn swoole_name_resolver_php_remove(resolver: Option<&Value>) -> Option<Owned> {
+    pub(super) fn swoole_name_resolver_php_remove(resolver: Option<&Value>) -> Option<Owned> {
         let object = match resolver.map(Value::object) {
             None => None,
             Some(Some(object)) => Some(object),
@@ -101,6 +100,17 @@ mod native {
 }
 
 pub(crate) use native::swoole_name_resolver_context_reset;
+
+/// Unlink each PHP resolver before releasing its reference. A `FastCGI` worker can
+/// handle another request without ever starting a coroutine scheduler.
+pub extern "C" fn php_swoole_name_resolver_rshutdown() {
+    while let Some(resolver) = native::swoole_name_resolver_php_remove(None) {
+        drop(resolver);
+        if bailout::pending() {
+            break;
+        }
+    }
+}
 
 /// Taken while a PHP resolver callback is using this context.
 struct Held(Cell<Option<NameResolverContext>>);
