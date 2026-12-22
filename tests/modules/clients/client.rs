@@ -563,6 +563,65 @@ fn udp() {
     test_sync_client_dgram("127.0.0.1", get_random_port(), SW_SOCK_UDP);
 }
 
+fn async_udp_spurious_read_does_not_wait() {
+    use swoole_rs_corebase::constants::FdType;
+    use swoole_rs_corebase::reactor::{
+        Event, Events, TimeoutKind, event_api, reactor_upstream::reactor_get_handler,
+    };
+
+    swoole_event_init(SW_EVENTLOOP_WAIT_EXIT).unwrap();
+    let received = Cell::new(0);
+    let cli = Client::new(SW_SOCK_UDP, true).unwrap();
+    assert_eq!(cli.bind(TEST_HOST, 0), SW_OK);
+    cli.on_connect(|_| {});
+    cli.on_receive(|_, _| received.set(received.get() + 1));
+    cli.listen();
+    assert_eq!(cli.connect(TEST_HOST, 9, 1.0, 0), SW_OK);
+
+    // Run the registered read handler with no datagram queued.
+    let socket = cli.client().socket().unwrap();
+    socket.edit(|s| s.set_timeout(0.01, TimeoutKind::READ));
+    swoole_rs_corebase::log::set_last_error(0);
+    let reactor = swoole_rs_ffi::thread_reactor();
+    assert!(!reactor.is_null());
+    // SAFETY: the test owns the thread's reactor until swoole_event_free below.
+    let reactor = unsafe { swoole_rs_corebase::reactor::Running::new(reactor) };
+    let kind = FdType::SW_FD_DGRAM_CLIENT as c_int;
+    let heap = event_api::swoole_event_sockets()
+        .into_iter()
+        .find(|s| s.as_ptr().cast() == cli.socket())
+        .unwrap();
+    let mut event = Event::of(socket.fd(), 0, kind, Some(heap));
+    let handler = reactor_get_handler(reactor, kind, Events::READ).unwrap();
+    assert!(handler(reactor, &mut event));
+    assert_eq!(errno(), libc::EAGAIN);
+    assert_eq!(last_error(), 0);
+    assert_eq!(received.get(), 0);
+    assert_eq!(cli.close(), SW_OK);
+    drop(cli);
+    assert!(swoole_rs_corebase::reactor::swoole_event_free());
+}
+
+fn sync_udp_nonblocking_descriptor_waits_for_timeout() {
+    use swoole_rs_corebase::reactor::{SocketFields, TimeoutKind};
+    use swoole_rs_ffi::ErrorCode;
+
+    let cli = Client::new(SW_SOCK_UDP, false).unwrap();
+    assert_eq!(cli.bind(TEST_HOST, 0), SW_OK);
+    assert_eq!(cli.connect(TEST_HOST, 9, 1.0, 0), SW_OK);
+    let socket = cli.client().socket().unwrap();
+    assert!(socket.edit(SocketFields::set_nonblock).ok);
+    socket.edit(|s| s.set_timeout(0.01, TimeoutKind::READ));
+    swoole_rs_corebase::log::set_last_error(0);
+    assert_eq!(cli.recv(&mut [0; 16], 0), -1);
+    assert_eq!(errno(), libc::EAGAIN);
+    assert_eq!(
+        last_error(),
+        ErrorCode::SW_ERROR_SOCKET_POLL_TIMEOUT as c_int
+    );
+    assert_eq!(cli.close(), SW_OK);
+}
+
 fn udp6() {
     test_sync_client_dgram("::1", get_random_port(), SW_SOCK_UDP6);
 }
@@ -1507,6 +1566,14 @@ pub(super) const CASES: super::Cases = &[
     ("async_unix_connect_refuse", async_unix_connect_refuse),
     ("async_connect_timeout", async_connect_timeout),
     ("async_udp", async_udp),
+    (
+        "async_udp_spurious_read_does_not_wait",
+        async_udp_spurious_read_does_not_wait,
+    ),
+    (
+        "sync_udp_nonblocking_descriptor_waits_for_timeout",
+        sync_udp_nonblocking_descriptor_waits_for_timeout,
+    ),
     ("async_udp_dns", async_udp_dns),
     ("async_udp6", async_udp6),
     ("connect_timeout", connect_timeout),
