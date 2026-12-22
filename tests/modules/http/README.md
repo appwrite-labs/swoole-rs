@@ -342,7 +342,8 @@ crates/ports' `methods::tests::server_protocols` (tests/modules/ports/README.md)
 | `protocols` | crates/ports `methods::tests::server_protocols` | |
 | `sendwait`, `forward_message`, `pause_and_resume`, `max_queued_bytes` | same names (`server_conn.rs`) | the client thread starts before `serv.start()`, as upstream's |
 | `system` | same name | its listening socket takes a port the kernel picks, where upstream's took `get_random_port()` |
-| `no_idle_worker`, `overflow_1` .. `overflow_4`, `max_request_1`, `max_request_2`, `watermark`, `discard_data` | same names | the client thread starts in `onStart`, as upstream's; `no_idle_worker`'s client keeps sending a packet each millisecond after upstream's 1024, until the warning is logged (for up to 10 s), where upstream sleeps 3 s, since the reactor can take the burst in too few reads (arm64 timing, #2834) |
+| `no_idle_worker`, `overflow_1` .. `overflow_4`, `max_request_1`, `max_request_2`, `watermark` | same names | the client thread starts in `onStart`, as upstream's; `no_idle_worker`'s client keeps sending a packet each millisecond after upstream's 1024, until the warning is logged (for up to 10 s), where upstream sleeps 3 s, since the reactor can take the burst in too few reads (arm64 timing, #2834) |
+| `discard_data` | same name | The worker waits up to 1 s after closing for the reactor to retire the session. The client waits up to 5 s for the warning in this master's log before stopping the server (#6171). |
 | `udp_packet` | same name | the server socket `sendto` answers on is `req->info.server_fd`, which `get_server_socket` looks up; the forked client's assertions fail the case |
 | `pipe_message`, `reopen_log` | same names | |
 | `reopen_log2` | same name | `signal_handler_reopen_logger` has no entry of its own in the crates; `master_signal_handler(SIGWINCH)` runs its body |

@@ -920,6 +920,13 @@ fn watermark() {
 /// `discard_data`'s 8 KiB packet.
 static RDATA: OnceLock<Vec<u8>> = OnceLock::new();
 
+// The client runs in the master. Only accept a warning from this server.
+fn discard_log() -> String {
+    format!("{TEST_LOG_FILE}.discard.{}", std::process::id())
+}
+
+const DISCARD_WARNING: &str = "discard_data() (ERRNO 1007)";
+
 /// `discard_data`'s client: 128 packets on one connection, then SIGTERM to the master.
 fn discard_data_client(serv: Server) {
     lock();
@@ -930,7 +937,15 @@ fn discard_data_client(serv: Server) {
         micro_sleep(10);
     }
 
-    sleep(1.0);
+    let file = discard_log();
+    wait_for(
+        "the worker's discard_data warning",
+        Duration::from_secs(1),
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+        || read_text(&file).is_some_and(|log| log.contains(DISCARD_WARNING)),
+        || {},
+    );
 
     kill_pid(serv.get_master_pid());
 }
@@ -939,6 +954,17 @@ fn discard_data_receive(serv: view::Server<'_>, req: &mut RecvData<'_>) -> c_int
     micro_sleep(10000);
     let (session, _) = request(req);
     close(Server(serv.raw()), session);
+    // Closing is asynchronous in process mode. Until the reactor retires the
+    // session, a worker can drain its queue through the trace-only closing
+    // path. Leave queued packets for the stale-session warning under test.
+    wait_for(
+        "the reactor to retire the closed session",
+        Duration::ZERO,
+        Duration::from_millis(1),
+        Duration::from_secs(1),
+        || serv.verified(session).is_none(),
+        || {},
+    );
     SW_OK
 }
 
@@ -950,7 +976,9 @@ fn discard_data() {
     serv.config().discard_timeout_request.set(true);
     serv.config().disable_notify.set(true);
 
-    set_log_file(TEST_LOG_FILE);
+    let file = discard_log();
+    let _ = std::fs::remove_file(&file);
+    set_log_file(&file);
     set_log_warning();
 
     new_lock();
@@ -972,9 +1000,9 @@ fn discard_data() {
 
     join_client();
 
-    let log = read_text(TEST_LOG_FILE).unwrap_or_default();
-    assert!(log.contains("discard_data() (ERRNO 1007)"));
-    let _ = std::fs::remove_file(TEST_LOG_FILE);
+    let log = read_text(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(file);
+    assert!(log.contains(DISCARD_WARNING));
     serv.delete();
 }
 
