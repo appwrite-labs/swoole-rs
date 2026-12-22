@@ -30,7 +30,7 @@ links to its details, and [Badges](#badges) says what each one means.
 
 ## Status
 
-Experimental. Every release is a pre-release. The [v6.3.1 audit](https://github.com/appwrite-labs/swoole-rs/issues/6130) tracks remaining compatibility work.
+Experimental. Every release is a pre-release. The [v6.3.1 audit](https://github.com/appwrite-labs/swoole-rs/issues/6130) records the API changes and test coverage for the current reference.
 
 What is done:
 
