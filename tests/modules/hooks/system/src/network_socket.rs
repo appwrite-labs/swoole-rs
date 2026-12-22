@@ -785,6 +785,10 @@ fn sendfile_sync() {
             let len = u32::try_from(str.len()).unwrap().to_be_bytes();
             cli.send(&len, 0);
             assert_eq!(cli.sendfile_sync(&file, 0, 0), SW_OK);
+            assert_eq!(
+                cli.handle().read(|record| record.total_send_bytes),
+                len.len() + str.len()
+            );
             cli.free();
         },
     );

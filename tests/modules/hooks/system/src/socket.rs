@@ -40,6 +40,8 @@ const SW_TIMEOUT_READ: c_int = 4;
 const SW_TIMEOUT_WRITE: c_int = 8;
 const SW_TIMEOUT_RDWR: c_int = SW_TIMEOUT_READ | SW_TIMEOUT_WRITE;
 const SW_TIMEOUT_ALL: c_int = SW_TIMEOUT_DNS | SW_TIMEOUT_CONNECT | SW_TIMEOUT_RDWR;
+const SW_ERROR_WRONG_OPERATION: c_int = 509;
+const SW_ERROR_SSL_NOT_READY: c_int = 1011;
 const SW_ERROR_PACKAGE_LENGTH_TOO_LARGE: c_int = 1201;
 const SW_ERROR_CO_SOCKET_CLOSE_WAIT: c_int = 10019;
 const SW_STACK_BUFFER_SIZE: usize = 65536;
@@ -1626,7 +1628,9 @@ fn ssl_accept() {
             let retval = sock.bind("127.0.0.1", port);
             assert!(retval);
 
-            sock.enable_ssl_encrypt();
+            assert!(!sock.ssl_handshake());
+            assert_eq!(sock.err_code(), SW_ERROR_SSL_NOT_READY);
+            assert!(sock.enable_ssl_encrypt());
             let tls = sock.tls();
             tls.set_ssl_cert_file(&(get_ssl_dir() + "/server.crt"));
             tls.set_ssl_key_file(&(get_ssl_dir() + "/server.key"));
@@ -1637,7 +1641,11 @@ fn ssl_accept() {
 
             let conn = sock.accept();
             assert!(!conn.ptr.is_null());
+            conn.co().set_err(libc::ETIMEDOUT);
             assert!(conn.ssl_handshake());
+            assert_eq!(conn.err_code(), 0);
+            assert!(!conn.ssl_handshake());
+            assert_eq!(conn.err_code(), SW_ERROR_WRONG_OPERATION);
             conn.send(EOF_PACKET);
             let mut rbuf = [0_u8; 1024];
             let n = conn.recv(&mut rbuf);

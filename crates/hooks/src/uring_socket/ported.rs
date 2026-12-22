@@ -42,6 +42,19 @@ struct Sock {
 }
 
 impl Sock {
+    /// Run the public coroutine socket methods with the same descriptor and
+    /// ring as this fixture's low-level operations.
+    fn on_ring(&self) -> Co {
+        let co = self.ops.socket;
+        self.socket.0.set_test_fd(self.ops.tls.fd);
+        co.with_extra(|extra| extra.uring = Some(&HOST));
+        co.set_timeout(
+            self.ops.tls.read_timeout,
+            swoole_rs_corebase::reactor::TimeoutKind::RDWR,
+        );
+        co
+    }
+
     fn ops(&self) -> UringSocketOps<'_> {
         let tls = self.ops.tls;
         UringSocketOps {
@@ -482,14 +495,30 @@ fn accept() {
 
 #[test]
 fn ssl_accept() {
+    use swoole_rs_error::ErrorCode::{SW_ERROR_SSL_NOT_READY, SW_ERROR_WRONG_OPERATION};
+
     let (sock, addr) = listen();
     let (file, content) = jpg_file("ssl-accept");
     let fsize = content.len();
     run_pair(
         || {
+            let listener = sock.on_ring();
+            assert!(!listener.ssl_handshake());
+            assert_eq!(sock.err_code(), SW_ERROR_SSL_NOT_READY as c_int);
+            assert!(listener.enable_ssl());
+            listener.set_ssl_is_server(true);
+            assert!(listener.ssl_context_create());
+
             let mut conn = sock.accept().expect("accepted");
             conn.enable_ssl(true);
-            assert!(conn.ssl_handshake());
+            let accepted = conn.on_ring();
+            accepted.set_ssl_is_server(true);
+            accepted.share_tls(listener);
+            accepted.set_err(libc::ETIMEDOUT);
+            assert!(accepted.ssl_handshake());
+            assert_eq!(conn.err_code(), 0);
+            assert!(!accepted.ssl_handshake());
+            assert_eq!(conn.err_code(), SW_ERROR_WRONG_OPERATION as c_int);
             assert_eq!(conn.send(EOF_PACKET), EOF_PACKET.len().cast_signed());
             let mut rbuf = [0_u8; 1024];
 

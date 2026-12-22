@@ -863,6 +863,8 @@ pub fn sendfile_sync(
     if corked {
         socket.edit(SocketFields::uncork);
     }
+    // The file offset advances even if a later write times out.
+    socket.edit(|record| record.total_send_bytes += total - request.length());
     rv.is_some()
 }
 
@@ -1360,11 +1362,44 @@ mod tests {
         let socket = Socket::new(&mut left);
         assert!(sendfile_sync(socket, &name, 2, 5));
         assert_eq!(read_all(&right, 5), b"23456");
+        assert_eq!(socket.read(|record| record.total_send_bytes), 5);
         assert!(!sendfile_sync(socket, &name, 20, 0), "offset past the end");
         assert!(!sendfile_sync(socket, c"/nonexistent/x", 0, 0));
+        assert_eq!(socket.read(|record| record.total_send_bytes), 5);
+        assert!(sendfile_sync(socket, &name, 7, 0));
+        assert_eq!(read_all(&right, 3), b"789");
+        assert_eq!(socket.read(|record| record.total_send_bytes), 8);
         std::fs::remove_file(path).unwrap();
         unsafe { libc::close(left.fd) };
         unsafe { libc::close(right.fd) };
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sendfile")]
+    fn sendfile_sync_counts_bytes_written_before_timeout() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (sender, mut receiver) = UnixStream::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let mut record = SocketRecord::with_fd(sender.as_raw_fd(), 0);
+        record.set_kernel_buffer_size(false, true, 4096).unwrap();
+        record.set_timeout(0.05, crate::reactor::TimeoutKind::WRITE);
+        let data = vec![7; 96 * 1024];
+        let (path, name) = temp_file("swoole-sendfile-timeout", &data);
+        let socket = Socket::new(&mut record);
+        assert!(!sendfile_sync(socket, &name, 0, 0));
+        std::fs::remove_file(path).unwrap();
+        sender.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        receiver.read_to_end(&mut received).unwrap();
+        assert!(!received.is_empty() && received.len() < data.len());
+        assert_eq!(received, data[..received.len()]);
+        assert_eq!(
+            socket.read(|record| record.total_send_bytes),
+            received.len()
+        );
     }
 
     #[test]
