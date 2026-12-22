@@ -54,9 +54,8 @@ class PhptGate(unittest.TestCase):
     def test_thread_context_racy_original_runs_without_thread_context(self):
         from corpus.upstream.run import racy, verdict_failed
         case = {'path': 'tests/swoole_coroutine/cancel/throw_exception.phpt'}
-        for path in ['tests/swoole_coroutine/cancel/throw_exception.phpt', 'tests/swoole_coroutine/stats.phpt']:
-            self.assertIsNotNone(racy({'path': path}, {'capabilities': ['thread_context']}))
-            self.assertIsNone(racy({'path': path}, {'capabilities': []}))
+        self.assertIsNotNone(racy(case, {'capabilities': ['thread_context']}))
+        self.assertIsNone(racy(case, {'capabilities': []}))
         self.assertIsNotNone(racy({'path': 'tests/swoole_server/close_max_fd.phpt'}, {'capabilities': []}))
         self.assertIsNotNone(racy({'path': 'tests/swoole_server/getClientInfo_in_callback_of_close_2.phpt'}, {'capabilities': []}))
         self.assertIsNotNone(racy({'path': 'tests/swoole_server/dispatch_mode_9.phpt'}, {'capabilities': []}))
@@ -64,16 +63,21 @@ class PhptGate(unittest.TestCase):
         self.assertIsNotNone(racy({'path': 'tests/swoole_http_server/sendfile_client_reset.phpt'}, {'capabilities': []}))
         self.assertIsNotNone(racy({'path': 'tests/swoole_timer/bug_4794_4.phpt'}, {'capabilities': []}))
         self.assertIsNotNone(racy({'path': 'tests/swoole_http_server_coro/open_frame.phpt'}, {'capabilities': []}))
-        for path in ('tests/swoole_server/enable_reuse_port.phpt', 'tests/swoole_server/dispatch_mode_8.phpt',
-                     'tests/swoole_runtime/file_lock/lock_ex.phpt'):
-            self.assertIsNotNone(racy({'path': path}, {'capabilities': []}))
-        self.assertIsNotNone(racy({'path': 'tests/swoole_runtime/file_lock/async_file.phpt'}, {'capabilities': []}))
+        self.assertIsNotNone(racy({'path': 'tests/swoole_server/enable_reuse_port.phpt'}, {'capabilities': []}))
         self.assertIsNotNone(racy({'path': 'tests/swoole_runtime/file_hook/async_file.phpt'}, {'capabilities': []}))
         enable_ssl = 'tests/swoole_client_async/enableSSL.phpt'
         self.assertIsNotNone(racy({'path': enable_ssl}, {'capabilities': []}))
         self.assertFalse(verdict_failed({'test': enable_ssl, 'status': 'unsupported'}, True))
         self.assertTrue(verdict_failed({'test': enable_ssl, 'status': 'failed'}, True))
         self.assertTrue(verdict_failed({'test': case['path'], 'status': 'failed'}, True))
+
+    def test_synchronized_and_loopback_originals_are_gated(self):
+        from corpus.upstream.run import racy
+        for path in ('swoole_coroutine/stats', 'swoole_runtime/nonblock', 'swoole_runtime/file_lock/async_file',
+                     'swoole_runtime/file_lock/lock_ex', 'swoole_server/dispatch_mode_8',
+                     'swoole_server/discard_timeout_packet'):
+            with self.subTest(path=path):
+                self.assertIsNone(racy({'path': f'tests/{path}.phpt'}, {'capabilities': ['thread_context']}))
 
     def test_junit_times_survive_upstreams_coloured_skip_reasons(self):
         from corpus.upstream.run import junit_times
