@@ -193,7 +193,9 @@ fn on_start(pool: PoolRef<'_>, worker: Worker<'_>) {
     swr_v1_worker_init(worker);
     worker_set_max_request(pool.max_request(), pool.max_request_grace());
     signal_init(serv);
-    worker_start_callback(serv, worker);
+    if !worker_start_callback(serv, worker) {
+        crate::event_worker::native::worker_start_failed();
+    }
 }
 
 /// `Server::worker_signal_init`, none in

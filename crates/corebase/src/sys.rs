@@ -1383,13 +1383,18 @@ pub fn group_id(name: &CStr) -> Option<libc::gid_t> {
 /// The id of the user named `name` (`getpwnam_r(3)`), as [`group_id`].
 #[must_use]
 pub fn user_id(name: &CStr) -> Option<libc::uid_t> {
+    user_ids(name).map(|(uid, _)| uid)
+}
+
+/// Copy the account's user and primary group IDs before the lookup storage expires.
+pub(crate) fn user_ids(name: &CStr) -> Option<(libc::uid_t, libc::gid_t)> {
     let mut entry: libc::passwd = zeroed();
     lookup_id(|strings, found| {
         lent::lend_out(strings, |at, size| {
             lent::getpwnam_r(name.into(), &mut entry, at, size, found)
         })
     })
-    .then_some(entry.pw_uid)
+    .then_some((entry.pw_uid, entry.pw_gid))
 }
 
 /// Runs a `get*nam_r` lookup, doubling the room for the entry's strings while it
@@ -1400,7 +1405,11 @@ fn lookup_id<T>(mut lookup: impl FnMut(&mut [libc::c_char], &mut *mut T) -> c_in
         let mut found = std::ptr::null_mut();
         let status = lookup(&mut strings, &mut found);
         if status != libc::ERANGE || strings.len() >= 1 << 20 {
-            return status == 0 && !found.is_null();
+            if status == 0 && !found.is_null() {
+                return true;
+            }
+            set_errno(if status == 0 { libc::ENOENT } else { status });
+            return false;
         }
         strings.resize(strings.len() * 2, 0);
     }

@@ -315,11 +315,24 @@ pub(crate) fn cleanup_task_result_socket(serv: view::Server<'_>, pid: c_int) {
     }
 }
 
+/// Stop a child during startup without running the parent's exit handlers.
+pub(crate) fn worker_start_failed() -> ! {
+    // The libc call takes only an exit status, never a pointer.
+    unsafe extern "C" {
+        safe fn _exit(status: core::ffi::c_int) -> !;
+    }
+    _exit(libc::EXIT_FAILURE)
+}
+
 /// `Server::worker_start_callback(worker)`.
-pub(crate) fn worker_start_callback(serv: view::Server<'_>, worker: Worker<'_>) {
+#[must_use]
+pub(crate) fn worker_start_callback(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
     let config = serv.config();
-    if swoole_rs_corebase::ossupport::swr_v1_os_is_root_user() {
-        serv.state().set_isolation();
+    if config.mode_ != Mode::Thread
+        && swoole_rs_corebase::ossupport::swr_v1_os_is_root_user()
+        && !serv.state().set_isolation()
+    {
+        return false;
     }
     let me = worker.id();
     for id in (0..all_core_workers(config)).filter(|&id| id != me) {
@@ -344,6 +357,7 @@ pub(crate) fn worker_start_callback(serv: view::Server<'_>, worker: Worker<'_>) 
         }
     }
     call_worker_start_callback(serv, worker);
+    true
 }
 
 /// `Server::call_worker_start_callback(worker)`.
@@ -761,7 +775,9 @@ pub(crate) fn start_event_worker(serv: view::Server<'_>, worker: Worker<'_>) -> 
             count,
         );
     }
-    worker_start_callback(serv, worker);
+    if !worker_start_callback(serv, worker) {
+        worker_start_failed();
+    }
     if swoole_rs_corebase::process::pool::bailout_pending() {
         return false;
     }

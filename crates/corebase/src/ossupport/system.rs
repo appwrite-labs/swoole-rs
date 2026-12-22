@@ -4,15 +4,20 @@
 //! root check, user/group/chroot isolation, parent-death signal, CPU
 //! affinity, native thread id and thread names. Logs name the function as
 //! upstream's `__SW_FUNC__` did.
+use crate::lent::{Count, In, lend_in};
 use crate::log;
 use crate::sys::Text;
 use libc::{c_int, c_long};
 use std::ffi::CStr;
 
-// libc's own declarations, each a call over plain values that reads and writes no
-// caller memory: the caller's ids and session are the kernel's to check.
+// Text lends a terminated string. The group slice and count come from the same loan.
 unsafe extern "C" {
     safe fn geteuid() -> libc::uid_t;
+    safe fn initgroups(user: Text<'_>, gid: libc::gid_t) -> c_int;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    safe fn setgroups<'id>(count: Count<'id>, groups: In<'id, libc::gid_t>) -> c_int;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    safe fn setgroups<'id>(count: Count<'id, c_int>, groups: In<'id, libc::gid_t>) -> c_int;
     safe fn setgid(gid: libc::gid_t) -> c_int;
     safe fn setuid(uid: libc::uid_t) -> c_int;
     #[link_name = "pthread_self"]
@@ -52,73 +57,102 @@ pub fn swr_v1_os_is_root_user() -> bool {
     geteuid() == 0
 }
 
-/// A step of `swoole_set_isolation` that failed.
+/// The first step that stopped worker initialization.
 #[derive(Debug, PartialEq, Eq)]
 enum IsolationStep {
-    GroupLookup,
     UserLookup,
-    Setgid,
-    Setuid,
-    Chdir,
+    GroupLookup,
+    Initgroups(libc::gid_t),
+    Setgroups,
     Chroot,
+    Chdir,
+    Setgid(libc::gid_t),
+    Setuid(libc::uid_t),
 }
 
-/// `swoole_set_isolation`: look up the group and user, switch gid then uid, then
-/// chroot and `chdir("/")`; empty names skip their step. `warn` hears each failed
-/// step as it happens (errno intact).
-fn isolate(group: &CStr, user: &CStr, root: &CStr, mut warn: impl FnMut(IsolationStep)) {
-    let mut gid = None;
-    if !group.is_empty() {
-        gid = crate::sys::group_id(group);
-        if gid.is_none() {
-            warn(IsolationStep::GroupLookup);
+fn isolate(group: &CStr, user: &CStr, root: &CStr) -> Result<(), IsolationStep> {
+    use IsolationStep::{
+        Chdir, Chroot, GroupLookup, Initgroups, Setgid, Setgroups, Setuid, UserLookup,
+    };
+
+    // Resolve the account and supplementary groups before changing the root.
+    let account = if user.is_empty() {
+        None
+    } else {
+        Some(crate::sys::user_ids(user).ok_or(UserLookup)?)
+    };
+    let group_id = if group.is_empty() {
+        account.map(|(_, gid)| gid)
+    } else {
+        Some(crate::sys::group_id(group).ok_or(GroupLookup)?)
+    };
+    if let Some(gid) = group_id {
+        if account.is_some() {
+            if initgroups(user.into(), gid) < 0 {
+                return Err(Initgroups(gid));
+            }
+        } else if lend_in(&[gid], |groups, count| setgroups(count, groups)) < 0 {
+            return Err(Setgroups);
         }
-    }
-    let mut uid = None;
-    if !user.is_empty() {
-        uid = crate::sys::user_id(user);
-        if uid.is_none() {
-            warn(IsolationStep::UserLookup);
-        }
-    }
-    if gid.is_some_and(|gid| setgid(gid) < 0) {
-        warn(IsolationStep::Setgid);
-    }
-    if uid.is_some_and(|uid| setuid(uid) < 0) {
-        warn(IsolationStep::Setuid);
     }
     if !root.is_empty() {
-        if crate::sys::chroot(root).is_ok() {
-            if crate::sys::chdir(c"/").is_err() {
-                warn(IsolationStep::Chdir);
-            }
-        } else {
-            warn(IsolationStep::Chroot);
-        }
+        crate::sys::chroot(root).map_err(|_| Chroot)?;
+        crate::sys::chdir(c"/").map_err(|_| Chdir)?;
     }
+    if let Some(gid) = group_id
+        && setgid(gid) < 0
+    {
+        return Err(Setgid(gid));
+    }
+    if let Some((uid, _)) = account
+        && setuid(uid) < 0
+    {
+        return Err(Setuid(uid));
+    }
+    Ok(())
 }
 
-/// `swoole_set_isolation`: drop to `group` and `user`, then chroot to `root`,
-/// warning at the step that fails.
-pub fn set_isolation(group: &CStr, user: &CStr, root: &CStr) {
+/// `swoole_set_isolation` returns whether the process can start its worker.
+#[must_use]
+pub fn set_isolation(group: &CStr, user: &CStr, root: &CStr) -> bool {
+    let Err(step) = isolate(group, user, root) else {
+        return true;
+    };
+    let error = crate::sys::errno();
     let origin = c"swoole_set_isolation";
-    let (g, u, r) = (
-        group.to_string_lossy(),
-        user.to_string_lossy(),
-        root.to_string_lossy(),
-    );
-    isolate(group, user, root, |step| match step {
-        IsolationStep::GroupLookup => {
-            log::warning(origin, format_args!("get group [{g}] info failed"));
+    let warn = |message: std::fmt::Arguments<'_>| log::sys_warning_errno(error, origin, message);
+    match step {
+        IsolationStep::UserLookup | IsolationStep::GroupLookup => {
+            let (call, name) = if step == IsolationStep::UserLookup {
+                ("getpwnam", user)
+            } else {
+                ("getgrnam", group)
+            };
+            log::error_log(
+                log::LogLevel::SW_LOG_WARNING,
+                error,
+                origin,
+                format_args!(
+                    "{call}('{}') failed: {}",
+                    name.to_string_lossy(),
+                    crate::sys::strerror(error)
+                ),
+            );
         }
-        IsolationStep::UserLookup => {
-            log::warning(origin, format_args!("get user [{u}] info failed"));
-        }
-        IsolationStep::Setgid => log::sys_warning(origin, format_args!("setgid to [{g}] failed")),
-        IsolationStep::Setuid => log::sys_warning(origin, format_args!("setuid to [{u}] failed")),
-        IsolationStep::Chdir => log::sys_warning(origin, format_args!("chdir('/') failed")),
-        IsolationStep::Chroot => log::sys_warning(origin, format_args!("chroot('{r}') failed")),
-    });
+        IsolationStep::Initgroups(gid) => warn(format_args!(
+            "initgroups('{}', {gid}) failed",
+            user.to_string_lossy()
+        )),
+        IsolationStep::Setgroups => warn(format_args!("setgroups() failed")),
+        IsolationStep::Setgid(gid) => warn(format_args!("setgid({gid}) failed")),
+        IsolationStep::Setuid(uid) => warn(format_args!("setuid({uid}) failed")),
+        IsolationStep::Chdir => warn(format_args!(
+            "chdir('/') failed after chroot('{}')",
+            root.to_string_lossy()
+        )),
+        IsolationStep::Chroot => warn(format_args!("chroot('{}') failed", root.to_string_lossy())),
+    }
+    false
 }
 
 /// `swoole_set_process_death_signal`: Linux `PR_SET_PDEATHSIG`, FreeBSD
@@ -276,16 +310,13 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no getgrnam")]
     fn isolation_reports_unknown_names_and_skips_empty_steps() {
-        let mut steps = Vec::new();
-        isolate(c"", c"", c"", |step| steps.push(step));
-        assert!(steps.is_empty(), "nothing to do");
         let missing = c"swr-no-such-name";
-        isolate(missing, missing, c"", |step| steps.push(step));
+        assert_eq!(isolate(c"", c"", c""), Ok(()));
         assert_eq!(
-            steps,
-            [IsolationStep::GroupLookup, IsolationStep::UserLookup],
-            "both lookups fail and nothing is switched"
+            isolate(missing, missing, c""),
+            Err(IsolationStep::UserLookup)
         );
+        assert_eq!(isolate(missing, c"", c""), Err(IsolationStep::GroupLookup));
     }
 
     #[test]
@@ -377,11 +408,15 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri can't spawn a process")]
     fn os_set_isolation() {
         run_alone("os_set_isolation", || {
-            set_isolation(
-                c"not-exists-group",
-                c"not-exists-user",
-                c"/tmp/not-exists-dir",
-            );
+            assert!(set_isolation(c"", c"", c""));
+            let missing =
+                std::ffi::CString::new(format!("swoole-isolation-missing-{}", std::process::id()))
+                    .unwrap();
+            assert!(!set_isolation(&missing, c"", c""));
+            assert!(!set_isolation(c"", &missing, c""));
+            let mut path = *b"/tmp/swr-worker-XXXXXX\0";
+            let file = crate::ossupport::TempFile::create(&mut path).unwrap();
+            assert!(!set_isolation(c"", c"", file.path()));
         });
     }
 

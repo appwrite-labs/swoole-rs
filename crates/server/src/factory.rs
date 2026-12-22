@@ -204,10 +204,9 @@ fn lifecycle_step(serv: crate::view::Server<'_>, step: crate::hybrid::Step) -> b
                 return false;
             };
             if step == Step::WorkerStart(id) {
-                crate::event_worker::native::worker_start_callback(serv, worker);
-            } else {
-                crate::event_worker::native::call_worker_stop_callback(serv, worker);
+                return crate::event_worker::native::worker_start_callback(serv, worker);
             }
+            crate::event_worker::native::call_worker_stop_callback(serv, worker);
         }
         Step::HeartbeatTimer => {
             let config = state.config_ref();
