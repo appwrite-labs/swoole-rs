@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -24,6 +25,42 @@ WARNING: ThreadSanitizer: data race (pid=4242)
 SUMMARY: ThreadSanitizer: data race crates/thread/src/map.rs:41 in swoole_rs::thread::map::set
 ==================
 """
+
+
+class Canary(unittest.TestCase):
+    def test_timeout_fails_and_retains_the_partial_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reports = root / 'reports'
+            (root / 'phpt').mkdir()
+
+            def timeout(command, **kwargs):
+                (reports / 'canary/report.1').write_text('partial report')
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+            with mock.patch.object(subprocess, 'run', side_effect=timeout):
+                self.assertFalse(tsan.check_canary('php', 'canary.so', {}, root, 5))
+            self.assertIn('partial report', (root / 'phpt/reports.txt').read_text())
+
+    def test_only_the_preload_probe_runs_without_the_symbolizer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            self.assertIn('symbolize=0', tsan.sanitized(reports, 'canary')['TSAN_OPTIONS'].split(':'))
+            for run in ('cargo', 'upstream', 'cargo-guard'):
+                self.assertNotIn('symbolize=0', tsan.sanitized(reports, run)['TSAN_OPTIONS'].split(':'))
+
+    def test_requires_a_data_race_in_the_canary_itself(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            self.assertFalse(tsan.canary_reported(reports))
+            log = reports / 'report.1'
+            for text in ('', 'Failed to use external symbolizer', RACE,
+                         RACE + 'WARNING: ThreadSanitizer: deadlock in canary.so'):
+                log.write_text(text)
+                self.assertFalse(tsan.canary_reported(reports))
+            for frame in ('canary.so+0x1234', 'tools/tsan_canary.rs:12'):
+                log.write_text(RACE.replace('cargo.so+0x1234', frame))
+                self.assertTrue(tsan.canary_reported(reports))
 
 
 class Kept(unittest.TestCase):
