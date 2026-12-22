@@ -4,7 +4,8 @@ name: PHP versions
 # by .devcontainer/php.sh, then every PHPT on both in 4 shards. zend-sys binds each
 # version's headers, so a struct layout, inline function or VM change breaks the Cargo
 # build on that version alone. Any test that passes on upstream must pass on the Cargo
-# build. No services: the tests that need one skip on both engines, as do the network ones.
+# build. PHP 8.5 covers Pdo\Pgsql and repeated requests in a single FastCGI process.
+# Other service-dependent and network tests skip on both engines.
 # PHP 8.3 runs here on arm64 alone (GitHub's ubuntu-24.04-arm; gcrunner has no arm64 shape):
 # every other job in CI is x86-64, and a release ships arm64 binaries (#4507).
 # The 8.4-zts entry is a thread-safe PHP 8.4 with --enable-swoole-thread, for tests/swoole_thread/
@@ -57,20 +58,23 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/php
-          key: php-${{ matrix.php }}${{ matrix.zts }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
+          key: php-${{ matrix.php }}${{ matrix.zts }}${{ matrix.php == '8.5' && '-cgi-pgsql' || '' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
       - name: Build PHP
-        run: .devcontainer/php.sh target/php ${{ matrix.zts && '--enable-zts' }}
+        run: >-
+          .devcontainer/php.sh target/php ${{ matrix.zts && '--enable-zts' }}
+          ${{ matrix.php == '8.5' && '--enable-cgi --with-pdo-pgsql' || '' }}
       - name: Fetch crates
         run: cargo fetch --locked
       - name: Build engines
         run: |
-          php="--php-config $PWD/target/php/bin/php-config --php-sockets ${{ matrix.zts && '--configure=--enable-swoole-thread' }}"
-          python3 tools/build_upstream.py $php --phpize $PWD/target/php/bin/phpize | tee upstream.log
-          python3 tools/build_ext.py $php
+          php=(--php-config "$PWD/target/php/bin/php-config" --php-sockets ${{ matrix.zts && '--configure=--enable-swoole-thread' }})
+          if [ "$PHP_SERIES" = 8.5 ]; then php+=(--configure=--enable-swoole-pgsql); fi
+          python3 tools/build_upstream.py "${php[@]}" --phpize "$PWD/target/php/bin/phpize" | tee upstream.log
+          python3 tools/build_ext.py "${php[@]}"
           mkdir -p target/phpt
           cp -L "$(sed -n 's/^\(Built\|Cached\) upstream: //p' upstream.log)" target/phpt/upstream.so
           cp target/ext/swoole.so target/phpt/cargo.so
-          for engine in upstream cargo; do target/php/bin/php -n -d extension=$PWD/target/phpt/$engine.so -r 'echo PHP_VERSION, " ", swoole_version(), "\n";'; done
+          for engine in upstream cargo; do target/php/bin/php -n -d "extension=$PWD/target/phpt/$engine.so" -r 'echo PHP_VERSION, " ", swoole_version(), "\n";'; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           retention-days: ${{ github.ref != 'refs/heads/main' && 1 || 0 }}
@@ -105,25 +109,30 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/php
-          key: php-${{ matrix.php }}${{ matrix.zts }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
+          key: php-${{ matrix.php }}${{ matrix.zts }}${{ matrix.php == '8.5' && '-cgi-pgsql' || '' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.devcontainer/php.sh') }}-${{ github.workspace }}
           fail-on-cache-miss: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: engines-${{ matrix.php }}${{ matrix.zts }}
           path: target/phpt
+      - name: Start PostgreSQL for Pdo\Pgsql
+        if: matrix.php == '8.5'
+        run: |
+          echo '127.0.0.1 pgsql' | sudo tee -a /etc/hosts
+          docker compose -f corpus/upstream/services.yml up -d --wait pgsql
       # Exit 1 means some tests failed, which the gate judges. Re-runs as phpt-gate does,
       # when gate.py --should-recheck says so (too many flagged is a broad breakage, not flakiness).
       - name: Run and gate PHPTs
         run: |
           python3 corpus/upstream/inventory.py ${{ matrix.zts && '--module swoole_thread' || format('--shard {0}/4', matrix.shard) }} --output target/phpt/manifest.json
-          options="--manifest target/phpt/manifest.json --timeout 30 --php $PWD/target/php/bin/php"
+          options=(--manifest target/phpt/manifest.json --timeout 30 --php "$PWD/target/php/bin/php")
           mkdir -p target/phpt/results
           for engine in upstream cargo; do
-            python3 corpus/upstream/run.py $options --engine $engine=target/phpt/$engine.so \
+            python3 corpus/upstream/run.py "${options[@]}" --engine "$engine=target/phpt/$engine.so" \
               --output target/phpt/results/$engine.json || [ $? -eq 1 ]
           done
           if [ "$(python3 corpus/upstream/gate.py target/phpt/results/*.json --should-recheck)" = true ]; then
-            corpus/upstream/recheck.sh target/phpt/results target/phpt target/phpt/recheck $options
+            corpus/upstream/recheck.sh target/phpt/results target/phpt target/phpt/recheck "${options[@]}"
           fi
           set -- target/phpt/results/*.json
           if ls target/phpt/recheck/*.json >/dev/null 2>&1; then set -- "$@" --recheck target/phpt/recheck/*.json; fi
