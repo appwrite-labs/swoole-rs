@@ -803,7 +803,7 @@ fn msgqueue_2() {
     let pid = spawn_exec(|| {
         let pool = new_pool();
         // swoole_set_isolation("", "nobody", "").
-        swoole_rs_corebase::ossupport::set_isolation(c"", c"nobody", c"");
+        _ = swoole_rs_corebase::ossupport::set_isolation(c"", c"nobody", c"");
         assert_eq!(create(pool, 1, key, SW_IPC_MSGQUEUE), SW_ERR);
         assert_eq!(last_error(), EACCES);
     });

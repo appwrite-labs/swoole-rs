@@ -158,7 +158,13 @@ pub(crate) fn main_loop(serv: view::Server<'_>, worker: Worker<'_>) -> bool {
         hybrid().step(serv, Step::EventFree);
         return false;
     }
-    hybrid().step(serv, Step::WorkerStart(id));
+    if !hybrid().step(serv, Step::WorkerStart(id)) {
+        if !serv.is_single_worker() {
+            crate::event_worker::native::worker_start_failed();
+        }
+        hybrid().step(serv, Step::EventFree);
+        return false;
+    }
     if swoole_rs_corebase::process::pool::bailout_pending() {
         return false;
     }
@@ -361,11 +367,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri can't spawn a process")]
+    fn worker_start_failure_exits_the_child() {
+        const CHILD: &str = "SWR_WORKER_START_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let live = LiveServer::new();
+            config(&live).worker_num.set(2);
+            assert!(!live.server().is_single_worker());
+            let record = WorkerRecord::empty();
+            fail(Some(WorkerStart(0)));
+            _ = main_loop(live.server(), Worker::from(&record));
+            panic!("worker startup returned to the child");
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reactor_process::tests::worker_start_failure_exits_the_child",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(libc::EXIT_FAILURE), "{child:?}");
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "Miri has no gethostbyname2_r")]
     fn main_loop_order_and_cleanup() {
         let live = LiveServer::new();
-        // SAFETY: a plain record, for which zero is valid.
-        let record: WorkerRecord = unsafe { core::mem::zeroed() };
+        let record = WorkerRecord::empty();
         let worker = Worker::from(&record);
         calls();
         assert!(main_loop(live.server(), worker));
@@ -405,6 +434,17 @@ mod tests {
         fail(Some(MasterTimer));
         assert!(!main_loop(live.server(), worker));
         assert_eq!(calls()[3..], steps(&[MasterTimer, EventFree]), "no loop");
+        live.reactor().del(*live.port_socket());
+
+        config(&live).worker_num.set(1);
+        assert!(live.server().is_single_worker());
+        fail(Some(WorkerStart(0)));
+        assert!(!main_loop(live.server(), worker));
+        assert_eq!(
+            calls()[3..],
+            steps(&[MasterTimer, WorkerStart(0), EventFree]),
+            "the single worker returns to its caller before entering the loop"
+        );
         live.reactor().del(*live.port_socket());
 
         config(&live).heartbeat_check_interval.set(5);

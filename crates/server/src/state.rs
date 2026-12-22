@@ -404,13 +404,23 @@ impl ServerState {
         true
     }
 
-    /// `swoole_set_isolation(group_, user_, chroot_)`: a worker drops to the
-    /// configured group and user, then chroots.
-    pub(crate) fn set_isolation(&self) {
-        let text = |kind| CString::new(&*self.text(kind)).unwrap_or_default();
-        let root = text(ServerText::Chroot);
-        let (user, group) = (text(ServerText::User), text(ServerText::Group));
-        swoole_rs_corebase::ossupport::set_isolation(&group, &user, &root);
+    /// `swoole_set_isolation(group_, user_, chroot_)` for a process worker.
+    #[must_use]
+    pub(crate) fn set_isolation(&self) -> bool {
+        use swoole_rs_corebase::log::{self, LogLevel::SW_LOG_WARNING};
+        let [Ok(group), Ok(user), Ok(root)] =
+            [ServerText::Group, ServerText::User, ServerText::Chroot]
+                .map(|kind| CString::new(&*self.text(kind)))
+        else {
+            log::error_log(
+                SW_LOG_WARNING,
+                libc::EINVAL,
+                c"swoole_set_isolation",
+                format_args!("isolation settings must not contain null bytes"),
+            );
+            return false;
+        };
+        swoole_rs_corebase::ossupport::set_isolation(&group, &user, &root)
     }
 
     /// Starts a thread of `serv`, whose state this is, running `body`, which owns
@@ -857,6 +867,17 @@ pub(crate) mod tests {
     #[test]
     fn state_round_trips() {
         assert_eq!(TestServer::new().state().next_round(), 0);
+    }
+
+    #[test]
+    fn worker_settings_use_the_full_input() {
+        let state = ServerState::new();
+        assert!(state.set_isolation());
+        for field in [ServerText::Group, ServerText::User, ServerText::Chroot] {
+            state.set_text(field, b"invalid\0value");
+            assert!(!state.set_isolation());
+            state.set_text(field, b"");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::coroutine::state::{self as coroutine, Co, Sched, run};
 use crate::coroutine::thread::{
     Entry, THREAD, swr_v1_thread_context_clean, swr_v1_thread_context_init,
 };
-use crate::coroutine::{Resume, Routine, STACK_MARK, STACK_PROTECT, Scheduler};
+use crate::coroutine::{Resume, Routine, STACK_MARK, Scheduler};
 use crate::timer::Deadline;
 use crate::{
     Switch, built_with, fatal_error,
@@ -36,13 +36,10 @@ const SW_EVENTLOOP_WAIT_EXIT: c_int = 1;
 /// [`build`]'s `SW_CORO_TIME` bit, beside the context's flags.
 const CORO_TIME: u32 = 8;
 
-/// The build's coroutine switches: the context's flags
-/// (`SW_USE_THREAD_CONTEXT`, `SW_CONTEXT_PROTECT_STACK_PAGE`,
-/// `SW_CONTEXT_DETECT_STACK_USAGE`) and [`CORO_TIME`].
+/// The build selects the context backend, usage markers and [`CORO_TIME`].
 fn build() -> u32 {
     [
         (Switch::ThreadContext, THREAD),
-        (Switch::ContextProtectStackPage, STACK_PROTECT),
         (Switch::ContextDetectStackUsage, STACK_MARK),
         (Switch::CoroTime, CORO_TIME),
     ]
@@ -79,7 +76,7 @@ pub fn spawn<F: Fn() + Copy + 'static>(entry: F) -> c_long {
 
 /// [`spawn`] of a made entry: one body for every entry type.
 fn create(entry: Entry) -> c_long {
-    let flags = build() & (THREAD | STACK_PROTECT | STACK_MARK);
+    let flags = build() & (THREAD | STACK_MARK);
     let stack_size = with_scheduler(|s| s.stack_size);
     let native = match Native::new(stack_size, flags, entry) {
         Ok(native) => native,
