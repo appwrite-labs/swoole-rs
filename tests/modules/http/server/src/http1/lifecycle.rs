@@ -158,7 +158,7 @@ fn shutdown(serv: Server) -> bool {
 }
 
 /// `serv->is_task_worker()`.
-fn is_task_worker() -> bool {
+pub(super) fn is_task_worker() -> bool {
     swoole_get_worker_type() == SW_TASK_WORKER
 }
 
