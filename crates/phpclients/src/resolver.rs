@@ -105,9 +105,12 @@ pub(crate) use native::swoole_name_resolver_context_reset;
 /// handle another request without ever starting a coroutine scheduler.
 pub extern "C" fn php_swoole_name_resolver_rshutdown() {
     while let Some(resolver) = native::swoole_name_resolver_php_remove(None) {
-        drop(resolver);
         if bailout::pending() {
-            break;
+            // Keep unlinking this request's entries without running another
+            // PHP destructor after a bailout. Zend reclaims the request heap.
+            resolver.delref();
+        } else {
+            drop(resolver);
         }
     }
 }
