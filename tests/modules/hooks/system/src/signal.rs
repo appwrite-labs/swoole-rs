@@ -21,7 +21,7 @@ use swoole_rs_corebase::process::signal_upstream::{
 };
 
 use super::{SIGUSR1, SIGUSR2, SW_SIGNO_MAX, getpid, kill, last_error, spawn_exec};
-use libc::{SIGIO, SIGTERM};
+use libc::{SIGIO, SIGKILL, SIGSTOP, SIGTERM};
 
 const SW_ERROR_UNREGISTERED_SIGNAL: c_int = 721;
 
@@ -92,6 +92,26 @@ extern "C" fn exit_255(_signo: c_int) {
 extern "C" fn sig_usr1(_signo: c_int) {}
 
 /// Whether `signo` is in this thread's blocked set.
+fn validate_php_signal_numbers() {
+    use swoole_rs_corebase::process::signal::swoole_signal_is_valid as valid;
+
+    let limit = i64::from(SW_SIGNO_MAX);
+    for signo in [
+        -1,
+        0,
+        limit,
+        i64::MIN,
+        i64::MAX,
+        (1_i64 << 32) + i64::from(SIGUSR1),
+        i64::from(SIGKILL),
+        i64::from(SIGSTOP),
+    ] {
+        assert!(!valid(signo));
+    }
+    assert!(valid(i64::from(SIGUSR1)));
+    assert!(valid(limit - 1));
+}
+
 #[cfg(target_os = "linux")]
 fn blocked(signo: c_int) -> c_int {
     const SIG_BLOCK: c_int = 0;
@@ -106,6 +126,8 @@ fn blocked(signo: c_int) -> c_int {
 
 #[cfg(target_os = "linux")]
 fn signalfd() {
+    use swoole_rs_corebase::reactor::event_api::swoole_event_num;
+
     super::os::event_init();
 
     assert_eq!(blocked(SIGUSR1), 0);
@@ -114,10 +136,12 @@ fn signalfd() {
     set(SIGUSR1, Some(sig_usr1));
 
     assert_eq!(blocked(SIGUSR1), 1);
+    assert_eq!(swoole_event_num(), Some(1));
 
     set(SIGUSR1, None);
     clear();
 
+    assert_eq!(swoole_event_num(), Some(0));
     assert_eq!(blocked(SIGUSR1), 0);
 
     super::os::event_wait();
@@ -206,6 +230,24 @@ fn dispatch() {
     clear();
 }
 
+fn dispatch_signal_raised_in_callback() {
+    extern "C" fn send_usr1(_signo: c_int) {
+        // SAFETY: send SIGUSR1 to this process, which has installed its handler.
+        unsafe { kill(getpid(), SIGUSR1) };
+    }
+    TRIGGER_SIGNAL.store(0, Ordering::SeqCst);
+    set_safe(SIGUSR1, Some(record), true);
+    set_safe(SIGUSR2, Some(send_usr1), true);
+    // SAFETY: send SIGUSR2 to this process to schedule the callback.
+    unsafe { kill(getpid(), SIGUSR2) };
+
+    swoole_signal_dispatch();
+    assert_eq!(TRIGGER_SIGNAL.load(Ordering::SeqCst), 0);
+    swoole_signal_dispatch();
+    assert_eq!(TRIGGER_SIGNAL.load(Ordering::SeqCst), SIGUSR1);
+    clear();
+}
+
 extern "C" fn raise_usr2(_signo: c_int) {
     // SAFETY: raise(3); SIGUSR2's handler only records it.
     unsafe { raise(SIGUSR2) };
@@ -220,6 +262,13 @@ fn nested() {
     assert_eq!(TRIGGER_SIGNAL.load(Ordering::SeqCst), SIGUSR2);
 
     clear();
+}
+
+fn unregistered_signal_warning() {
+    assert_eq!(swoole_signal_get_handler(SIGUSR2), 0);
+    swoole_rs_corebase::log::set_last_error(0);
+    callback(SIGUSR2);
+    assert_eq!(last_error(), SW_ERROR_UNREGISTERED_SIGNAL);
 }
 
 fn error() {
@@ -240,6 +289,7 @@ fn error() {
 
 /// `os_signal.<name>`, in upstream's order; `signalfd` is `#ifdef HAVE_SIGNALFD`.
 pub(super) const CASES: super::Cases = &[
+    ("validate_php_signal_numbers", validate_php_signal_numbers),
     #[cfg(target_os = "linux")]
     ("signalfd", signalfd),
     ("block", block),
@@ -247,6 +297,11 @@ pub(super) const CASES: super::Cases = &[
     ("signal_to_str", signal_to_str),
     ("set", set_),
     ("dispatch", dispatch),
+    (
+        "dispatch_signal_raised_in_callback",
+        dispatch_signal_raised_in_callback,
+    ),
     ("nested", nested),
+    ("unregistered_signal_warning", unregistered_signal_warning),
     ("error", error),
 ];
