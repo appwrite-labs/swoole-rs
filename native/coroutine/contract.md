@@ -67,15 +67,18 @@ no native source left.
 
 ## Context stack
 
-`Stack::alloc(size, flags)` (crates/corebase/src/coroutine/stack.rs) allocates a coroutine stack with
-`malloc`, or with `STACK_PROTECT` (`SW_CONTEXT_PROTECT_STACK_PAGE`) as an
-anonymous mapping (plus `MAP_STACK` on OpenBSD) whose lowest page is made
-inaccessible; it returns `None` on failure, which context init reports as upstream does.
+`Stack::alloc(size, flags)` (crates/corebase/src/coroutine/stack.rs) gives a coroutine
+`size` writable bytes above a separate guard page in a private anonymous mapping
+(plus `MAP_STACK` on OpenBSD). Linux uses `MADV_GUARD_INSTALL` where available.
+The portable fallback uses `mprotect(PROT_NONE)` and can consume two VMAs per
+live stack. Allocation or guard installation failure returns `None`.
 `STACK_MARK` (`SW_CONTEXT_DETECT_STACK_USAGE`) writes upstream's magic
 markers before the context is made: at `size - offset + 31` for each doubling
 `offset` from 64 KiB while `offset <= size`; only upstream's trace log read
-them (`get_stack_usage`), which stack.rs's tests keep. The `Stack` owns the
-allocation and frees it, with the same size and flags, when dropped.
+them (`get_stack_usage`), which stack.rs's tests keep. Each thread retains up
+to eight idle mappings of at most 2 MiB each for exact-size reuse. Other
+mappings are released when the stack is dropped. The retained mappings are
+released at thread exit. Markers are reset on every marked allocation.
 
 `crates/corebase/src/coroutine/context.rs` owns the `Context` record that follows
 each coroutine's `swr_v1_coroutine`: init

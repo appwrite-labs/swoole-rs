@@ -1,121 +1,175 @@
-//! Coroutine stacks: allocation (heap, or a mapping with a guard page), the
-//! usage markers and their exponential sampling. context.rs switches onto it.
+//! Coroutine stacks, their lower guard page and the usage markers sampled by context.rs.
 
-use crate::sys;
+use crate::{CellExt, sys};
 use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
+use std::cell::Cell;
 use std::ptr::{self, NonNull};
 
 const START: usize = 64 * 1024;
 const MAGIC: &[u8] = b"swoole_coroutine#5652a7fb2b38be";
-/// `SW_CONTEXT_PROTECT_STACK_PAGE`: map the stack and make its lowest page inaccessible.
+/// Legacy protection flag. Every allocated stack now has a guard.
 pub const STACK_PROTECT: u32 = 1;
-/// `SW_CONTEXT_DETECT_STACK_USAGE`: write the usage markers.
+/// Write the usage markers.
 pub const STACK_MARK: u32 = 2;
+
+// Bound both the number of idle mappings and their total usable space per worker.
+const RETAIN: usize = 8;
+const MAX_REUSABLE: u32 = 2 * 1024 * 1024;
+thread_local! {
+    static IDLE: Cell<Vec<Mapping>> = const { Cell::new(Vec::new()) };
+}
 
 fn offsets() -> impl Iterator<Item = usize> {
     std::iter::successors(Some(START), |offset| offset.checked_mul(2))
 }
 
-/// A coroutine's C stack, which it owns: `size` bytes at `at`, from malloc or (under
-/// [`STACK_PROTECT`]) a mapping whose lowest page is inaccessible, freed when dropped.
-/// A context without a stack of its own (a thread's) holds none: `at` is null. The
-/// fields are private, so a non-null `at` is always what [`Stack::alloc`] made with
-/// this `size` and these `flags`.
-pub struct Stack {
-    at: *mut u8,
+/// The full mapping starts one page below the usable memory. It has one owner,
+/// either a live context or the allocating thread's idle list.
+struct Mapping {
+    start: NonNull<c_void>,
+    page: u32,
     size: u32,
-    /// The context's flags, of which the stack's are [`STACK_PROTECT`] and [`STACK_MARK`].
-    flags: u32,
 }
 
-impl Stack {
-    /// No stack, for a context of `flags`.
-    #[must_use]
-    pub const fn none(flags: u32) -> Self {
-        Self {
-            at: ptr::null_mut(),
-            size: 0,
-            flags,
-        }
-    }
-
-    /// A `size`-byte stack, or none when out of memory.
-    #[must_use]
-    pub fn alloc(size: u32, flags: u32) -> Option<Self> {
-        let bytes = size as usize;
-        let stack = if flags & STACK_PROTECT == 0 {
-            sys::malloc(bytes)
-        } else {
-            // Upstream adds MAP_STACK only on OpenBSD, where it is required.
-            sys::map_anonymous(bytes, false, true)
-        };
-        if stack.is_null() {
+impl Mapping {
+    fn new(size: u32) -> Option<Self> {
+        let page = u32::try_from(sys::sysconf(libc::_SC_PAGESIZE)).ok()?;
+        if page == 0 || size == 0 {
             return None;
         }
-        if flags & STACK_MARK != 0 {
-            // SAFETY: `stack` is a fresh `bytes`-byte writable allocation, borrowed only here.
-            mark(unsafe { std::slice::from_raw_parts_mut(stack.cast::<MaybeUninit<u8>>(), bytes) });
+        let total = (size as usize).checked_add(page as usize)?;
+        if total > isize::MAX as usize {
+            return None;
         }
-        if flags & STACK_PROTECT != 0 {
-            /// The mapping just made, which nothing references: only this block makes one.
-            #[repr(transparent)]
-            struct Fresh(*mut c_void);
-            /// `PROT_NONE`, the one protection given.
-            #[repr(transparent)]
-            struct NoAccess(c_int);
-            unsafe extern "C" {
-                /// Makes the first `len` bytes of a fresh mapping, rounded up to its
-                /// pages, inaccessible: memory nothing references, within the mapping
-                /// when `len` is at most its size.
-                safe fn mprotect(at: Fresh, len: usize, protection: NoAccess) -> c_int;
-            }
-            let page = usize::try_from(sys::sysconf(libc::_SC_PAGESIZE)).unwrap_or(4096);
-            mprotect(Fresh(stack), page.min(bytes), NoAccess(libc::PROT_NONE));
-        }
-        Some(Self {
-            at: stack.cast(),
-            size,
-            flags,
-        })
+        let start = NonNull::new(sys::map_anonymous(total, false, true))?;
+        let mapping = Self { start, page, size };
+        mapping.protect().then_some(mapping)
     }
 
-    /// The stack's lowest address; null without one.
+    fn protect(&self) -> bool {
+        /// Constructed here for the unused first page of this fresh mapping only.
+        #[repr(transparent)]
+        struct Fresh(*mut c_void);
+        #[repr(transparent)]
+        struct Protection(c_int);
+        unsafe extern "C" {
+            safe fn mprotect(at: Fresh, len: usize, protection: Protection) -> c_int;
+            #[cfg(target_os = "linux")]
+            safe fn madvise(at: Fresh, len: usize, advice: Protection) -> c_int;
+        }
+        let page = self.page as usize;
+        #[cfg(target_os = "linux")]
+        {
+            // Linux 6.13 added lightweight guards. They do not split the VMA,
+            // keeping the map count low even for many suspended coroutines.
+            const MADV_GUARD_INSTALL: c_int = 102;
+            if madvise(
+                Fresh(self.start.as_ptr()),
+                page,
+                Protection(MADV_GUARD_INSTALL),
+            ) == 0
+            {
+                return true;
+            }
+        }
+        mprotect(
+            Fresh(self.start.as_ptr()),
+            page,
+            Protection(libc::PROT_NONE),
+        ) == 0
+    }
+
+    const fn base(&self) -> *mut u8 {
+        self.start
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(self.page as usize)
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        /// The complete mapping, including the guard. Only its owner unmaps it.
+        #[repr(transparent)]
+        struct Released(*mut c_void);
+        unsafe extern "C" {
+            safe fn munmap(mapping: Released, len: usize) -> c_int;
+        }
+        munmap(
+            Released(self.start.as_ptr()),
+            self.page as usize + self.size as usize,
+        );
+    }
+}
+
+/// A coroutine's usable C stack. Thread contexts have no separate mapping.
+pub struct Stack(Option<Mapping>);
+
+impl Stack {
+    #[must_use]
+    pub const fn none(_flags: u32) -> Self {
+        Self(None)
+    }
+
+    /// Return exactly the requested usable size, or none if allocation or protection failed.
+    #[must_use]
+    pub fn alloc(size: u32, flags: u32) -> Option<Self> {
+        let reused = IDLE
+            .try_with(|idle| {
+                idle.with_taken(|pool| {
+                    let index = pool.iter().rposition(|m| m.size == size)?;
+                    Some(pool.swap_remove(index))
+                })
+            })
+            .ok()
+            .flatten();
+        let mapping = reused.or_else(|| Mapping::new(size))?;
+        if flags & STACK_MARK != 0 {
+            // SAFETY: the owned writable range starts after the guard and has exactly size bytes.
+            mark(unsafe {
+                std::slice::from_raw_parts_mut(
+                    mapping.base().cast::<MaybeUninit<u8>>(),
+                    size as usize,
+                )
+            });
+        }
+        Some(Self(Some(mapping)))
+    }
+
+    /// The lowest writable address, or null without a stack.
     #[must_use]
     pub const fn base(&self) -> *mut u8 {
-        self.at
+        match &self.0 {
+            Some(mapping) => mapping.base(),
+            None => ptr::null_mut(),
+        }
     }
 
-    /// Its size in bytes; 0 without one.
     #[must_use]
     pub const fn size(&self) -> usize {
-        self.size as usize
+        match &self.0 {
+            Some(mapping) => mapping.size as usize,
+            None => 0,
+        }
     }
 }
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        /// The allocation a dropped stack held, as [`Stack::alloc`] made it: only this
-        /// drop makes one, once per stack.
-        #[repr(transparent)]
-        struct Released(*mut c_void);
-        #[expect(
-            suspicious_runtime_symbol_definitions,
-            reason = "`free`'s C signature; declared safe because it takes only a \
-                      `Released`, the one malloc'd block a stack owned"
-        )]
-        unsafe extern "C" {
-            safe fn free(block: Released);
-            /// Unmaps a stack's mapping, given the size it was made with.
-            safe fn munmap(mapping: Released, len: usize) -> c_int;
-        }
-        let Some(stack) = NonNull::new(self.at) else {
+        let Some(mapping) = self.0.take() else {
             return;
         };
-        if self.flags & STACK_PROTECT == 0 {
-            free(Released(stack.as_ptr().cast()));
-        } else {
-            munmap(Released(stack.as_ptr().cast()), self.size());
+        if mapping.size <= MAX_REUSABLE {
+            // TLS may already be gone at thread exit. In that case, or if the
+            // list is full, dropping the mapping releases it immediately.
+            _ = IDLE.try_with(|idle| {
+                idle.with_taken(|pool| {
+                    if pool.len() < RETAIN && pool.try_reserve(1).is_ok() {
+                        pool.push(mapping);
+                    }
+                });
+            });
         }
     }
 }
@@ -155,19 +209,41 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri has no PROT_NONE guard pages")]
     fn allocated_stacks_are_marked_and_usable() {
         let size = 4 * START;
+        let mut previous = ptr::null_mut::<u8>();
+        let page = usize::try_from(sys::sysconf(libc::_SC_PAGESIZE)).unwrap();
         for flags in [0, STACK_MARK, STACK_PROTECT | STACK_MARK] {
             let owned = Stack::alloc(u32::try_from(size).unwrap(), flags).unwrap();
             let stack = owned.base();
             assert!(!stack.is_null());
-            // SAFETY: a live `size`-byte stack; its top page is writable either way.
+            assert_eq!(owned.size(), size);
+            let mapping = owned.0.as_ref().unwrap();
+            assert_eq!(mapping.start.as_ptr().addr() + page, stack.addr());
+            if !previous.is_null() {
+                assert_eq!(stack, previous);
+            }
+            previous = stack;
+            // SAFETY: both ends belong to the live stack, above the guard.
             unsafe {
+                stack.write(1);
                 stack.add(size - 1).write(1);
                 if flags & STACK_MARK != 0 {
                     assert_eq!(usage(stack, size), START);
+                    stack.add(size - START + MAGIC.len()).write(0);
                 }
             }
             drop(owned);
         }
+        assert!(Stack::alloc(0, 0).is_none());
+        let stacks: Vec<_> = (0..RETAIN * 2)
+            .map(|_| Stack::alloc(MAX_REUSABLE, 0).unwrap())
+            .collect();
+        drop(stacks);
+        drop(Stack::alloc(MAX_REUSABLE * 2, 0).unwrap());
+        IDLE.with(|idle| {
+            let pool = idle.take();
+            assert_eq!(pool.len(), RETAIN);
+            assert!(pool.iter().all(|m| m.size <= MAX_REUSABLE));
+        });
     }
 
     #[test]
