@@ -225,7 +225,7 @@ unprivileged raw socket).
 | `recvfrom_sync` | `socket.recvfrom_sync` |
 | `send_async_1` | `socket.send_async_1` |
 | `send_async_2` | `socket.send_async_2` |
-| `sendfile_sync` | `socket.sendfile_sync` |
+| `sendfile_sync` | `socket.sendfile_sync` checks the length prefix and file payload in the sender's byte total. |
 | `sendfile` | `socket.sendfile` |
 | `peek` | `socket.peek` |
 | `sendto_sync` | `socket.sendto_sync` |
@@ -252,9 +252,8 @@ is deleted). Its TESTs are Rust tests over the DNS cache's `Lru` in
 is `ssl_close_notify` in `crates/hooks/src/uring_tls.rs`, with the same exchange and
 assertions over the ring's TLS transport; both sessions use an anonymous TLS 1.2 cipher
 in place of the pin's `tests/include/ssl_certs`, which the crate's tests cannot read.
-The file's other 13 TESTs are not yet ported (#3045).
 
-Its other TESTs are `crates/hooks/src/uring_socket/ported.rs`, one test per TEST with the
+The tests below are in `crates/hooks/src/uring_socket/ported.rs`, one test per TEST with the
 same inputs and expected values, run by `cargo test --all-features` beside `uring::ported`
 and over the same test host. Each `UringSocket` is a `UringSocketOps` over a test socket,
 and its errCode is the last error it set. The second coroutine is a thread with its own ring.
@@ -270,7 +269,7 @@ send the upstream request and check the response length and redirect location.
 | `uring_socket.connect` | `connect` against the loopback redirect server |
 | `uring_socket.ssl_connect` | `ssl_connect` stays opt-in. It verifies www.gov.cn against the system trust roots and checks the live page. The local TLS fixture cannot authenticate that hostname. |
 | `uring_socket.accept` | `accept` |
-| `uring_socket.ssl_accept` | `ssl_accept`: the server's certificate, key, dhparams and curve are the anonymous cipher |
+| `uring_socket.ssl_accept` | `ssl_accept` and `coroutine_socket.ssl_accept` both check the error codes before enabling TLS, after success and on a repeated handshake. The ring fixture uses the anonymous cipher described above. |
 | `uring_socket.length_3` | `coroutine_socket.length_3` (`hooks-system-rust`): `recv_packet`'s length check is the same code over the ring's recv, and only a full coroutine runtime with the ring links it |
 | `uring_socket.sendmsg_and_recvmsg` | `sendmsg_and_recvmsg` |
 | `uring_socket.sendto_recvfrom_udp` | `sendto_recvfrom_udp` (`SW_SOCK_UDP`) and `sendto_recvfrom_udp6` (`SW_SOCK_UDP6`) over IPv4 and IPv6 loopback |
