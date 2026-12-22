@@ -540,7 +540,6 @@ trait Submitter {
     fn event_running(&mut self) -> bool;
     fn sq_used(&mut self) -> usize;
     fn submit(&mut self) -> io::Result<()>;
-    fn sleep(&mut self);
     fn failed(&mut self);
 }
 
@@ -568,10 +567,6 @@ impl Submitter for &Uring {
             .unwrap_or(Ok(()))
     }
 
-    fn sleep(&mut self) {
-        _ = os::usleep(10_000);
-    }
-
     fn failed(&mut self) {
         (self.host.submit_failed)();
     }
@@ -587,9 +582,8 @@ fn submit(ring: &mut impl Submitter, immediately: bool) {
             return;
         };
         match error.raw_os_error() {
-            // Retried on the next submit.
-            Some(libc::EAGAIN) => return,
-            Some(libc::EBUSY) => ring.sleep(),
+            // A busy ring may need completions drained before the next submit.
+            Some(libc::EAGAIN | libc::EBUSY) => return,
             Some(libc::EINTR) => {}
             _ => {
                 ring.failed();
@@ -1264,7 +1258,11 @@ pub(crate) mod testing {
 
     /// An engine as `SwooleG.iouring_*` configures it, for `test`.
     pub(crate) fn with_config(config: Config, test: impl FnOnce()) {
-        let opened = open(config, &HOST);
+        with_host(config, &HOST, test);
+    }
+
+    pub(super) fn with_host(config: Config, host: &'static Host, test: impl FnOnce()) {
+        let opened = open(config, host);
         assert_eq!(opened.status, Ok(()), "io_uring is available");
         ENGINE.set(opened.uring);
         test();
@@ -1302,9 +1300,6 @@ mod tests {
                 Ok(())
             }
         }
-        fn sleep(&mut self) {
-            self.trace.push("usleep:10000".into());
-        }
         fn failed(&mut self) {
             self.trace.push("submit:error".into());
         }
@@ -1319,6 +1314,101 @@ mod tests {
         };
         submit(&mut ring, immediately);
         ring.trace
+    }
+
+    // The hooks unit-test binary does not link native/corebase/switches.cc.
+    // Supply its one u64 for these tests, selecting stack contexts.
+    #[unsafe(export_name = "swr_cpp_switches")]
+    static TEST_SWITCHES: u64 = 0;
+
+    // Keep close(-1) on its own coroutine stack until the reactor reaps it.
+    // This host batches like a running reactor over the test thread's real ring.
+    static BATCH: Host = Host {
+        current: crate::iouring::HOST.current,
+        suspend: crate::iouring::HOST.suspend,
+        resume: Waker::wake,
+        event_running: || true,
+        ..testing::HOST
+    };
+
+    thread_local! {
+        static COMPLETIONS: Cell<Vec<(usize, Option<c_int>, c_int)>> = const { Cell::new(Vec::new()) };
+    }
+
+    fn enqueue_close(index: usize) {
+        let id = swoole_rs_corebase::coroutine::spawn(move || {
+            let result = close_fd(&BATCH, -1);
+            let error = errno();
+            let code = result.err().and_then(|e| e.raw_os_error());
+            COMPLETIONS.with(|done| done.with_taken(|v| v.push((index, code, error))));
+        });
+        assert!(id > 0);
+    }
+
+    fn check_batch(count: usize, enqueue: impl FnOnce(&Uring)) {
+        let config = Config {
+            entries: 64,
+            ..Config::default()
+        };
+        testing::with_host(config, &BATCH, || {
+            let engine = (BATCH.instance)().unwrap();
+            enqueue(&engine);
+            assert!(
+                COMPLETIONS.take().is_empty(),
+                "all requests must be queued before resuming"
+            );
+            assert_eq!(engine.task_num() as usize, count);
+
+            let started = std::time::Instant::now();
+            let mut fds = [libc::pollfd {
+                fd: engine.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            while engine.task_num() > 0 {
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "reactor stopped making progress"
+                );
+                engine.submit_queued();
+                if let Err(error) = os::poll(&mut fds, 1) {
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                }
+                wakeup(&engine);
+            }
+            let mut seen = vec![0; count];
+            for (index, result, error) in COMPLETIONS.take() {
+                assert_eq!(result, Some(libc::EBADF));
+                assert_eq!(error, libc::EBADF);
+                seen[index] += 1;
+            }
+            assert_eq!(seen, vec![1; count]);
+            assert_eq!(engine.waiting_num(), 0);
+        });
+    }
+
+    #[test]
+    fn submit_completion_backpressure() {
+        check_batch(512, |_| {
+            for i in 0..512 {
+                enqueue_close(i);
+            }
+        });
+    }
+
+    #[test]
+    fn submit_busy_returns_to_reactor() {
+        check_batch(2, |engine| {
+            enqueue_close(0);
+            let queued = engine.sq().0;
+            assert_eq!(queued, 1);
+            // Inject EBUSY at the submit boundary for the single-entry batch.
+            // A retry on this turn would exhaust the recorder's one result.
+            assert_eq!(submitted(true, queued, &[-libc::EBUSY], true), ["submit"]);
+            assert_eq!(engine.sq().0, 1);
+            enqueue_close(1);
+            assert_eq!(engine.sq().0, 2);
+        });
     }
 
     // The hooks ordered gate's io_uring submit scenarios, against upstream's order.
@@ -1347,8 +1437,8 @@ mod tests {
         );
         assert_eq!(
             submitted(true, 16, &[busy, 1], true),
-            ["submit", "usleep:10000", "submit"],
-            "EBUSY sleeps"
+            ["submit"],
+            "EBUSY leaves the request for the next reactor turn"
         );
         assert_eq!(
             submitted(true, 16, &[intr, 1], true),
@@ -1361,14 +1451,19 @@ mod tests {
             "other errors log"
         );
         assert_eq!(
-            submitted(true, 16, &[busy, intr, again], true),
-            ["submit", "usleep:10000", "submit", "submit"],
+            submitted(true, 16, &[intr, intr, again], true),
+            ["submit", "submit", "submit"],
             "retries end at EAGAIN"
         );
         assert_eq!(
-            submitted(true, 16, &[busy, intr, 2], true),
-            ["submit", "usleep:10000", "submit", "submit"],
+            submitted(true, 16, &[intr, intr, 2], true),
+            ["submit", "submit", "submit"],
             "retries end at success"
+        );
+        assert_eq!(
+            submitted(true, 16, &[intr, busy, 2], false),
+            ["running", "sq:used", "submit", "submit"],
+            "even a full batch yields after EINTR then EBUSY"
         );
         assert_eq!(submitted(true, 16, &[0], true), ["submit"], "immediately");
     }

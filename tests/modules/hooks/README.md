@@ -314,6 +314,8 @@ may run after it.
 | Upstream TEST | Rust test (`uring::ported::`) or reason |
 | --- | --- |
 | `iouring.create` | `create` |
+| `iouring.submit_completion_backpressure` | `uring::tests::submit_completion_backpressure` queues 512 coroutine closes on a 64-entry ring and checks every completion. |
+| `iouring.submit_busy_returns_to_reactor` | `uring::tests::submit_busy_returns_to_reactor` supplies EBUSY at the Rust submit boundary for the one-entry batch, then checks both closes on the real ring. |
 | `iouring.list_all_opcode` | none: `list_all_opcode` is not in the build (only core-tests called it) |
 | `iouring.open_and_close` | `open_and_close` |
 | `iouring.mkdir_and_rmdir` | `mkdir_and_rmdir` |
