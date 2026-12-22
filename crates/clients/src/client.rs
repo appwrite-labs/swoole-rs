@@ -204,6 +204,8 @@ pub struct Client {
     /// Set once, by the first `inet_addr`; read by taking it out and putting it back.
     server_host: Cell<Option<CString>>,
     server_port: Cell<c_int>,
+    /// The dispatched request. `WaitDns` is already set before dispatch.
+    dns_request: Cell<Option<Lookup>>,
     /// The id of the pending connect timer.
     timer: Cell<Option<swoole_rs_corebase::timer::Held>>,
     high_watermark: Cell<u32>,
@@ -782,6 +784,7 @@ fn create_with(kind: c_int, is_async: bool, socket_ops: &'static SocketOps) -> O
         sock_flags: Cell::new(0),
         server_host: Cell::new(None),
         server_port: Cell::new(0),
+        dns_request: Cell::new(None),
         timer: Cell::new(None),
         high_watermark: Cell::new(0),
         low_watermark: Cell::new(0),
@@ -849,10 +852,6 @@ impl Drop for Owner {
         this.get().edit_record(|r| r.protocol = Protocol::EMPTY);
         // A pending connect timer would fire on a freed client.
         this.timer_clear();
-        if this.flag(Flag::WaitDns) {
-            // A lookup still in the pool finds no client when it completes.
-            with_awaiting(|awaiting| awaiting.retain(|&(_, waiting)| waiting.0 != client));
-        }
         let is_async = this.flag(Flag::Async);
         if is_async {
             // A cleared object tells a close in progress that the client is gone.
@@ -986,6 +985,11 @@ pub fn close(this: Handle<'_>) -> bool {
     }
     this.set(Flag::Closed, true);
     let saved = this.socket();
+    if let Some(lookup) = this.get().dns_request.get() {
+        // A worker can finish after close. Detach before any client callbacks.
+        _ = awaiting(lookup);
+        this.set(Flag::WaitDns, false);
+    }
     if this.flag(Flag::OpenSsl)
         && this.get().tls.get().is_some()
         && !saved.read(|socket| socket.ssl().is_null())
@@ -1240,6 +1244,14 @@ fn inet_addr(this: Handle<'_>, host: &CStr, port: c_int) -> bool {
 /// completing in [`resolved`].
 /// Whether the pool took the lookup.
 fn dns_lookup(this: Handle<'_>) -> bool {
+    if this.flag(Flag::Closed) {
+        log::set_last_error(libc::EBADF);
+        return false;
+    }
+    if this.get().dns_request.get().is_some() {
+        log::set_last_error(libc::EALREADY);
+        return false;
+    }
     // The request copies the host's bytes, so nothing points into it once it is back.
     let request = this.get().server_host.with_taken(|host| {
         let name = host.as_deref().map_or(&b""[..], CStr::to_bytes);
@@ -1247,7 +1259,7 @@ fn dns_lookup(this: Handle<'_>) -> bool {
     });
     let id = LAST_LOOKUP.get() + 1;
     LAST_LOOKUP.set(id);
-    // The entry outlives this call; `free` drops it with the client.
+    // The entry lives until completion, dispatch failure or client close.
     #[cfg_attr(
         protocol_buffer_lint,
         expect(
@@ -1257,6 +1269,7 @@ fn dns_lookup(this: Handle<'_>) -> bool {
     )]
     with_awaiting(|awaiting| awaiting.push((id, Handle::raw(this.0))));
     let lookup = Lookup(id);
+    this.get().dns_request.set(Some(lookup));
     // The pool's copy holds its own reference to the request.
     let dispatched = (this.get().socket_ops.dispatch_dns)(lookup, &request);
     if !dispatched {
@@ -1290,7 +1303,7 @@ thread_local! {
     /// The last lookup's id on this thread.
     static LAST_LOOKUP: Cell<usize> = const { Cell::new(0) };
     /// The clients awaiting a lookup on this thread, each with its lookup's id;
-    /// freeing a client drops its entry.
+    /// closing a client drops its entry.
     static AWAITING: Cell<Vec<(usize, Handle<'static>)>> = const { Cell::new(Vec::new()) };
 }
 
@@ -1299,16 +1312,18 @@ fn with_awaiting<R>(f: impl FnOnce(&mut Vec<(usize, Handle<'static>)>) -> R) -> 
     AWAITING.with(|slot| slot.with_taken(f))
 }
 
-/// The client awaiting `lookup`, now no longer: none once it was freed.
+/// Detach the lookup and return its client, if still open.
 fn awaiting(lookup: Lookup) -> Option<Handle<'static>> {
     with_awaiting(|awaiting| {
         let at = awaiting.iter().position(|&(id, _)| id == lookup.0)?;
-        Some(awaiting.swap_remove(at).1)
+        let this = awaiting.swap_remove(at).1;
+        this.get().dns_request.set(None);
+        Some(this)
     })
 }
 
 /// Completes a client's DNS lookup on its reactor thread, while the pool still
-/// owns the request. A client freed meanwhile is not reached.
+/// owns the request. A client closed meanwhile is not reached.
 fn resolve_completed(lookup: Lookup, request: &ResolverRequest, error: c_int) {
     let Some(this) = awaiting(lookup) else {
         return;

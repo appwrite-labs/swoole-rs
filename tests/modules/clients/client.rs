@@ -600,6 +600,123 @@ fn test_async_client_tcp(host: &str, port: c_int, kind: c_int) {
     stop(pid);
 }
 
+fn dns_client(kind: c_int, callbacks: &Cell<usize>) -> Box<Client<'_>> {
+    let cli = Client::new(kind, true).unwrap();
+    let called = move || callbacks.set(callbacks.get() + 1);
+    cli.on_connect(move |client| {
+        called();
+        client.close();
+    });
+    cli.on_error(move |_| called());
+    cli.on_close(move |_| called());
+    cli.on_receive(move |_, _| called());
+    cli.listen();
+    cli
+}
+
+fn test_async_client_dns_detach(kind: c_int, destroy: bool, completed: bool) {
+    use super::os;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    use swoole_rs_corebase as core;
+
+    static HOLD: Mutex<()> = Mutex::new(());
+    static SIGNAL: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+    extern "C" fn signal(_: &mut os::AsyncEvent) {
+        if let Some(sender) = SIGNAL.lock().unwrap().as_ref() {
+            _ = sender.send(());
+        }
+    }
+
+    extern "C" fn wait_for_release(event: &mut os::AsyncEvent) {
+        signal(event);
+        drop(HOLD.lock());
+    }
+
+    let core_workers = core::swr_v1_core_aio_core_worker_num();
+    let max_workers = core::swr_v1_core_aio_worker_num();
+    core::swr_v1_core_set_aio_core_worker_num(1);
+    core::swr_v1_core_set_aio_worker_num(1);
+    swoole_event_init(SW_EVENTLOOP_WAIT_EXIT).unwrap();
+
+    // Hold the only worker until the lookup and its FIFO fence are queued.
+    let (sender, receiver) = mpsc::channel();
+    *SIGNAL.lock().unwrap() = Some(sender);
+    let mut release = Some(HOLD.lock().unwrap());
+    let barrier = os::new_event(std::ptr::null_mut(), Some(wait_for_release), None);
+    assert!(os::dispatch(&barrier).is_some());
+    receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let callbacks = Cell::new(0);
+    let cli = dns_client(kind, &callbacks);
+    assert_eq!(cli.connect("localhost", 1, 1.0, 0), SW_OK);
+    assert!(cli.client().flag(Flag::WaitDns));
+    let fence = os::new_event(std::ptr::null_mut(), Some(signal), None);
+    assert!(os::dispatch(&fence).is_some());
+    if completed {
+        drop(release.take());
+        receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    // Even a finished lookup has no callback until the reactor runs.
+    let cli = if destroy {
+        drop(cli);
+        None
+    } else {
+        assert_eq!(cli.close(), SW_OK);
+        Some(cli)
+    };
+    drop(release);
+    swoole_event_wait().unwrap();
+    *SIGNAL.lock().unwrap() = None;
+    core::swr_v1_core_set_aio_core_worker_num(core_workers);
+    core::swr_v1_core_set_aio_worker_num(max_workers);
+    assert_eq!(callbacks.get(), 0);
+    if let Some(cli) = cli {
+        assert!(cli.client().flag(Flag::Closed));
+        assert!(!cli.client().flag(Flag::Active));
+        assert!(!cli.client().flag(Flag::WaitDns));
+        assert!(!cli.client().flag(Flag::DnsCompleted));
+    }
+}
+
+fn async_dns_close_while_queued() {
+    for kind in [SW_SOCK_TCP, SW_SOCK_UDP] {
+        test_async_client_dns_detach(kind, false, false);
+    }
+}
+
+fn async_dns_close_after_resolution() {
+    for kind in [SW_SOCK_TCP, SW_SOCK_UDP] {
+        test_async_client_dns_detach(kind, false, true);
+    }
+}
+
+fn async_dns_destroy_while_queued() {
+    for kind in [SW_SOCK_TCP, SW_SOCK_UDP] {
+        test_async_client_dns_detach(kind, true, false);
+    }
+}
+
+fn async_dns_destroy_after_resolution() {
+    for kind in [SW_SOCK_TCP, SW_SOCK_UDP] {
+        test_async_client_dns_detach(kind, true, true);
+    }
+}
+
+fn async_dns_repeated_connect() {
+    swoole_event_init(SW_EVENTLOOP_WAIT_EXIT).unwrap();
+    let callbacks = Cell::new(0);
+    let cli = dns_client(SW_SOCK_TCP, &callbacks);
+    assert_eq!(cli.connect("localhost", 1, 1.0, 0), SW_OK);
+    assert_eq!(cli.connect("localhost", 1, 1.0, 0), SW_ERR);
+    assert_eq!(last_error(), libc::EALREADY);
+    assert_eq!(cli.close(), SW_OK);
+    swoole_event_wait().unwrap();
+    assert_eq!(callbacks.get(), 0);
+}
+
 fn async_tcp() {
     test_async_client_tcp(TEST_HOST, get_random_port(), SW_SOCK_TCP);
 }
@@ -1486,6 +1603,20 @@ pub(super) const CASES: super::Cases = &[
     ("udp6", udp6),
     ("udg", udg),
     ("async_tcp", async_tcp),
+    ("async_dns_close_while_queued", async_dns_close_while_queued),
+    (
+        "async_dns_close_after_resolution",
+        async_dns_close_after_resolution,
+    ),
+    (
+        "async_dns_destroy_while_queued",
+        async_dns_destroy_while_queued,
+    ),
+    (
+        "async_dns_destroy_after_resolution",
+        async_dns_destroy_after_resolution,
+    ),
+    ("async_dns_repeated_connect", async_dns_repeated_connect),
     ("async_tcp_dns", async_tcp_dns),
     ("async_tcp6", async_tcp6),
     ("async_tcp6_dns", async_tcp6_dns),
