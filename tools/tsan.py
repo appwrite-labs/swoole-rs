@@ -49,6 +49,16 @@ def sanitized(reports, name):
     return {'TSAN_OPTIONS': options}
 
 
+def canary_reported(directory):
+    """Require a report of the planted race, including when symbols are unavailable."""
+    for path in directory.iterdir():
+        for report in path.read_text(errors='replace').split('=================='):
+            if 'WARNING: ThreadSanitizer: data race' in report and (
+                    'canary.so' in report or 'tsan_canary.rs' in report):
+                return True
+    return False
+
+
 def named(php, reports):
     """A PHP that sends a PHPT's reports, its children's included, to files named for the test.
 
@@ -137,9 +147,11 @@ def main():
     subprocess.run(['rustc', '--edition=2024', '--crate-type=cdylib', *rust['RUSTFLAGS'].split(),
                     '-Cunsafe-allow-abi-mismatch=sanitizer', '-o', canary,
                     ROOT / 'tools/tsan_canary.rs'], env={**os.environ, **rust}, check=True)
-    subprocess.run([php / 'bin/php', '-n', '-r', ''], env={**run, **sanitized(reports, 'canary'), 'LD_PRELOAD': str(canary)})
-    if not any((reports / 'canary').iterdir()):
-        print('sanitizer run: the planted race went unreported')
+    probe = subprocess.run([php / 'bin/php', '-n', '-r', ''], timeout=args.timeout,
+                           env={**run, **sanitized(reports, 'canary'), 'LD_PRELOAD': str(canary)})
+    if probe.returncode < 0 or not canary_reported(reports / 'canary'):
+        print(f'sanitizer run: expected a canary data race, PHP returned {probe.returncode}')
+        kept(reports, OUT / 'phpt' / 'reports.txt')
         return 1
     shutil.rmtree(reports / 'canary')
 

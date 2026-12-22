@@ -26,6 +26,21 @@ SUMMARY: ThreadSanitizer: data race crates/thread/src/map.rs:41 in swoole_rs::th
 """
 
 
+class Canary(unittest.TestCase):
+    def test_requires_a_data_race_in_the_canary_itself(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            self.assertFalse(tsan.canary_reported(reports))
+            log = reports / 'report.1'
+            for text in ('', 'Failed to use external symbolizer', RACE,
+                         RACE + 'WARNING: ThreadSanitizer: deadlock in canary.so'):
+                log.write_text(text)
+                self.assertFalse(tsan.canary_reported(reports))
+            for frame in ('canary.so+0x1234', 'tools/tsan_canary.rs:12'):
+                log.write_text(RACE.replace('cargo.so+0x1234', frame))
+                self.assertTrue(tsan.canary_reported(reports))
+
+
 class Kept(unittest.TestCase):
     def test_a_cargo_report_keeps_its_text_and_test_and_upstream_stays_out(self):
         with tempfile.TemporaryDirectory() as directory:
