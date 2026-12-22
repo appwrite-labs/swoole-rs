@@ -7,9 +7,9 @@
 //! `Socket::close()` succeeds, which it does not while a coroutine is bound to the
 //! socket, so a coroutine parked in an operation keeps a live pointer.
 //!
-//! `Socket::close()` cancels the bound coroutines, which resume inside it and may
-//! close the fd themselves; the sockets those nested closes remove are deleted only
-//! when this thread's outermost close returns.
+//! The first close cancels pending I/O. A resumed coroutine may join that
+//! close before the descriptor leaves the map. Keep the record until all
+//! those callers on this thread have returned.
 use crate::co_socket::{Co, OwnedCo};
 use libc::c_int;
 use std::cell::Cell;
@@ -95,9 +95,18 @@ thread_local! {
     static DOOMED: Cell<Vec<OwnedCo>> = const { Cell::new(Vec::new()) };
 }
 
-/// Remove the mapping before close(2) lets another socket reuse this number.
-pub(crate) fn retire(fd: c_int) {
-    let owned = remove(fd);
+/// Remove only the closing socket's entry before close(2) releases the number.
+pub(crate) fn retire(fd: c_int, closing: Co) {
+    let owned = {
+        let mut guard = sockets();
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        if map.get(&fd).map(|socket| socket.0.co()) != Some(closing) {
+            return;
+        }
+        map.remove(&fd).map(|socket| socket.0)
+    };
     let mut doomed = DOOMED.take();
     doomed.extend(owned);
     DOOMED.set(doomed);
@@ -157,6 +166,7 @@ mod tests {
         // assignment replaces; the old one comes back.
         let a = insert(fd, b, true).unwrap();
         assert_eq!(a.co(), ca);
+        retire(fd, ca);
         assert_eq!(get(fd), Some(cb));
         drop(a);
         assert_eq!(LOG.take(), ["delete a"]);
@@ -178,15 +188,14 @@ mod tests {
         LOG.with_borrow_mut(|log| log.push(event.to_owned()));
     }
 
-    /// The cancelled reader's close, which succeeds.
-    fn inner_close(_: Co) -> bool {
+    /// Exercise map ownership independently of the socket's cancellation order.
+    fn inner_close(socket: Co) -> bool {
         log("inner close");
-        retire(NESTED);
+        retire(NESTED, socket);
         true
     }
 
-    /// The outer close cancels the reader, which closes the fd from inside it, then
-    /// fails with close-wait while still holding the socket.
+    /// A caller still holds the socket across a nested removal.
     fn outer_close(_: Co) -> bool {
         log("outer close");
         assert_eq!(close(NESTED, inner_close), Some(true));

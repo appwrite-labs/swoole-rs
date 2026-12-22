@@ -1,11 +1,11 @@
 //! The coroutine socket's lifecycle, as methods of its handle: `shutdown`
 //! (admission, the TLS close, `shutdown(2)` and the half-close flags), `cancel`
-//! (wake the coroutine bound to a direction), `close` (close-wait while coroutines
-//! are bound, else release the descriptor), `connect(addr)` (the `connect(2)`
+//! (wake the coroutine bound to a direction), `close` (cancel pending I/O, then
+//! release the descriptor once), `connect(addr)` (the `connect(2)`
 //! retries, the wait to write and the `SO_ERROR` check) and `check_liveness`.
 //! The coroutine resume, the TLS shutdown and the liveness probe are
 //! [`NATIVE`](crate::co_io::NATIVE)'s.
-use crate::co_io::{CLOSE_WAIT_ERROR, Timer, available, errno, ops, set_err};
+use crate::co_io::{Timer, available, errno, ops, set_err};
 use crate::co_socket::Co;
 use crate::socket_wait::wait_for;
 use core::ffi::c_int;
@@ -16,14 +16,14 @@ use swoole_rs_corebase::reactor::{Events, SocketFields};
 /// `getsockopt(SO_ERROR)` into the int it is given. Tests script them.
 #[derive(Clone, Copy)]
 struct Sys {
-    release: fn(Co),
+    release: Option<fn(Co)>,
     shutdown: fn(c_int, c_int) -> std::io::Result<()>,
     connect: fn(c_int, &SocketAddress) -> bool,
     option: fn(c_int, &mut c_int) -> std::io::Result<()>,
 }
 
 const SYS: Sys = Sys {
-    release: Co::close_fd,
+    release: Some(Co::close_fd),
     shutdown: swoole_rs_corebase::sys::shutdown,
     connect: sys_connect,
     option: so_error,
@@ -61,7 +61,7 @@ impl Co {
     }
 
     /// `Socket::close()`: true once the descriptor is released, false when already
-    /// closed or while coroutines are still bound (close-wait). Releasing may destroy
+    /// closed or another caller owns the close. Releasing may destroy
     /// the socket, so the caller uses it no more after true.
     #[expect(
         clippy::must_use_candidate,
@@ -71,75 +71,16 @@ impl Co {
         close(self, SYS)
     }
 
-    /// Close a PHP socket or stream whose caller retains the owner
-    /// throughout this call. Ring cancellation can return before the kernel
-    /// releases the pending operation's borrowed buffers.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the last I/O unbind wakes the stream closer after cancellation"
-    )]
+    /// A PHP stream can keep the descriptor for its own cleanup.
     #[must_use]
     pub fn close_stream(self, release: bool) -> bool {
-        use swoole_rs_corebase::coroutine::{current, park};
-        use swoole_rs_corebase::timer::Deadline;
-        let co = current().cast::<core::ffi::c_void>();
-        if !co.is_null()
-            && self
-                .with_state(|s| s.bound_co(Events::READ) == co || s.bound_co(Events::WRITE) == co)
-        {
-            set_err(self, libc::EDEADLK);
-            return false;
-        }
-        if self.is_closed() {
-            set_err(self, libc::EBADF);
-            return false;
-        }
-        if !self.with_state(|s| s.begin_close(co)) {
-            set_err(
-                self,
-                if self.is_closed() {
-                    libc::EBADF
-                } else {
-                    CLOSE_WAIT_ERROR
-                },
-            );
-            return false;
-        }
-        self.net(SocketFields::defer_close);
-        let (reader, writer) =
-            self.with_state(|s| (s.bound_co(Events::READ), s.bound_co(Events::WRITE)));
-        self.cancel(Events::WRITE);
-        if reader != writer {
-            self.cancel(Events::READ);
-        }
-        while self.has_bound(Events::RDWR) {
-            if co.is_null() {
-                #[cfg(feature = "iouring")]
-                if self.with_extra(|extra| extra.uring.is_some()) == Some(true)
-                    && crate::iouring::drain(self)
-                {
-                    break;
-                }
-                self.with_state(crate::shutdown::SocketState::finish_close);
-                set_err(
-                    self,
-                    swoole_rs_error::ErrorCode::SW_ERROR_CO_CANNOT_CANCEL as c_int,
-                );
-                return false;
-            }
-            _ = park(co, Deadline::never(), |waker| {
-                self.with_state(|s| s.arm_close(waker));
-            });
-        }
-        let closed = if release {
-            self.close()
-        } else {
-            self.move_fd();
-            true
-        };
-        // PHP retains the owner even if the close hook detached the client.
-        self.with_state(crate::shutdown::SocketState::finish_close);
-        closed
+        close(
+            self,
+            Sys {
+                release: release.then_some(Co::close_fd),
+                ..SYS
+            },
+        )
     }
 
     /// A hooked fd leaves the map before its number can be reused. The map
@@ -148,13 +89,36 @@ impl Co {
         close(
             self,
             Sys {
-                release: |socket| {
-                    crate::socket_map::retire(socket.sock_fd());
+                release: Some(|socket| {
+                    crate::socket_map::retire(socket.sock_fd(), socket);
                     socket.close_fd();
-                },
+                }),
                 ..SYS
             },
         )
+    }
+
+    /// A ring cancellation can return before the kernel releases the operation's buffers.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the final I/O unbind wakes the closer"
+    )]
+    fn drain_pending_io(self, co: *mut core::ffi::c_void) -> bool {
+        use swoole_rs_corebase::coroutine::park;
+        use swoole_rs_corebase::timer::Deadline;
+        while self.has_bound(Events::RDWR) {
+            if co.is_null() {
+                #[cfg(feature = "iouring")]
+                if self.with_extra(|extra| extra.uring.is_some()) == Some(true) {
+                    return crate::iouring::drain(self);
+                }
+                return false;
+            }
+            _ = park(co, Deadline::never(), |waker| {
+                self.with_state(|s| s.arm_close(waker));
+            });
+        }
+        true
     }
 
     /// `Socket::check_liveness()`.
@@ -203,23 +167,70 @@ fn shutdown(socket: Co, how: c_int, sys: Sys) -> bool {
 }
 
 fn close(socket: Co, sys: Sys) -> bool {
+    use crate::shutdown::{CloseError, SocketState};
+    use swoole_rs_corebase::coroutine::current;
+
+    const CANNOT_CANCEL: c_int = swoole_rs_error::ErrorCode::SW_ERROR_CO_CANNOT_CANCEL as c_int;
+    let co = current().cast::<core::ffi::c_void>();
+    let (reader, writer) =
+        socket.with_state(|s| (s.bound_co(Events::READ), s.bound_co(Events::WRITE)));
+    if !co.is_null() && (co == reader || co == writer) {
+        set_err(socket, libc::EDEADLK);
+        return false;
+    }
     if socket.is_closed() {
         set_err(socket, libc::EBADF);
         return false;
     }
-    if !socket
-        .with_state(|state| state.bound_co(Events::READ | Events::WRITE))
-        .is_null()
-    {
-        socket.net(SocketFields::defer_close);
-        socket.cancel(Events::WRITE);
-        socket.cancel(Events::READ);
-        set_err(socket, CLOSE_WAIT_ERROR);
+    if let Some(closing) = socket.with_state(SocketState::pending_close) {
+        let error = match closing.join(co) {
+            CloseError::Closed => libc::EBADF,
+            CloseError::CannotCancel => CANNOT_CANCEL,
+            CloseError::Deadlock => libc::EDEADLK,
+        };
+        if closing.attached() {
+            set_err(socket, error);
+        } else {
+            crate::co_io::set_errno(error);
+            (ops().set_last_error)(error);
+        }
         return false;
     }
-    (sys.release)(socket);
-    // The socket's last use here: it may destroy the socket.
-    crate::socket_extra::run_close_hook(socket);
+
+    // A cancellation can resume a caller that tries to close the same socket.
+    // Publish the owner before either callback. A single DNS or TLS operation
+    // can hold both directions and must only be cancelled once.
+    let bound = !reader.is_null() || !writer.is_null();
+    let tracked = bound || socket.with_extra(|s| s.close_hook.is_some()) == Some(true);
+    let closing = tracked.then(|| socket.with_state(|s| s.begin_close(co)));
+    socket.net(SocketFields::defer_close);
+    if let Some(owner) = &closing {
+        if !writer.is_null() {
+            socket.cancel(Events::WRITE);
+        }
+        if !reader.is_null() && reader != writer {
+            socket.cancel(Events::READ);
+        }
+        if !socket.drain_pending_io(co) {
+            owner.finish(CloseError::CannotCancel);
+            set_err(socket, CANNOT_CANCEL);
+            return false;
+        }
+    }
+
+    if let Some(release) = sys.release {
+        release(socket);
+        crate::socket_extra::run_close_hook(socket);
+    } else {
+        socket.move_fd();
+    }
+    if let Some(closing) = closing {
+        closing.finish(CloseError::Closed);
+        if !closing.attached() {
+            return true;
+        }
+    }
+    set_err(socket, 0);
     true
 }
 
@@ -358,22 +369,33 @@ mod tests {
         }
     }
 
+    // v6.3.1 Socket::close_impl outside a coroutine. A scripted callback can
+    // unbind immediately, but this caller cannot wait for a remaining binding.
     fn upstream_close(s: Co, _: Sys) -> bool {
         if s.is_closed() {
             set_err(s, libc::EBADF);
             return false;
         }
-        if s.with_state(|state| state.bound_co(Events::READ | Events::WRITE).is_null()) {
-            s.move_fd();
-            crate::socket_extra::run_close_hook(s);
-            true
-        } else {
-            unsafe { (*s.socket()).fields.defer_close() };
+        unsafe { (*s.socket()).fields.defer_close() };
+        let reader = s.with_state(|state| state.co(Events::READ));
+        let writer = s.with_state(|state| state.co(Events::WRITE));
+        if !writer.is_null() {
             upstream_cancel(s, Events::WRITE);
-            upstream_cancel(s, Events::READ);
-            set_err(s, CLOSE_WAIT_ERROR);
-            false
         }
+        if !reader.is_null() && reader != writer {
+            upstream_cancel(s, Events::READ);
+        }
+        if s.has_bound(Events::RDWR) {
+            set_err(
+                s,
+                swoole_rs_error::ErrorCode::SW_ERROR_CO_CANNOT_CANCEL as c_int,
+            );
+            return false;
+        }
+        s.move_fd();
+        crate::socket_extra::run_close_hook(s);
+        set_err(s, 0);
+        true
     }
 
     fn upstream_connect(s: Co, sys: Sys) -> bool {
@@ -481,7 +503,7 @@ mod tests {
         }
     }
     const FAKE: Sys = Sys {
-        release: Co::move_fd,
+        release: Some(Co::move_fd),
         shutdown: fake_shutdown,
         connect: fake_connect,
         option: fake_option,
