@@ -275,7 +275,9 @@ send the upstream request and check the response length and redirect location.
 | `uring_socket.sendto_recvfrom_udp` | `sendto_recvfrom_udp` (`SW_SOCK_UDP`) and `sendto_recvfrom_udp6` (`SW_SOCK_UDP6`) over IPv4 and IPv6 loopback |
 | `uring_socket.writev_and_readv` | `writev_and_readv` |
 | `uring_socket.writevall_and_readvall` | `writevall_and_readvall` |
-| `uring_socket.sendfile` | `sendfile_`: length 0 is the file's size, which `UringSocket::sendfile`'s caller resolves before the transfer |
+| `uring_socket.sendfile` | `sendfile_` passes length zero through the public socket method. |
+| `uring_socket.sendfile_range` | `sendfile_range` checks invalid offsets, exact and open-ended ranges and a short file with `EIO`. |
+| `uring_socket.sendfile_under_backpressure` | `sendfile_under_backpressure` checks all 96 KiB after the reader waits 20 ms. |
 | `uring_socket.send_and_recv_all` | `send_and_recv_all` |
 | `uring_socket.poll` | `poll_` |
 | `uring_socket.ssl_readv` | `ssl_readv` uses the local anonymous TLS peer with the upstream SNI and request. The response places the expected UTF-8 text in the second read vector. |
