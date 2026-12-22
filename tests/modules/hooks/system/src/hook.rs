@@ -10,7 +10,7 @@
 //! the original integer assertions. `hooked::send` and `recv` take byte slices.
 //! `resolve_addrinfo` and `swoole_coroutine_gethostbyname` are `stdio`'s, over `&CStr` names.
 
-use super::socket::SW_SOCK_TCP;
+use super::socket::{CloseResults, SW_SOCK_TCP};
 use super::{
     AF_INET, AF_UNIX, EINVAL, LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, O_CREAT, O_NONBLOCK, O_RDONLY,
     O_WRONLY, SO_RCVBUF, SO_SNDBUF, SOCK_STREAM, SOL_SOCKET, SW_ERR, SW_EVENT_WRITE, TEST_FILE,
@@ -26,6 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::time::Instant;
 use swoole_rs_clients::address;
 use swoole_rs_corebase::net_types::SocketAddress;
+use swoole_rs_corebase::reactor::Events;
 use swoole_rs_hooks::hooked::{
     self, swoole_coroutine_get_socket_object, swoole_coroutine_get_socket_object_ex,
 };
@@ -34,7 +35,6 @@ use swoole_rs_hooks::stdio::{AddrInfoError, resolve_addrinfo, swoole_coroutine_g
 const HOST_NOT_FOUND: c_int = 1;
 const SW_OK: c_int = 0;
 const SW_ERROR_INVALID_PARAMS: c_int = 505;
-const SW_ERROR_CO_SOCKET_CLOSE_WAIT: c_int = 10019;
 /// `struct stat`'s `st_size` offset, in 8-byte words.
 pub(super) const ST_SIZE: usize = std::mem::offset_of!(libc::stat, st_size) / 8;
 /// `struct dirent`'s `d_name` offset.
@@ -891,7 +891,7 @@ fn socket_close() {
         let pair = create_socket_pair();
         let buffer = random_buffer();
 
-        let (write, read) = (Cell::new(false), Cell::new(false));
+        let finished = CloseResults::default();
         let fd = pair[0];
         socket_create(fd);
 
@@ -901,8 +901,8 @@ fn socket_close() {
                 let result = write_fd(fd, &buffer);
                 if result < 0 && errno() == ECANCELED {
                     assert_eq!(co_close(fd), -1);
-                    assert_eq!(errno(), SW_ERROR_CO_SOCKET_CLOSE_WAIT);
-                    write.set(true);
+                    assert_eq!(errno(), libc::EBADF);
+                    finished.finish(Events::WRITE);
                     break;
                 }
             }
@@ -914,18 +914,17 @@ fn socket_close() {
                 let mut buf = [0u8; 4096];
                 let result = read_fd(fd, &mut buf);
                 if result < 0 && errno() == ECANCELED {
-                    assert_eq!(co_close(fd), 0);
-                    read.set(true);
+                    assert_eq!(co_close(fd), -1);
+                    assert_eq!(errno(), libc::EBADF);
+                    finished.finish(Events::READ);
                     break;
                 }
             }
         });
 
         co_sleep(0.1);
-        assert_eq!(co_close(fd), -1);
-        assert_eq!(errno(), SW_ERROR_CO_SOCKET_CLOSE_WAIT);
-        assert!(write.get());
-        assert!(read.get());
+        assert_eq!(co_close(fd), 0);
+        finished.wait();
     });
 }
 

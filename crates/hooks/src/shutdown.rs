@@ -6,6 +6,7 @@ use crate::socket_wait::Retry;
 use core::cell::Cell;
 use core::ffi::{CStr, c_void};
 use std::io;
+use std::rc::Rc;
 use swoole_rs_corebase::coroutine::Waker;
 use swoole_rs_corebase::reactor::Events;
 use swoole_rs_corebase::reactor::event_api::{Deferred, swoole_event_defer_value};
@@ -40,14 +41,80 @@ pub struct SocketState {
     wakers: [Cell<Option<swoole_rs_corebase::coroutine::Waker>>; 2],
     /// Only the first closer cancels I/O and releases the descriptor.
     drain: Cell<Option<Waker>>,
-    joiners: Cell<Vec<Waker>>,
-    closing: Cell<bool>,
+    closing: Cell<Option<Rc<Closing>>>,
     /// `want_event`: the direction a TLS wait added instead of its own, or none.
     pub(crate) want: Cell<Events>,
     /// The read and the write wait's retry state.
     pub(crate) retries: [Cell<Retry>; 2],
     /// The timers of the read and the write wait.
     pub(crate) timers: [Cell<WaitTimer>; 2],
+}
+
+/// Why a second caller cannot release the descriptor.
+#[derive(Clone, Copy)]
+pub(crate) enum CloseError {
+    Closed,
+    CannotCancel,
+    Deadlock,
+}
+
+/// One close attempt can outlive the socket. In particular, the close hook
+/// may release the owner before the cancelled operations resume.
+pub(crate) struct Closing {
+    owner: *mut c_void,
+    attached: Cell<bool>,
+    result: Cell<Option<CloseError>>,
+    joiners: Cell<Vec<Waker>>,
+}
+
+impl Drop for SocketState {
+    fn drop(&mut self) {
+        if let Some(closing) = self.closing.take() {
+            closing.attached.set(false);
+        }
+    }
+}
+
+impl Closing {
+    pub(crate) fn attached(&self) -> bool {
+        self.attached.get()
+    }
+
+    /// Only the first closer releases the descriptor. An unrelated resume
+    /// cannot give another caller ownership of the close.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only the first closer releases the waiting coroutines"
+    )]
+    pub(crate) fn join(&self, co: *mut c_void) -> CloseError {
+        if co.is_null() {
+            return CloseError::CannotCancel;
+        }
+        if co == self.owner {
+            return CloseError::Deadlock;
+        }
+        loop {
+            if let Some(error) = self.result.get() {
+                return error;
+            }
+            _ = swoole_rs_corebase::coroutine::park(
+                co,
+                swoole_rs_corebase::timer::Deadline::never(),
+                |waker| {
+                    let mut waiters = self.joiners.take();
+                    waiters.push(waker);
+                    self.joiners.set(waiters);
+                },
+            );
+        }
+    }
+
+    pub(crate) fn finish(&self, error: CloseError) {
+        self.result.set(Some(error));
+        for waker in self.joiners.take() {
+            _ = swoole_event_defer_value(Drained(waker));
+        }
+    }
 }
 
 /// A direction's wait timer (`TimerController`'s slot).
@@ -73,8 +140,7 @@ impl SocketState {
             write_co: Cell::new(core::ptr::null_mut()),
             wakers: [const { Cell::new(None) }; 2],
             drain: Cell::new(None),
-            joiners: Cell::new(Vec::new()),
-            closing: Cell::new(false),
+            closing: Cell::new(None),
             want: Cell::new(Events::NONE),
             retries: [const { Cell::new(Retry::None) }; 2],
             timers: [const { Cell::new(WaitTimer::None) }; 2],
@@ -122,39 +188,29 @@ impl SocketState {
         }
     }
 
-    /// Only the first caller performs the close. Other coroutines wait until
-    /// the descriptor has been released, even if resumed early.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "only the first closer releases the waiting coroutines"
-    )]
-    pub(crate) fn begin_close(&self, co: *mut c_void) -> bool {
-        if !self.closing.replace(true) {
-            return true;
-        }
-        while !co.is_null() && self.closing.get() {
-            _ = swoole_rs_corebase::coroutine::park(
-                co,
-                swoole_rs_corebase::timer::Deadline::never(),
-                |waker| {
-                    let mut waiters = self.joiners.take();
-                    waiters.push(waker);
-                    self.joiners.set(waiters);
-                },
-            );
-        }
-        false
+    pub(crate) fn pending_close(&self) -> Option<Rc<Closing>> {
+        let closing = self.closing.take()?;
+        let pending = closing.result.get().is_none().then(|| Rc::clone(&closing));
+        self.closing.set(Some(closing));
+        pending
     }
 
     pub(crate) fn arm_close(&self, waker: Waker) {
         self.drain.set(Some(waker));
     }
 
-    pub(crate) fn finish_close(&self) {
-        self.closing.set(false);
-        for waker in self.joiners.take() {
-            _ = swoole_event_defer_value(Drained(waker));
+    pub(crate) fn begin_close(&self, owner: *mut c_void) -> Rc<Closing> {
+        let closing = Rc::new(Closing {
+            owner,
+            attached: Cell::new(true),
+            result: Cell::new(None),
+            joiners: Cell::new(Vec::new()),
+        });
+        if let Some(previous) = self.closing.replace(Some(Rc::clone(&closing))) {
+            // A failed drain may be retried before its waiters resume.
+            previous.attached.set(false);
         }
+        closing
     }
 
     /// Arms the bound socket wait before it switches out.

@@ -41,7 +41,6 @@ const SW_TIMEOUT_WRITE: c_int = 8;
 const SW_TIMEOUT_RDWR: c_int = SW_TIMEOUT_READ | SW_TIMEOUT_WRITE;
 const SW_TIMEOUT_ALL: c_int = SW_TIMEOUT_DNS | SW_TIMEOUT_CONNECT | SW_TIMEOUT_RDWR;
 const SW_ERROR_PACKAGE_LENGTH_TOO_LARGE: c_int = 1201;
-const SW_ERROR_CO_SOCKET_CLOSE_WAIT: c_int = 10019;
 const SW_STACK_BUFFER_SIZE: usize = 65536;
 
 pub(super) const TEST_HOST: &str = "127.0.0.1";
@@ -1714,15 +1713,59 @@ fn sendmsg_and_recvmsg() {
     });
 }
 
+/// The two successful notifications in the pinned close tests. Either cancelled
+/// coroutine can finish before or after the first close returns.
+#[derive(Default)]
+pub(super) struct CloseResults {
+    completed: Cell<Events>,
+    waiter: Cell<Option<swoole_rs_corebase::coroutine::Waker>>,
+}
+
+// Let the cancelled operations return before the waiting test drops its socket pair.
+struct CloseReady(swoole_rs_corebase::coroutine::Waker);
+
+impl swoole_rs_corebase::reactor::event_api::Deferred for CloseReady {
+    fn run(self) {
+        self.0.wake();
+    }
+
+    fn dispose(self) {}
+}
+
+impl CloseResults {
+    pub(super) fn finish(&self, event: Events) {
+        assert!(!self.completed.get().intersects(event));
+        self.completed.set(self.completed.get() | event);
+        if let Some(waiter) = self.waiter.take() {
+            assert!(
+                swoole_rs_corebase::reactor::event_api::swoole_event_defer_value(CloseReady(
+                    waiter
+                ))
+                .is_ok()
+            );
+        }
+    }
+
+    pub(super) fn wait(&self) {
+        use swoole_rs_corebase::coroutine::{Resume, current, park};
+        use swoole_rs_corebase::timer::Deadline;
+
+        while self.completed.get() != Events::RDWR {
+            let result = park(current().cast(), Deadline::from_timeout(2.0), |waker| {
+                self.waiter.set(Some(waker));
+            });
+            assert_eq!(result, Resume::Ok);
+        }
+    }
+}
+
 fn close() {
     run(|| {
         let pair = create_socket_pair();
         let buffer = random_vec(256 * 1024);
         let buffer = &buffer;
 
-        let write_done = Cell::new(false);
-        let read_done = Cell::new(false);
-        let (write_done, read_done) = (&write_done, &read_done);
+        let finished = &CloseResults::default();
         let sock = &pair.0;
 
         // write co
@@ -1731,10 +1774,10 @@ fn close() {
                 let result = sock.write(buffer);
                 if result < 0 && sock.err_code() == ECANCELED {
                     assert!(!sock.close());
-                    assert_eq!(sock.err_code(), SW_ERROR_CO_SOCKET_CLOSE_WAIT);
-                    write_done.set(true);
+                    assert_eq!(sock.err_code(), EBADF);
                     assert_eq!(sock.write(buffer), -1);
                     assert_eq!(sock.err_code(), EBADF);
+                    finished.finish(Events::WRITE);
                     break;
                 }
             }
@@ -1746,19 +1789,18 @@ fn close() {
                 let mut buf = [0_u8; 4096];
                 let result = sock.read(&mut buf);
                 if result < 0 && sock.err_code() == ECANCELED {
-                    assert!(sock.close());
-                    read_done.set(true);
+                    assert!(!sock.close());
+                    assert_eq!(sock.err_code(), EBADF);
+                    finished.finish(Events::READ);
                     break;
                 }
             }
         });
 
         co_sleep(0.1);
-        assert!(!sock.close());
-        assert_eq!(sock.err_code(), SW_ERROR_CO_SOCKET_CLOSE_WAIT);
+        assert!(sock.close());
         assert!(sock.is_closed());
-        assert!(write_done.get());
-        assert!(read_done.get());
+        finished.wait();
         assert!(!sock.close());
         assert_eq!(sock.err_code(), EBADF);
     });
