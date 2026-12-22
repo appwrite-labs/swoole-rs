@@ -1106,6 +1106,27 @@ pub fn stat(host: &Host, path: &CStr, stat: &mut libc::stat) -> io::Result<()> {
     statx(host, libc::AT_FDCWD, path, libc::AT_SYMLINK_NOFOLLOW, stat)
 }
 
+/// Translate a blocking waitpid to waitid. Stop and continue notifications
+/// supplement exit notifications. Waitid-only flags are not waitpid options.
+fn wait_request(
+    pid: libc::pid_t,
+    options: c_int,
+) -> Result<(libc::idtype_t, libc::id_t, c_int), c_int> {
+    const ALLOWED: c_int =
+        libc::WUNTRACED | libc::WCONTINUED | libc::__WNOTHREAD | libc::__WCLONE | libc::__WALL;
+    if options & !ALLOWED != 0 {
+        return Err(libc::EINVAL);
+    }
+    let (kind, id) = match pid {
+        1.. => (libc::P_PID, pid.cast_unsigned()),
+        -1 => (libc::P_ALL, 0),
+        libc::pid_t::MIN => return Err(libc::ESRCH),
+        // Group zero means the caller's process group.
+        _ => (libc::P_PGID, pid.unsigned_abs()),
+    };
+    Ok((kind, id, options | libc::WEXITED))
+}
+
 /// `waitpid` through `IORING_OP_WAITID`; `WNOHANG` stays a plain waitpid(2).
 /// # Errors
 /// The wait failed; the status word is unchanged.
@@ -1119,13 +1140,11 @@ pub fn waitpid(
     if options & libc::WNOHANG != 0 {
         return os::waitpid(pid, stat_loc, options).map(|child| child.unwrap_or(0));
     }
+    let (idtype, id, options) = wait_request(pid, options).map_err(|error| {
+        set_errno(error);
+        io::Error::from_raw_os_error(error)
+    })?;
     let mut info = ChildInfo::default();
-    let (idtype, id) = if pid > 0 {
-        (libc::P_PID, pid.cast_unsigned())
-    } else {
-        (libc::P_ALL, 0)
-    };
-    let options = if options == 0 { libc::WEXITED } else { options };
     waitid(host, idtype, id, options, &mut info, timeout)?;
     // The kernel filled `info` for a waited child.
     let [_, _, code] = info.head;
@@ -1424,6 +1443,47 @@ mod tests {
         assert_eq!(status, 123);
         assert_eq!(fd.revents, libc::POLLOUT);
         assert_eq!(word.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn blocking_waits_select_the_requested_children_and_always_report_exit() {
+        for (pid, kind, id) in [
+            (23, libc::P_PID, 23),
+            (-1, libc::P_ALL, 0),
+            (0, libc::P_PGID, 0),
+            (-23, libc::P_PGID, 23),
+        ] {
+            for flags in [
+                0,
+                libc::WUNTRACED | libc::WCONTINUED,
+                libc::__WCLONE | libc::__WNOTHREAD | libc::__WALL,
+            ] {
+                assert_eq!(
+                    wait_request(pid, flags),
+                    Ok((kind, id, flags | libc::WEXITED))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_waits_return_before_opening_the_ring() {
+        let host = Host {
+            instance: || panic!("invalid waits must not create a ring"),
+            ..testing::HOST
+        };
+        for (pid, options, expected) in [
+            (-1, libc::WEXITED, libc::EINVAL),
+            (0, libc::WNOWAIT, libc::EINVAL),
+            (libc::pid_t::MIN, libc::WNOWAIT, libc::EINVAL),
+            (libc::pid_t::MIN, 0, libc::ESRCH),
+        ] {
+            let mut status = 0x9501;
+            let error = waitpid(&host, pid, Some(&mut status), options, 2.0).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(expected));
+            assert_eq!(errno(), expected);
+            assert_eq!(status, 0x9501);
+        }
     }
 
     #[test]
