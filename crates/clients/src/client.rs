@@ -432,18 +432,15 @@ impl Handle<'_> {
         self.record().server_addr.sendto(fd, data, 0)
     }
 
-    /// `Socket::recvfrom(data, length, flags, &remote_addr)`: recvfrom(2),
-    /// retried on EINTR.
+    /// `Client_udp_recv`: only synchronous clients wait for another read.
     fn recvfrom(self, spare: &mut Spare<'_>, flags: c_int) -> Option<usize> {
-        let fd = self.socket().fd();
-        self.get()
-            .edit_record(|record| spare.recvfrom(fd, flags, &mut record.remote_addr))
-    }
-
-    /// `Socket::recvfrom_sync(data, length, flags, &remote_addr)`.
-    fn recvfrom_sync(self, spare: &mut Spare<'_>, flags: c_int) -> Option<usize> {
         let socket = self.socket();
-        let receive = self.get().socket_ops.recvfrom_sync;
+        let ops = &self.get().socket_ops;
+        let receive = if self.flag(Flag::Async) {
+            ops.recvfrom
+        } else {
+            ops.recvfrom_sync
+        };
         self.get()
             .edit_record(|record| receive(socket, spare, flags, &mut record.remote_addr))
     }
@@ -1646,6 +1643,7 @@ fn bind_unix(this: Handle<'_>) -> bool {
 }
 
 type BufferLoan = fn(&mut dyn FnMut(&mut StringBuffer));
+type RecvFrom = fn(Socket<'_>, &mut Spare<'_>, c_int, &mut SocketAddress) -> Option<usize>;
 
 /// Host effects selected at construction; callbacks copy the function pointer
 /// before an effect can release the client.
@@ -1655,7 +1653,8 @@ struct SocketOps {
     with_buffer: BufferLoan,
     recv: fn(Socket<'_>, &mut Spare<'_>, c_int) -> Option<usize>,
     recv_sync: fn(Socket<'_>, &mut Spare<'_>, c_int) -> Option<usize>,
-    recvfrom_sync: fn(Socket<'_>, &mut Spare<'_>, c_int, &mut SocketAddress) -> Option<usize>,
+    recvfrom: RecvFrom,
+    recvfrom_sync: RecvFrom,
     send_sync: fn(Socket<'_>, &[u8], c_int) -> Option<usize>,
     sendfile_sync: fn(Socket<'_>, &CStr, i64, usize) -> bool,
     sendfile_async: fn(Socket<'_>, &CStr, i64, usize) -> bool,
@@ -1686,6 +1685,7 @@ impl SocketOps {
         with_buffer: |f| swoole_rs_corebase::buffer::string::with_thread_buffer(f),
         recv: swoole_rs_corebase::tls::upstream::recv_spare,
         recv_sync: swoole_rs_corebase::tls::upstream::recv_sync_spare,
+        recvfrom: |socket, spare, flags, address| spare.recvfrom(socket.fd(), flags, address),
         recvfrom_sync: swoole_rs_corebase::tls::upstream::recvfrom_sync_spare,
         send_sync: swoole_rs_corebase::tls::upstream::send_sync,
         sendfile_sync: swoole_rs_corebase::tls::upstream::sendfile_sync,
@@ -1911,8 +1911,6 @@ pub fn recv_spare(this: Handle<'_>, spare: &mut Spare<'_>, flags: c_int) -> Opti
             set_errno(libc::EAGAIN);
         }
         n
-    } else if this.flag(Flag::Async) {
-        this.recvfrom_sync(spare, flags)
     } else {
         this.recvfrom(spare, flags)
     }
@@ -2061,15 +2059,9 @@ fn on_datagram(this: Handle<'_>) -> bool {
     )]
     let mut buffer = [0_u8; BUFFER_SIZE_UDP];
     // Upstream's datagram receive, even once DTLS made `recv` a stream one.
-    let (n, filled) = lend_spare(&mut buffer, |spare| {
-        if this.flag(Flag::Async) {
-            this.recvfrom_sync(spare, 0)
-        } else {
-            this.recvfrom(spare, 0)
-        }
-    });
+    let (n, filled) = lend_spare(&mut buffer, |spare| this.recvfrom(spare, 0));
     if n.is_none() {
-        return false;
+        return this.socket().catch_error(errno()) == Caught::Wait;
     }
     if let Some(listener) = this.listener(ClientEvent::Receive) {
         let payload = listener.payload(buffer.get(..filled).unwrap_or_default());

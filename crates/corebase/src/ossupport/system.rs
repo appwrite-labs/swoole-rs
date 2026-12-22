@@ -342,59 +342,68 @@ mod tests {
     /// `sched_getaffinity(getpid())`, as `CpuSet` makes them.
     #[cfg(target_os = "linux")]
     #[test]
-    #[cfg_attr(miri, ignore = "Miri models one CPU")]
+    #[cfg_attr(miri, ignore = "Miri can't spawn a process")]
     fn os_cpu_affinity() {
-        use crate::ossupport::CpuSet;
-        // The libc calls' 0 or -1, which upstream's assertions compare.
-        let status = |done: bool| if done { 0 } else { -1 };
-        let pid = crate::sys::getpid();
-        let mut affinity = CpuSet::empty();
-        assert_eq!(status(affinity.get_process(pid)), 0);
-        let ori_affinity = affinity;
+        use crate::ossupport::{CpuSet, available_cpu};
+        run_alone("os_cpu_affinity", || {
+            let pid = crate::sys::getpid();
+            let mut original = CpuSet::empty();
+            assert!(original.get_process(pid));
+            let cpu = original.cpus().last().expect("nonempty affinity");
+            crate::swr_v1_core_init();
+            let counts = || (crate::swr_v1_core_cpu_num(), crate::cpu_num_for_limits());
+            let startup = counts();
 
-        affinity = CpuSet::empty();
-        affinity.insert(1);
+            let mut selected = CpuSet::empty();
+            selected.insert(cpu);
+            assert!(selected.set_process(pid));
+            let mut actual = CpuSet::empty();
+            let read = actual.get_process(pid);
+            let available = available_cpu().0;
+            let pinned = counts();
+            assert!(original.set_process(pid));
 
-        assert_eq!(status(affinity.set_process(pid)), 0);
-        assert_eq!(status(affinity.get_process(pid)), 0);
-
-        // Check every hardware CPU bit, independent of the cgroup quota used by
-        // SW_CPU_NUM. Affinity still describes physical CPU IDs.
-        let cpu_n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
-        for i in 0..usize::try_from(cpu_n).unwrap() {
-            assert_eq!(affinity.contains(i), i == 1, "cpu {i}");
-        }
-
-        assert_eq!(status(ori_affinity.set_process(pid)), 0);
+            assert!(read);
+            for i in 0..CpuSet::SIZE {
+                assert_eq!(actual.contains(i), i == cpu, "cpu {i}");
+            }
+            assert_eq!(available, 1);
+            assert_eq!(pinned, startup);
+        });
     }
 
-    /// Upstream's `os.set_isolation`: unknown names and a missing chroot only warn. It runs
-    /// in this test binary re-run for it alone, so that on a host where a name resolves or
-    /// the directory exists the credentials and root it changes are never the test
-    /// process's. A fork of the multithreaded harness can block on a lock another test
-    /// thread held at the fork.
+    /// Upstream's `os.set_isolation`.
     #[test]
     #[cfg_attr(miri, ignore = "Miri can't spawn a process")]
     fn os_set_isolation() {
-        const CHILD: &str = "SWR_OS_SET_ISOLATION_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        run_alone("os_set_isolation", || {
             set_isolation(
                 c"not-exists-group",
                 c"not-exists-user",
                 c"/tmp/not-exists-dir",
             );
-            return;
+        });
+    }
+
+    /// Process settings must not affect other tests. Re-execute the test binary
+    /// so the child starts without locks held by other harness threads.
+    fn run_alone(name: &str, test: impl FnOnce()) {
+        const CHILD: &str = "SWR_OS_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return test();
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ossupport::system::tests::os_set_isolation"])
-            .env(CHILD, "1")
+            .arg("--exact")
+            .arg(format!("ossupport::system::tests::{name}"))
+            .env(CHILD, name)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&child.stdout);
         assert!(
             child.status.success() && stdout.contains("1 passed"),
-            "{}\n{stdout}",
-            child.status
+            "{}\n{stdout}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
         );
     }
 }

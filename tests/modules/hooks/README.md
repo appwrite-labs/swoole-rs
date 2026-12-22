@@ -225,7 +225,7 @@ unprivileged raw socket).
 | `recvfrom_sync` | `socket.recvfrom_sync` |
 | `send_async_1` | `socket.send_async_1` |
 | `send_async_2` | `socket.send_async_2` |
-| `sendfile_sync` | `socket.sendfile_sync` |
+| `sendfile_sync` | `socket.sendfile_sync` checks the length prefix and file payload in the sender's byte total. |
 | `sendfile` | `socket.sendfile` |
 | `peek` | `socket.peek` |
 | `sendto_sync` | `socket.sendto_sync` |
@@ -252,9 +252,8 @@ is deleted). Its TESTs are Rust tests over the DNS cache's `Lru` in
 is `ssl_close_notify` in `crates/hooks/src/uring_tls.rs`, with the same exchange and
 assertions over the ring's TLS transport; both sessions use an anonymous TLS 1.2 cipher
 in place of the pin's `tests/include/ssl_certs`, which the crate's tests cannot read.
-The file's other 13 TESTs are not yet ported (#3045).
 
-Its other TESTs are `crates/hooks/src/uring_socket/ported.rs`, one test per TEST with the
+The tests below are in `crates/hooks/src/uring_socket/ported.rs`, one test per TEST with the
 same inputs and expected values, run by `cargo test --all-features` beside `uring::ported`
 and over the same test host. Each `UringSocket` is a `UringSocketOps` over a test socket,
 and its errCode is the last error it set. The second coroutine is a thread with its own ring.
@@ -270,13 +269,15 @@ send the upstream request and check the response length and redirect location.
 | `uring_socket.connect` | `connect` against the loopback redirect server |
 | `uring_socket.ssl_connect` | `ssl_connect` stays opt-in. It verifies www.gov.cn against the system trust roots and checks the live page. The local TLS fixture cannot authenticate that hostname. |
 | `uring_socket.accept` | `accept` |
-| `uring_socket.ssl_accept` | `ssl_accept`: the server's certificate, key, dhparams and curve are the anonymous cipher |
+| `uring_socket.ssl_accept` | `ssl_accept` and `coroutine_socket.ssl_accept` both check the error codes before enabling TLS, after success and on a repeated handshake. The ring fixture uses the anonymous cipher described above. |
 | `uring_socket.length_3` | `coroutine_socket.length_3` (`hooks-system-rust`): `recv_packet`'s length check is the same code over the ring's recv, and only a full coroutine runtime with the ring links it |
 | `uring_socket.sendmsg_and_recvmsg` | `sendmsg_and_recvmsg` |
 | `uring_socket.sendto_recvfrom_udp` | `sendto_recvfrom_udp` (`SW_SOCK_UDP`) and `sendto_recvfrom_udp6` (`SW_SOCK_UDP6`) over IPv4 and IPv6 loopback |
 | `uring_socket.writev_and_readv` | `writev_and_readv` |
 | `uring_socket.writevall_and_readvall` | `writevall_and_readvall` |
-| `uring_socket.sendfile` | `sendfile_`: length 0 is the file's size, which `UringSocket::sendfile`'s caller resolves before the transfer |
+| `uring_socket.sendfile` | `sendfile_` passes length zero through the public socket method. |
+| `uring_socket.sendfile_range` | `sendfile_range` checks invalid offsets, exact and open-ended ranges and a short file with `EIO`. |
+| `uring_socket.sendfile_under_backpressure` | `sendfile_under_backpressure` checks all 96 KiB after the reader waits 20 ms. |
 | `uring_socket.send_and_recv_all` | `send_and_recv_all` |
 | `uring_socket.poll` | `poll_` |
 | `uring_socket.ssl_readv` | `ssl_readv` uses the local anonymous TLS peer with the upstream SNI and request. The response places the expected UTF-8 text in the second read vector. |
@@ -313,6 +314,8 @@ may run after it.
 | Upstream TEST | Rust test (`uring::ported::`) or reason |
 | --- | --- |
 | `iouring.create` | `create` |
+| `iouring.submit_completion_backpressure` | `uring::tests::submit_completion_backpressure` queues 512 coroutine closes on a 64-entry ring and checks every completion. |
+| `iouring.submit_busy_returns_to_reactor` | `uring::tests::submit_busy_returns_to_reactor` supplies EBUSY at the Rust submit boundary for the one-entry batch, then checks both closes on the real ring. |
 | `iouring.list_all_opcode` | none: `list_all_opcode` is not in the build (only core-tests called it) |
 | `iouring.open_and_close` | `open_and_close` |
 | `iouring.mkdir_and_rmdir` | `mkdir_and_rmdir` |
@@ -329,6 +332,12 @@ may run after it.
 | `iouring.wait_success` | `wait_success` |
 | `iouring.wait_timeout` | `wait_timeout` |
 | `iouring.waitpid` | `waitpid` |
+| `iouring.waitpid_accepts_null_status` | `waitpid_accepts_null_status` |
+| `iouring.waitpid_current_process_group` | `waitpid_current_process_group` |
+| `iouring.waitpid_explicit_process_group` | `waitpid_explicit_process_group` |
+| `iouring.waitpid_status_options_still_report_exit` | `waitpid_status_options_still_report_exit` |
+| `iouring.waitpid_stop_continue_and_exit` | `waitpid_stop_continue_and_exit` |
+| `iouring.waitpid_rejects_waitid_only_options_and_unrepresentable_group` | `waitpid_rejects_waitid_only_options_and_unrepresentable_group` |
 | `iouring.poll` | `poll`, except `poll(fds, 2, 1000)` failing with `SW_ERROR_INVALID_PARAMS`: the engine's `poll` takes one pollfd, and the hooked `poll` (like upstream's hook) sends only `nfds == 1` to it |
 | `iouring.accept_timeout` | `accept_timeout` |
 
