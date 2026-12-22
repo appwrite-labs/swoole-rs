@@ -130,10 +130,6 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         'tests/swoole_coroutine/dnslookup_ipv6.phpt':
         "the verdict depends on the runner's resolver reply, and both engines fail on some "
         'replies (#428)',
-        'tests/swoole_runtime/nonblock.phpt':
-        'it connects to live www.baidu.com:80 with a 1 s timeout, and every engine sometimes '
-        'misses it with the same "Unable to connect" (16 merge-tier runs: upstream 3/32, hybrid '
-        '4/32, cargo 2/15 first runs; hybrid 2/4 then upstream 0/25 in one iouring gate, #2116)',
         'tests/swoole_client_async/enableSSL.phpt':
         "it asserts live www.baidu.com's reply contains 'www.baidu.com' in the first onReceive, "
         'which gets whatever TLS records have arrived: the server splits the reply into records '
@@ -166,12 +162,6 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         "worker's close event for fd-1 races the master freeing its connections at shutdown; "
         'losing it, onClose never logs `close: fd-1` (upstream 27/30, hybrid 23/30, cargo 21/30 '
         'in the aarch64 dev image; closing the client 200 ms before the kill, 20/20, #2018)',
-        'tests/swoole_server/discard_timeout_packet.phpt':
-        "the client has sent and closed before the server accepts, so the reactor thread "
-        "dispatches the first packet and closes the session on the FIN one epoll pass later; "
-        "the worker, woken by that packet, discards it only if the close came first. Idle, "
-        'upstream 19/19, hybrid 25/31; with a timestamp write around each client step, upstream '
-        '9/10 and hybrid 9/10; with a user process polling exist(), upstream 6/10, hybrid 7/10 (#2097)',
         'tests/swoole_server/bug_2639.phpt':
         "onReceive replies, then tasks getClientInfo($fd); the client closes on the reply, and "
         'once the reactor has closed the session getClientInfo is false on every engine (a 5 ms '
@@ -209,11 +199,6 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         "it asserts a detached thread isAlive() 10 µs after Thread::yield(), which doesn't make "
         'the scheduler run it first (zts merge tier first runs: upstream 2/187, cargo 7/186; dev '
         'image upstream 1/15, cargo 0/15, #2739)',
-        'tests/swoole_runtime/file_lock/async_file.phpt':
-        "both coroutines open the file on the AIO pool, and whichever open completes first locks "
-        "first; when the second's LOCK_SH wins, it holds it for 2 s and the first's < 1 s assert "
-        'fails on every engine (upstream 7/26 iouring merge-tier runs and 6/40 in Docker, hybrid '
-        '7/40, #862; macOS upstream 5/18, cargo 2/18, #2728)',
         'tests/swoole_runtime/file_hook/async_file.phpt':
         "its 27 AIO reads finish in about 0.8 ms, and the other coroutine's 1 ms usleep fires only "
         "when they cross a millisecond of the timer's whole-millisecond clock, so the count >= 1 "
@@ -251,16 +236,6 @@ RACY = {'tests/swoole_process/process_exec.phpt':
         "its source port, and the test asserts every worker got more than 4: a binomial draw "
         "that misses for some worker 25% of the time, on every engine (first runs in 258 "
         'merge-tier runs: upstream 59, cargo 66, #3000)',
-        'tests/swoole_server/dispatch_mode_8.phpt':
-        "a random quarter of onConnect calls sleep 0.5 s, so how evenly CO_CONN_LB spreads the "
-        "200 connections across 4 workers depends on where those sleeps land, and the "
-        'standard deviation crosses the < 5 bound on every engine (first runs in 258 merge-tier '
-        'runs: upstream 25, cargo 31; Docker upstream 2/35 at 5.24 and 5.48, #3000)',
-        'tests/swoole_runtime/file_lock/lock_ex.phpt':
-        "both coroutines' flock() calls go to the AIO pool, and when co 2's LOCK_SH lands before "
-        "co 1's LOCK_EX, co 1 blocks until co 2 unlocks, which co 2 does only after its 2 s "
-        "release->pop() has timed out (first runs in 258 merge-tier runs: upstream 11, cargo "
-        '16; Docker upstream 1/38, #3000)',
         'tests/swoole_timer/bug_4794_4.phpt':
         'each side wakes or signals the other process and then prints, so the other one can print '
         'first: the expected 1 before 2, 5 before 6 and 8 before 7 rest on a 25 ms usleep; upstream '
@@ -275,11 +250,7 @@ THREAD_CONTEXT_RACY = {'tests/swoole_coroutine/cancel/throw_exception.phpt':
                        "two coroutines sleep 0.5 s with equal deadlines; while activation's 1 ms "
                        'keep-alive timer is still queued, its removal moves the second sleep to '
                        "the heap's root, so it wakes first on both engines with the same diff "
-                       '(merge tier: upstream failed 4 of 9 re-runs, cargo 10 of 10, #2791)',
-                       'tests/swoole_coroutine/stats.phpt':
-                       "two coroutines both sleep 0.5 s and assert who wakes first, which varies on "
-                       'both engines with the same diff (merge tier: upstream failed 21 of 27 runs, '
-                       'hybrid 37 of 40, #1948)'}
+                       '(merge tier: upstream failed 4 of 9 re-runs, cargo 10 of 10, #2791)'}
 
 
 # Racy only under ASan and UBSan (tools/asan.py), whose slowdown changes the test's timing.
@@ -300,7 +271,6 @@ ENVIRONMENT = frozenset({
     'tests/swoole_curl/exec_twice.phpt',
     'tests/swoole_table/force_unlock.phpt',
     'tests/swoole_coroutine/dnslookup_ipv6.phpt',
-    'tests/swoole_runtime/nonblock.phpt',
     'tests/swoole_client_async/enableSSL.phpt',
 })
 
