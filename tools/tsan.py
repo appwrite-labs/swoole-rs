@@ -46,6 +46,10 @@ def sanitized(reports, name):
     (reports / name).mkdir(parents=True)
     # A worker forked from a threaded process may start threads; TSan would kill it.
     options = f'log_path={reports / name}/report:die_after_fork=0:second_deadlock_stack=1'
+    if name == 'canary':
+        # llvm-symbolizer would inherit the probe's LD_PRELOAD but has no TSan runtime.
+        # The module name is enough to identify the planted race.
+        options += ':symbolize=0'
     return {'TSAN_OPTIONS': options}
 
 

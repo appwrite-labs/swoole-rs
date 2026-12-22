@@ -27,6 +27,13 @@ SUMMARY: ThreadSanitizer: data race crates/thread/src/map.rs:41 in swoole_rs::th
 
 
 class Canary(unittest.TestCase):
+    def test_only_the_preload_probe_runs_without_the_symbolizer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            self.assertIn('symbolize=0', tsan.sanitized(reports, 'canary')['TSAN_OPTIONS'].split(':'))
+            for run in ('cargo', 'upstream', 'cargo-guard'):
+                self.assertNotIn('symbolize=0', tsan.sanitized(reports, run)['TSAN_OPTIONS'].split(':'))
+
     def test_requires_a_data_race_in_the_canary_itself(self):
         with tempfile.TemporaryDirectory() as directory:
             reports = Path(directory)
