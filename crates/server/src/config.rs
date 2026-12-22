@@ -201,6 +201,8 @@ pub struct ServerConfig {
     pub http_autoindex: Setting<bool>,
     pub enable_unsafe_event: Setting<bool>,
     pub enable_delay_receive: Setting<bool>,
+    /// Deliver empty datagrams to the native packet handler.
+    pub enable_empty_packet: Setting<bool>,
     pub enable_reuse_port: Setting<bool>,
     pub reload_async: Setting<bool>,
     pub event_object: Setting<bool>,
@@ -375,6 +377,7 @@ impl Default for ServerConfig {
             http_autoindex: Setting::new(false),
             enable_unsafe_event: Setting::new(false),
             enable_delay_receive: Setting::new(false),
+            enable_empty_packet: Setting::new(false),
             enable_reuse_port: Setting::new(false),
             reload_async: Setting::new(true),
             event_object: Setting::new(false),

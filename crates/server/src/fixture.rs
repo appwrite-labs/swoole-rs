@@ -199,7 +199,11 @@ impl LiveServer {
 
     /// Switch an already accepted connection's listener to SSL for read-path tests.
     pub(crate) fn enable_ssl(&mut self) {
-        self.server.port_mut(0).ssl = true;
+        self.configure_port(|port| port.ssl = true);
+    }
+
+    pub(crate) fn configure_port(&mut self, configure: impl FnOnce(&mut PortConfig)) {
+        configure(self.server.port_mut(0));
         // The exclusive borrow invalidated both published pointers to the port.
         let port = self.server().port_at(0).unwrap();
         self.port_socket()

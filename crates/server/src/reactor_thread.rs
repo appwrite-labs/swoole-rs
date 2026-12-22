@@ -50,7 +50,8 @@ pub(crate) fn packet_received(serv: view::Server<'_>, reactor: Reactor, event: &
 /// datagram in the remaining room.
 fn receive_packets(serv: view::Server<'_>, reactor: Reactor, fd: c_int, buffer: &mut [u8]) -> bool {
     use crate::reactor_entry::DGRAM_HEAD as HEAD;
-    if buffer.len() < HEAD {
+    // A zero-capacity recvfrom would also report a nonempty packet as empty.
+    if buffer.len() <= HEAD {
         return false;
     }
     let state = serv.state();
@@ -85,18 +86,26 @@ fn receive_packets(serv: view::Server<'_>, reactor: Reactor, fd: c_int, buffer: 
             }
             n => Ok(n),
         });
-        let n = match received {
-            Ok(n) => n,
-            Err(accepted) => return accepted,
-        };
-        let Some(length @ 1..) = n.and_then(|n| u32::try_from(n).ok()) else {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN) {
+        let length = match received {
+            // An empty packet was consumed. Only plain datagram listeners can
+            // opt into dispatching it. DTLS needs a record to start a session.
+            Ok(Some(0)) if dtls || !state.config_ref().enable_empty_packet.get() => continue,
+            Ok(Some(n)) => n,
+            Ok(None)
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 return true;
             }
-            log::sys_warning(
-                c"ReactorThread_onPacketReceived",
-                format_args!("recvfrom({fd}) failed"),
-            );
+            Ok(None) => {
+                log::sys_warning(
+                    c"ReactorThread_onPacketReceived",
+                    format_args!("recvfrom({fd}) failed"),
+                );
+                return false;
+            }
+            Err(accepted) => return accepted,
+        };
+        let Ok(length) = u32::try_from(length) else {
             return false;
         };
         pkt.length = length;
@@ -267,6 +276,10 @@ pub(crate) fn send_event(sock: Heap<'_>, head: &DataHead) -> bool {
 mod scan_tests;
 
 #[cfg(test)]
+#[path = "../../../tests/modules/ports/datagrams.rs"]
+mod datagram_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use swoole_rs_corebase::reactor::Events;
@@ -332,8 +345,9 @@ mod tests {
         let (serv, reactor) = (live.server(), live.reactor());
         let (server, _client) = udp_port(&live);
         let fd = std::os::fd::AsRawFd::as_raw_fd(&server);
-        let mut short = [0; size_of::<DgramPacket>() - 1];
-        assert!(!receive_packets(serv, reactor, fd, &mut short));
+        let mut head = [0; size_of::<DgramPacket>()];
+        assert!(!receive_packets(serv, reactor, fd, &mut head[1..]));
+        assert!(!receive_packets(serv, reactor, fd, &mut head));
     }
 
     #[test]

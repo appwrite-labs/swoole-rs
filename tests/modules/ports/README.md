@@ -263,6 +263,23 @@ The close-command retry regression also checks that `getClientInfo()` retains th
 - The unchanged `swoole_server/bug_6196`, `send_after_peer_close`, heartbeat and sendfile PHPTs run through
   the official upstream runner on the built extension.
 
+### Datagram delivery and dispatch keys
+
+Run `cargo test -p swoole-rs-server --lib reactor_thread::datagram_tests` for the
+v6.3.1 cases from `core-tests/src/server/dispatch_dgram_crc.cpp`. Each row names
+the test in [datagrams.rs](datagrams.rs) after its upstream case. The fixture
+uses real nonblocking sockets and captures the packets passed to the factory.
+The native `enable_empty_packet` setting defaults to false. PHP exposes no such
+setting, so the original `empty_datagram.phpt` still skips.
+
+| Upstream suite | Case | Coverage |
+| --- | --- | --- |
+| `DatagramReceiveTest` | `empty_packets_are_dispatched_and_do_not_stop_draining` | UDP, UDP6 and Unix datagram order with delivery enabled |
+| `DatagramReceiveTest` | `empty_packets_are_ignored_by_default_without_stopping_draining` | The same sequence under the default setting |
+| `DatagramIpReceiveTest` | `dtls_empty_packets_do_not_create_sessions_or_stop_draining` | Both IP families and both settings, with no DTLS accept or dispatch |
+| `server` | `udp6_dispatch_key_ignores_text_buffer_history_and_source_port` | The same IPv6 address from three ports |
+| `server` | `unix_dgram_dispatch_key_ignores_padding_and_unnamed_peer_history` | Three padding values and an unnamed sender following a named peer |
+
 ### Accepted socket ownership
 
 The final v6.3.0 `core-tests/src/server/connection_state.cpp` handoff cases run as
