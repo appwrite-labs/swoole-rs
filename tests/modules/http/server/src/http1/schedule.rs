@@ -260,7 +260,13 @@ fn schedule_5() {
 
 /// `TEST(server, schedule_8)`.
 fn schedule_8() {
+    // The last lookup needs an unused slot in the connection table. A key
+    // outside the table takes the fd-modulo fallback instead.
+    const UNUSED_FD: u16 = 9999;
+    let limit = swoole_rs_corebase::max_sockets();
+    swoole_rs_corebase::replace_max_sockets(limit.max(u32::from(UNUSED_FD) + 1));
     let (serv, port, port6) = create(4, DispatchMode::CO_CONN_LB, true);
+    swoole_rs_corebase::replace_max_sockets(limit);
     let port6 = port6.unwrap();
     let worker_num = serv.config().worker_num.get() as usize;
 
@@ -279,7 +285,7 @@ fn schedule_8() {
         counter[schedule_worker(serv, 101, None)] += 1;
     }
 
-    counter[schedule_worker(serv, 9999, None)] += 1;
+    counter[schedule_worker(serv, c_int::from(UNUSED_FD), None)] += 1;
 
     assert_eq!(counter[0], schedule_count + 1);
     assert_eq!(counter[1], schedule_count);

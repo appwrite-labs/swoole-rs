@@ -214,7 +214,7 @@ the `Address::assign` body (crates/clients' `address::assign`).
 | `schedule_1` | `DISPATCH_ROUND` |
 | `schedule_4` | `DISPATCH_IPMOD`: IPv4 and IPv6 connections and a UDP packet in `sw_tg_buffer()` |
 | `schedule_5` | `DISPATCH_UIDMOD` |
-| `schedule_8` | `DISPATCH_CO_CONN_LB` |
+| `schedule_8` | `DISPATCH_CO_CONN_LB`. While creating the server, reserve a table slot for synthetic descriptor 9999 even on hosts with a lower socket limit. |
 | `schedule_9` | `DISPATCH_CO_REQ_LB` (`Worker::coroutine_num`) |
 | `schedule_10` | `DISPATCH_CONCURRENT_LB` (`Worker::concurrency`) |
 
