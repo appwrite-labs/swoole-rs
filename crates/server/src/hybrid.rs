@@ -266,6 +266,7 @@ pub(crate) mod tests {
     thread_local! {
         pub(crate) static DTLS_READ: core::cell::Cell<Option<swoole_rs_corebase::tls::DtlsRead>> = const { core::cell::Cell::new(None) };
         pub(crate) static BASE_PAYLOAD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static PACKETS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
         pub(crate) static FAIL_NOTIFY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         pub(crate) static FAIL_PROCESS_SEND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         pub(crate) static REAL_PROCESS_SEND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -364,6 +365,9 @@ pub(crate) mod tests {
             send: &mut crate::base_factory::SendData,
         ) -> bool {
             let info = send.info();
+            if info.kind == swoole_rs_corebase::ServerEvent::RecvDgram.code() {
+                PACKETS.with_borrow_mut(|packets| packets.push(send.payload().to_vec()));
+            }
             hear(Call::Dispatch(info.fd, info.kind, info.len))
         }
 
