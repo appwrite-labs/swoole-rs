@@ -196,9 +196,9 @@ static FAMILIES: swoole_rs_phpswoole::Families = {
             clients::http_client_minit,
         ],
         name_resolver_minit: clients::php_swoole_name_resolver_minit,
+        name_resolver_rshutdown: clients::php_swoole_name_resolver_rshutdown,
         socket_settings: clients::socket_settings,
         name_resolver_add: clients::php_swoole_name_resolver_add,
-        name_resolver_remove: clients::swoole_name_resolver_php_remove,
         socket_class: clients::socket,
         client_class: clients::client,
         http: swoole_rs_phpswoole::Http {
