@@ -25,6 +25,7 @@ struct Mock {
     socket_fd: Option<c_int>,
     /// The last lookup `async_dispatch` took.
     lookup: Option<Lookup>,
+    fail_dispatch: bool,
     /// The records `free_socket` released, which tests still read: freed with the test.
     freed: Vec<swoole_rs_corebase::reactor::OwnedSocket>,
 }
@@ -256,7 +257,7 @@ fn async_dispatch(lookup: Lookup, request: &crate::resolver::Request) -> bool {
         "dns {} {family}",
         String::from_utf8_lossy(&request.name())
     ));
-    true
+    mock(|m| !m.fail_dispatch)
 }
 // `corebase::tls`'s TLS operations, over its own context.
 fn tls_freeze(owner: &TlsContext) -> Option<TlsSettings> {
@@ -508,13 +509,67 @@ fn async_connect_waits_for_dns_then_connects_the_resolved_address() {
     assert_eq!(connect(client, c"dns.test", 1.0, 0), OK);
     assert!(flag(client, Flag::WaitDns));
     assert_eq!(taken(), ["assign dns.test:80 false", "dns dns.test 2"]);
-    resolved(Handle::raw(client), 0, c"192.0.2.1");
+    let lookup = mock(|m| m.lookup).unwrap();
+    let waiting = Handle::detach_dns(lookup).unwrap();
+    assert_eq!(waiting.0, client);
+    resolved(waiting, 0, c"192.0.2.1");
     assert!(!flag(client, Flag::WaitDns));
     assert_eq!(
         taken(),
         ["assign 192.0.2.1:80 false", "connect Raw", "event Add 1024"]
     );
     free(client);
+}
+
+#[test]
+fn duplicate_dns_connect_keeps_the_first_request_until_close() {
+    for kind in [1, 2] {
+        let client = client(kind, true, true);
+        assert_eq!(connect(client, c"dns.test", 1.0, 0), OK);
+        let handle = Handle::raw(client);
+        let lookup = mock(|m| m.lookup).unwrap();
+        taken();
+        assert_eq!(connect(client, c"dns.test", 2.0, 1), ERR);
+        assert_eq!(log::last_error(), libc::EALREADY);
+        assert_eq!(
+            handle
+                .socket()
+                .read(SocketFields::connect_timeout)
+                .to_bits(),
+            1.0_f64.to_bits()
+        );
+        assert_eq!(handle.get().sock_flags.get(), 0);
+        assert_eq!(taken(), Vec::<String>::new());
+        assert_eq!(mock(|m| m.lookup), Some(lookup));
+        assert!(flag(client, Flag::WaitDns));
+        _ = close(handle);
+        assert!(flag(client, Flag::Closed));
+        assert!(!flag(client, Flag::WaitDns));
+        taken();
+        let request = crate::resolver::Request::new(2, 0, 0, b"dns.test", b"");
+        resolve_completed(lookup, request.get(), 1);
+        assert!(!flag(client, Flag::DnsCompleted));
+        assert_eq!(taken(), Vec::<String>::new());
+        assert!(!dns_lookup(handle));
+        assert_eq!(log::last_error(), libc::EBADF);
+        free(client);
+    }
+}
+
+#[test]
+fn rejected_dns_dispatch_allows_another_attempt() {
+    let client = client(1, true, true);
+    mock(|m| m.fail_dispatch = true);
+    assert_eq!(connect(client, c"dns.test", 1.0, 0), ERR);
+    let rejected = mock(|m| m.lookup).unwrap();
+    mock(|m| m.fail_dispatch = false);
+    assert_eq!(connect(client, c"dns.test", 1.0, 0), OK);
+    let accepted = mock(|m| m.lookup).unwrap();
+    assert_ne!(rejected, accepted);
+    assert!(Handle::detach_dns(rejected).is_none());
+    assert_eq!(Handle::raw(client).get().dns_request.get(), Some(accepted));
+    free(client);
+    assert!(Handle::detach_dns(accepted).is_none());
 }
 
 #[test]
@@ -526,6 +581,7 @@ fn a_lookup_completes_its_awaiting_client_once() {
     let request = crate::resolver::Request::new(2, 0, 0, b"dns.test", b"");
     resolve_completed(lookup, request.get(), 1);
     assert!(!flag(client, Flag::WaitDns) && flag(client, Flag::Closed));
+    assert!(Handle::raw(client).get().dns_request.get().is_none());
     assert_eq!(
         taken(),
         [format!("call Error {ERROR_DNSLOOKUP_RESOLVE_FAILED}")]
@@ -556,7 +612,9 @@ fn failed_resolution_closes_and_reports_once() {
     let client = client(1, true, true);
     connect(client, c"dns.test", 1.0, 0);
     taken();
-    resolved(Handle::raw(client), 1, c"");
+    let lookup = mock(|m| m.lookup).unwrap();
+    let request = crate::resolver::Request::new(2, 0, 0, b"dns.test", b"");
+    resolve_completed(lookup, request.get(), 1);
     assert_eq!(log::last_error(), ERROR_DNSLOOKUP_RESOLVE_FAILED);
     assert!(flag(client, Flag::OnerrorCalled) && flag(client, Flag::Closed));
     assert_eq!(
