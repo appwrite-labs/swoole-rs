@@ -99,6 +99,22 @@ def kept(reports, output):
                 text.write(f'==== {run.name}: {report.name.rsplit(".", 1)[0]} ({report.name})\n{report.read_text(errors="replace")}\n')
 
 
+def check_canary(php, canary, run, out, timeout):
+    """Require the planted race and keep any partial report if PHP times out."""
+    reports = out / 'reports'
+    env = {**run, **sanitized(reports, 'canary'), 'LD_PRELOAD': str(canary)}
+    try:
+        probe = subprocess.run([php, '-n', '-r', ''], timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        print(f'sanitizer run: canary timed out after {timeout}s')
+    else:
+        if probe.returncode >= 0 and canary_reported(reports / 'canary'):
+            return True
+        print(f'sanitizer run: expected a canary data race, PHP returned {probe.returncode}')
+    kept(reports, out / 'phpt' / 'reports.txt')
+    return False
+
+
 def outside_upstream(counts):
     """The reports LIMIT bounds: those in every directory but upstream's runs'."""
     return sum(found for name, found in counts.items() if not name.startswith('upstream'))
@@ -151,11 +167,7 @@ def main():
     subprocess.run(['rustc', '--edition=2024', '--crate-type=cdylib', *rust['RUSTFLAGS'].split(),
                     '-Cunsafe-allow-abi-mismatch=sanitizer', '-o', canary,
                     ROOT / 'tools/tsan_canary.rs'], env={**os.environ, **rust}, check=True)
-    probe = subprocess.run([php / 'bin/php', '-n', '-r', ''], timeout=args.timeout,
-                           env={**run, **sanitized(reports, 'canary'), 'LD_PRELOAD': str(canary)})
-    if probe.returncode < 0 or not canary_reported(reports / 'canary'):
-        print(f'sanitizer run: expected a canary data race, PHP returned {probe.returncode}')
-        kept(reports, OUT / 'phpt' / 'reports.txt')
+    if not check_canary(php / 'bin/php', canary, run, OUT, args.timeout):
         return 1
     shutil.rmtree(reports / 'canary')
 

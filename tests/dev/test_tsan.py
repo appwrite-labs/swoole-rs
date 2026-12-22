@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -27,6 +28,20 @@ SUMMARY: ThreadSanitizer: data race crates/thread/src/map.rs:41 in swoole_rs::th
 
 
 class Canary(unittest.TestCase):
+    def test_timeout_fails_and_retains_the_partial_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reports = root / 'reports'
+            (root / 'phpt').mkdir()
+
+            def timeout(command, **kwargs):
+                (reports / 'canary/report.1').write_text('partial report')
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+            with mock.patch.object(subprocess, 'run', side_effect=timeout):
+                self.assertFalse(tsan.check_canary('php', 'canary.so', {}, root, 5))
+            self.assertIn('partial report', (root / 'phpt/reports.txt').read_text())
+
     def test_only_the_preload_probe_runs_without_the_symbolizer(self):
         with tempfile.TemporaryDirectory() as directory:
             reports = Path(directory)
