@@ -24,7 +24,8 @@ pub trait Effects {
     /// `from`: false fails the receive.
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool;
     /// `buffer->split` on the EOF, each part to `onPackage`: the bytes handed on, or
-    /// `None` when a part failed.
+    /// `None` when a part failed or the connection closed. A live socket
+    /// removed from reads returns the length of the delivered prefix.
     fn split(&mut self, flags: &mut u32) -> Option<usize>;
     /// TLS holds decrypted bytes the kernel no longer reports.
     fn ssl_pending(&mut self, flags: &mut u32) -> bool;
@@ -487,12 +488,12 @@ impl<E: Effects> Recv<'_, E> {
         } else {
             self.effects.split(&mut self.flags)
         };
-        let Some(n) = n.filter(|_| !self.flag(FLAG_REMOVED) || self.flag(FLAG_PAUSED)) else {
+        let Some(n) = n else {
             return Status::Close;
         };
         if n > 0 && n < self.length() {
             self.op(Op::Reduce, n);
-            if self.flag(FLAG_PAUSED) {
+            if self.flag(FLAG_REMOVED) {
                 self.set_offset(0);
                 return Status::Ok;
             }
@@ -522,7 +523,9 @@ impl<E: Effects> Recv<'_, E> {
 /// length loop: each caller's `mode` is a constant, and the loop shares its caller's frame.
 #[inline(always)]
 pub fn recv<E: Effects>(mode: Mode, head: u32, flags: &mut u32, effects: &mut E) -> Status {
-    if *flags & FLAG_PAUSED != 0 {
+    // A stopped EOF reader must keep its pending skip until it can actually
+    // deliver the buffered tail.
+    if *flags & FLAG_PAUSED != 0 || (mode != Mode::Length && *flags & FLAG_REMOVED != 0) {
         return Status::Ok;
     }
     let mut recv = Recv {

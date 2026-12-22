@@ -315,8 +315,17 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
         if !packages.dispatch(r, Package::of(b, start, length)) {
             return false;
         }
-        if r.socket.read(SocketFields::reads_stopped) {
-            if r.owner.is_live(r.socket) && packages.paused() {
+        let (closing, removed, stopped) = r
+            .socket
+            .read(|s| (s.close_deferred(), s.has_left_reactor(), s.reads_stopped()));
+        if closing {
+            return false;
+        }
+        if stopped {
+            if !r.owner.is_live(r.socket) {
+                return false;
+            }
+            if removed || packages.paused() {
                 let end = start + length;
                 paused_at = Some(end);
                 if end < b.len() {
@@ -324,7 +333,6 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
                 }
                 return false;
             }
-            return !r.socket.read(SocketFields::has_left_reactor);
         }
         true
     });
@@ -606,6 +614,77 @@ mod tests {
         assert_eq!(status, -1);
         buffer.dispose();
         drop(reader);
+    }
+
+    #[test]
+    fn split_stops_on_callback_failure_or_removal() {
+        fn fail(p: *const Protocol, s: Socket<'_>, packet: Package<'_>) -> bool {
+            record(p, s, packet);
+            false
+        }
+        fn remove(p: *const Protocol, s: Socket<'_>, packet: Package<'_>) -> bool {
+            s.edit(|fields| fields.removed = true);
+            record(p, s, packet)
+        }
+        let (mut socket, _peer, _reader, mut protocol, mut buffer) = stream(b"");
+        let socket = Socket::new(&mut socket);
+        protocol.package_eof[..2].copy_from_slice(b"\r\n");
+        protocol.package_eof_len = 2;
+        protocol.split_by_eof = true;
+        buffer.append(b"a\r\nb\r\n");
+        protocol.on_package = Some(fail);
+        let owner = std::cell::Cell::new(protocol);
+        assert_eq!(
+            receive(socket, &owner, &mut buffer, Mode::Split, Callbacks, None),
+            Status::Close
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\r\n".to_vec()]));
+
+        buffer.set_offset(0);
+        PACKAGES.with_borrow_mut(Vec::clear);
+        protocol.on_package = Some(remove);
+        owner.set(protocol);
+        assert_eq!(
+            receive(socket, &owner, &mut buffer, Mode::Split, Callbacks, None),
+            Status::Ok
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\r\n".to_vec()]));
+        assert_eq!(buffer.view(), b"b\r\n");
+        assert_eq!(buffer.offset(), 0);
+
+        protocol.on_package = Some(record);
+        owner.set(protocol);
+        assert_eq!(client_recv::<false>(&owner, socket, &mut buffer), 0);
+        assert_eq!(
+            receive(socket, &owner, &mut buffer, Mode::Split, Callbacks, None),
+            Status::Ok
+        );
+        assert_eq!(buffer.view(), b"b\r\n");
+        socket.edit(|s| s.removed = false);
+        assert_eq!(client_recv::<false>(&owner, socket, &mut buffer), 0);
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\r\n".to_vec(), b"b\r\n".to_vec()]));
+        assert_eq!(buffer.len(), 0);
+        buffer.dispose();
+    }
+
+    #[test]
+    fn split_stops_when_a_callback_defers_close() {
+        fn close(p: *const Protocol, s: Socket<'_>, packet: Package<'_>) -> bool {
+            s.edit(SocketFields::defer_close);
+            record(p, s, packet)
+        }
+        let (mut socket, _peer, _reader, mut protocol, mut buffer) = stream(b"a\nb\n");
+        protocol.package_eof[0] = b'\n';
+        protocol.package_eof_len = 1;
+        protocol.split_by_eof = true;
+        protocol.on_package = Some(close);
+        let owner = std::cell::Cell::new(protocol);
+        assert_eq!(
+            client_recv::<false>(&owner, Socket::new(&mut socket), &mut buffer),
+            -1
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\n".to_vec()]));
+        buffer.dispose();
     }
 
     #[test]
