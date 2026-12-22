@@ -10,6 +10,7 @@ mod owner;
 mod wrapper;
 pub use crate::sys::Deadline;
 pub use owner::Owner;
+pub(crate) use owner::owns_alarm;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};

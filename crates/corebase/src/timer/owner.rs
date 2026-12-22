@@ -116,6 +116,13 @@ extern "C" fn alarm(_signo: c_int) {
     swr_v1_core_set_signal_alarm(true);
 }
 
+/// A system timer can predate a temporary reactor and outlive it.
+pub(crate) fn owns_alarm() -> bool {
+    use crate::process::signal_upstream::{Handler, get};
+    super::wrapper::current().is_some_and(|timer| !matches!(timer.backend.get(), MANUAL | REACTOR))
+        && get(libc::SIGALRM) == Handler::new(alarm)
+}
+
 /// `swoole::Timer`. Callbacks re-enter it, so every mutable field is a `Cell`, and the
 /// queue a boxed one that [`Owner::lend`] takes out only for a queue operation, never
 /// across a callback or destructor.
