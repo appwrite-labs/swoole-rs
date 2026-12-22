@@ -27,7 +27,7 @@ pub(crate) fn owns_alarm() -> bool {
     wrapper::current().is_some_and(Owner::owns_alarm)
 }
 
-/// Disarm ITIMER_REAL before resetting signals, even if another handler took SIGALRM.
+/// Disarm `ITIMER_REAL` before resetting signals, even if another handler took `SIGALRM`.
 pub(crate) fn free_system_timer() {
     if wrapper::current().is_some_and(Owner::uses_system_timer) {
         swoole_timer_free();
