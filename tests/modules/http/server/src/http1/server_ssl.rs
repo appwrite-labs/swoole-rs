@@ -17,8 +17,11 @@ use super::*;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use swoole_rs_clients::client::{self as native, Flag, Handle, Owner};
+use swoole_rs_corebase::tls::{Text, Value};
+use swoole_rs_ffi::ErrorCode;
 
 const PACKET: &[u8] = b"hello world\n";
+const RECV_TIMEOUT: f64 = 10.0;
 const TEST_HOST6: &str = "::1";
 const SW_SOCK_UDP: c_int = 2;
 const SW_SOCK_UDP6: c_int = 4;
@@ -163,11 +166,15 @@ impl SyncClient {
     }
 
     fn connect(&mut self, host: &str, port: c_int) -> bool {
+        self.connect_timeout(host, port, -1.0)
+    }
+
+    fn connect_timeout(&mut self, host: &str, port: c_int, timeout: f64) -> bool {
         if self.connected || !self.created {
             return false;
         }
         let host = CString::new(host).unwrap();
-        if !native::connect(self.handle(), &host, port, -1.0, self.dgram.into()) {
+        if !native::connect(self.handle(), &host, port, timeout, self.dgram.into()) {
             return false;
         }
         self.connected = true;
@@ -267,24 +274,73 @@ fn tls_server(mode: c_int, level: c_int, cert: &str, key: &str) -> (Server, Port
     (serv, port)
 }
 
+fn verify_server_name(port: c_int) {
+    for host in [TEST_HOST, "localhost"] {
+        let mut verified = SyncClient::new(SW_SOCK_TCP);
+        assert!(verified.enable_ssl_encrypt());
+        {
+            let context = verified.handle().client().tls_context().unwrap();
+            let mut settings = context.borrow_configuration();
+            assert!(settings.set_text(Text::Cafile, ssl_file("ca.crt").as_bytes()));
+            settings.set_value(Value::VerifyPeer(true));
+        }
+        let connected = verified.connect_timeout(host, port, RECV_TIMEOUT);
+        if host == TEST_HOST {
+            check(connected, "the certificate matches TEST_HOST");
+        } else {
+            check(!connected, "the certificate does not match localhost");
+            check(
+                last_error() == ErrorCode::SW_ERROR_SSL_VERIFY_FAILED as c_int,
+                "swoole_get_last_error() == SW_ERROR_SSL_VERIFY_FAILED",
+            );
+        }
+    }
+}
+
+/// The server may send one fragmented fatal alert before EOF or a TCP reset.
+fn check_plaintext_rejection(client: &SyncClient) {
+    let mut response = [0_u8; 8];
+    let mut len = 0;
+    while len < response.len() {
+        let n = client.recv(&mut response[len..]);
+        if n <= 0 {
+            check(
+                n == 0 || swoole_rs_corebase::sys::errno() == libc::ECONNRESET,
+                "expected EOF or ECONNRESET",
+            );
+            break;
+        }
+        len += usize::try_from(n).unwrap();
+    }
+    if len > 0 {
+        assert_eq!(len, 7);
+        check(
+            matches!(&response[..len], [0x15, 0x03, _, 0, 2, 2, _]),
+            "expected one fatal TLS alert",
+        );
+    }
+}
+
 fn ssl_start(serv: view::Server<'_>) {
     start_client(Server(serv.raw()), |serv| {
         let port = serv.get_primary_port();
         check(port.config().ssl, "port->ssl == 1");
+        let port = port.config().port.get();
+        verify_server_name(port);
 
         let mut c = SyncClient::new(SW_SOCK_TCP);
-        c.connect(TEST_HOST, port.config().port.get());
-        c.enable_ssl_encrypt();
-        c.send(PACKET);
+        assert!(c.connect_timeout(TEST_HOST, port, RECV_TIMEOUT));
+        assert!(c.enable_ssl_encrypt());
+        assert_eq!(c.send(PACKET), i64::try_from(PACKET.len()).unwrap());
         let mut buf = [0_u8; 1024];
         c.recv(&mut buf);
         c.close();
 
         // bad SSL connection, send plain text packet to SSL server
         let mut c2 = SyncClient::new(SW_SOCK_TCP);
-        c2.connect(TEST_HOST, port.config().port.get());
-        c2.send(PACKET);
-        assert_eq!(c2.recv(&mut buf), 0);
+        assert!(c2.connect_timeout(TEST_HOST, port, RECV_TIMEOUT));
+        assert_eq!(c2.send(PACKET), i64::try_from(PACKET.len()).unwrap());
+        check_plaintext_rejection(&c2);
         c2.close();
 
         kill_pid(serv.get_master_pid());
