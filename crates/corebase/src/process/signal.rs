@@ -402,9 +402,17 @@ pub fn swoole_signal_isset(signo: c_int) -> bool {
     slot(signo).is_some_and(|slot| slot.handler.load(Relaxed) != 0 && slot.activated.load(Relaxed))
 }
 
-/// Empties the table (upstream's `sw_memset_zero(signals, sizeof(signals))`).
+// The system timer owns its native SIGALRM until it disarms ITIMER_REAL.
+// Clearing either the disposition or the slot first can terminate the process.
+pub(super) fn clearable() -> impl Iterator<Item = &'static Slot> {
+    SIGNALS.iter().filter(|slot| {
+        c_int::from(slot.signo.load(Relaxed)) != libc::SIGALRM || !crate::timer::owns_alarm()
+    })
+}
+
+/// Empties the table except for a live system timer.
 pub fn signal_reset() {
-    SIGNALS.iter().for_each(Slot::reset);
+    clearable().for_each(Slot::reset);
 }
 
 /// `swoole_signal_clear` without signalfd or kqueue: restores `SIG_DFL` for every
@@ -424,7 +432,7 @@ pub(super) fn has_native_handler(signo: c_int) -> bool {
 
 /// Restore the default disposition of active signals handled through sigaction.
 pub(super) fn clear_actions(native: impl Fn(c_int) -> bool) {
-    for slot in &SIGNALS {
+    for slot in clearable() {
         let signo = c_int::from(slot.signo.load(Relaxed));
         if slot.activated.load(Relaxed) && native(signo) {
             set_action(signo, usize::MAX, true, false);
@@ -515,6 +523,53 @@ mod tests {
     }
     fn with_reactor() -> bool {
         true
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sigaction or setitimer")]
+    fn system_timer_survives_temporary_signal_cleanup() {
+        if crate::utilities::isolated_process::run_in_child(
+            "process::signal::tests::system_timer_survives_temporary_signal_cleanup",
+        ) {
+            return;
+        }
+        let _state = crate::process::signal_state_lock();
+        assert!(crate::swr_v1_core_init());
+        let alarm = libc::SIGALRM;
+        let disposition = || sigaction(alarm, None).unwrap().sa_sigaction;
+        let _timer = crate::timer::add_fn(60_000, true, || {}).unwrap();
+        let installed = disposition();
+        assert_ne!(installed, libc::SIG_DFL);
+        _ = crate::process::signal_upstream::set(libc::SIGUSR1, Handler::new(record), false);
+        crate::process::signal_upstream::clear();
+        assert!(!swoole_signal_isset(libc::SIGUSR1));
+        assert!(swoole_signal_isset(alarm));
+        assert_eq!(disposition(), installed);
+        crate::swoole_clean();
+        assert!(!swoole_signal_isset(alarm));
+        assert_eq!(disposition(), libc::SIG_DFL);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no sigaction or setitimer")]
+    fn release_system_timer_with_a_replaced_handler() {
+        if crate::utilities::isolated_process::run_in_child(
+            "process::signal::tests::release_system_timer_with_a_replaced_handler",
+        ) {
+            return;
+        }
+        let _state = crate::process::signal_state_lock();
+        assert!(crate::swr_v1_core_init());
+        let _timer = crate::timer::add_fn(60_000, true, || {}).unwrap();
+        let alarm = libc::SIGALRM;
+        let replacement = Handler::new(record);
+        _ = crate::process::signal_upstream::set(alarm, replacement, false);
+        assert!(!crate::timer::owns_alarm());
+        crate::timer::free_system_timer();
+        assert!(!crate::timer::swoole_timer_is_available());
+        assert_eq!(crate::process::signal_upstream::get(alarm), replacement);
+        crate::swoole_clean();
+        assert_eq!(sigaction(alarm, None).unwrap().sa_sigaction, libc::SIG_DFL);
     }
 
     #[test]

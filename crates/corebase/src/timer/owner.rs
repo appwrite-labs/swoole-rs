@@ -286,6 +286,15 @@ impl Owner {
         }
     }
 
+    pub(super) fn uses_system_timer(&self) -> bool {
+        !matches!(self.backend.get(), MANUAL | REACTOR)
+    }
+
+    pub(super) fn owns_alarm(&self) -> bool {
+        use crate::process::signal_upstream::{Handler, get};
+        self.uses_system_timer() && get(libc::SIGALRM) == Handler::new(alarm)
+    }
+
     /// Whether a reactor drives this timer: its backend is the reactor's.
     pub(crate) fn driven(&self) -> bool {
         self.reactor.get().is_some()

@@ -22,6 +22,18 @@ pub use wrapper::{
 };
 pub use wrapper::{swoole_timer_exists, swoole_timer_get};
 
+/// A system timer can predate a temporary reactor and outlive it.
+pub(crate) fn owns_alarm() -> bool {
+    wrapper::current().is_some_and(Owner::owns_alarm)
+}
+
+/// Disarm `ITIMER_REAL` before resetting signals, even if another handler took `SIGALRM`.
+pub(crate) fn free_system_timer() {
+    if wrapper::current().is_some_and(Owner::uses_system_timer) {
+        swoole_timer_free();
+    }
+}
+
 /// Smallest interval accepted by Swoole's millisecond timers.
 pub const MIN_MS: i32 = 1;
 pub const MIN_SEC: f64 = MIN_MS as f64 / 1000.0;

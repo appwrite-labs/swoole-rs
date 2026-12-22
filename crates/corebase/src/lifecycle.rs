@@ -186,6 +186,7 @@ pub fn swoole_is_main_thread() -> bool {
 /// logger and the memory pool, and `SwooleG` last.
 pub fn swoole_clean() {
     crate::hook::clear();
+    crate::timer::free_system_timer();
     crate::process::signal_upstream::clear();
     swoole_thread_clean(true);
     crate::utilities::process_logger()
