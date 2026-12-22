@@ -17,6 +17,7 @@ use std::ffi::CString;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::{mem, ptr, thread};
 use swoole_rs_corebase::lent::lend_spare;
+use swoole_rs_corebase::reactor::TimeoutKind;
 
 const TEST_STR: &[u8] = b"hello world, hello swoole\n";
 const TEST_STR2: &[u8] = b"I am Rango\n";
@@ -361,12 +362,13 @@ fn random_bytes(n: usize) -> Vec<u8> {
 /// `get_jpg_file()`: a file of the jpg's size, and its path.
 fn jpg_file(name: &str) -> (CString, Vec<u8>) {
     let content = random_bytes(TEST_JPG_SIZE);
-    let path = format!(
-        "/tmp/swoole-rs-uring-socket-{name}-{}.jpg",
-        std::process::id()
-    );
-    std::fs::write(&path, &content).unwrap();
-    (CString::new(path).unwrap(), content)
+    (data_file(&format!("{name}.jpg"), &content), content)
+}
+
+fn data_file(name: &str, content: &[u8]) -> CString {
+    let path = format!("/tmp/swoole-rs-uring-socket-{}-{name}", std::process::id());
+    std::fs::write(&path, content).unwrap();
+    CString::new(path).unwrap()
 }
 
 /// Upstream's two coroutines: `server` on this thread's ring, `client` on another's.
@@ -773,12 +775,18 @@ fn writevall_and_readvall() {
     );
 }
 
-/// `sendfile(file, 0, 0)`: length 0 is to the end of the file, which
-/// `UringSocket::sendfile`'s caller resolves to the file's size before the transfer.
+/// An endpoint for the public socket methods, including file range validation
+/// and descriptor release. The owner takes over one end of `socketpair`.
+fn endpoint(fd: c_int) -> OwnedCo {
+    let socket = crate::co_socket::over(fd);
+    socket.co().with_extra(|extra| extra.uring = Some(&HOST));
+    socket
+}
+
 #[test]
 fn sendfile_() {
     let pairs = socketpair();
-    let (file, content) = jpg_file("sendfile");
+    let (file, _) = jpg_file("sendfile");
     run_pair(
         || {
             let mut data = vec![0_u8; 250_000];
@@ -788,13 +796,70 @@ fn sendfile_() {
             assert!(result > 0);
         },
         || {
-            let sock = Sock::new(pairs[0]);
-            let fd = unsafe { libc::open(file.as_ptr(), libc::O_RDONLY) };
-            assert!(fd >= 0, "open");
-            let result = sendfile(&sock.ops(), fd, 0, content.len());
-            unsafe { libc::close(fd) };
-            drop(sock);
+            let sock = endpoint(pairs[0]);
+            let result = sock.co().sendfile(&file, 0, 0);
+            assert!(sock.co().close());
             assert!(result);
+        },
+    );
+    std::fs::remove_file(file.to_str().unwrap()).unwrap();
+}
+
+#[test]
+fn sendfile_range() {
+    let file = data_file("ranges", b"0123456789");
+    with_engine(|| {
+        for (offset, length, expected) in [(2, 3, b"234"), (7, 0, b"789"), (7, 4, b"789")] {
+            let [tx, rx] = socketpair();
+            let (sender, receiver) = (endpoint(tx), endpoint(rx));
+            let (writer, reader) = (sender.co(), receiver.co());
+            reader.set_timeout(1.0, TimeoutKind::READ);
+
+            for (start, count) in [(10, 0), (11, 2)] {
+                assert!(!writer.sendfile(&file, start, count));
+                assert_eq!(writer.err_code(), libc::EINVAL);
+            }
+            let complete = length != 4;
+            assert_eq!(writer.sendfile(&file, offset, length), complete);
+            assert_eq!(writer.err_code(), if complete { 0 } else { libc::EIO });
+            assert!(writer.close());
+
+            let mut data = [0; 20];
+            let n = lend_spare(&mut data, |out| reader.recv_all(out)).0.unwrap();
+            assert_eq!(&data[..n], expected);
+        }
+    });
+    std::fs::remove_file(file.to_str().unwrap()).unwrap();
+}
+
+#[test]
+fn sendfile_under_backpressure() {
+    let payload: Vec<_> = (0..=250_u8).cycle().take(96 * 1024).collect();
+    let file = data_file("backpressure", &payload);
+    let [tx, rx] = socketpair();
+    run_pair(
+        || {
+            let receiver = endpoint(rx);
+            let reader = receiver.co();
+            reader.set_timeout(2.0, TimeoutKind::READ);
+            thread::sleep(std::time::Duration::from_millis(20));
+            let mut data = vec![0; payload.len()];
+            let n = lend_spare(&mut data, |out| reader.recv_all(out)).0;
+            assert_eq!(n, Some(payload.len()));
+            assert_eq!(data, payload);
+            assert!(reader.close());
+        },
+        || {
+            let sender = endpoint(tx);
+            let writer = sender.co();
+            writer
+                .net(|s| s.set_kernel_buffer_size(false, true, 4096))
+                .unwrap()
+                .unwrap();
+            writer.set_timeout(1.0, TimeoutKind::WRITE);
+            assert!(writer.sendfile(&file, 0, payload.len()));
+            assert_eq!(writer.err_code(), 0);
+            assert!(writer.close());
         },
     );
     std::fs::remove_file(file.to_str().unwrap()).unwrap();
