@@ -159,6 +159,14 @@ pub(super) mod net {
         mock(|m| m.sent.push(data.to_vec()));
         count(io("send_sync", data.len()))
     }
+    pub(in super::super) fn recvfrom(
+        _: Socket<'_>,
+        spare: &mut Spare<'_>,
+        _: c_int,
+        _: &mut SocketAddress,
+    ) -> Option<usize> {
+        receive("recvfrom", spare)
+    }
     pub(in super::super) fn recvfrom_sync(
         _: Socket<'_>,
         spare: &mut Spare<'_>,
@@ -293,6 +301,7 @@ fn new_client(kind: c_int, is_async: bool) -> *mut Client {
         with_buffer: with_thread_buffer,
         recv: net::recv,
         recv_sync: net::recv_sync,
+        recvfrom: net::recvfrom,
         recvfrom_sync: net::recvfrom_sync,
         send_sync: net::send_sync,
         sendfile_sync,
@@ -910,9 +919,13 @@ fn empty_datagram_is_delivered_and_read_failure_is_silent() {
     let handle = Handle::raw(client);
     mock(|m| m.io = vec![0]);
     assert!(on_datagram(handle));
-    let read = format!("recvfrom_sync {BUFFER_SIZE_UDP}");
+    let read = format!("recvfrom {BUFFER_SIZE_UDP}");
     assert_eq!(taken(), [&read, "call Receive 0"]);
-    mock(|m| m.io = vec![-1]);
+    mock(|m| m.io = vec![-1, -1]);
+    set_errno(libc::EAGAIN);
+    assert!(on_datagram(handle));
+    assert_eq!(taken(), [read.as_str()]);
+    set_errno(libc::EIO);
     assert!(!on_datagram(handle));
     assert_eq!(taken(), [read]);
     free(client);

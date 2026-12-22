@@ -70,8 +70,8 @@ The SOCKS5 handshake is handed the bytes the read wrote.
 
 ## network/client.cpp in Rust
 
-`core-tests/src/network/client.cpp` no longer builds. `client.rs` holds its 43
-TESTs, one function each with upstream's name, inputs, ports and expected values:
+`core-tests/src/network/client.cpp` no longer builds. `client.rs` mirrors the
+TESTs, one function each with upstream's name, inputs, ports and expected values.
 TEST `client.<name>` is the case `client.<name>` (function `<name>`). The case
 binary is the hooks one (`tests/modules/hooks/system`, which includes this file),
 so `hooks-system-rust` builds and runs it over
