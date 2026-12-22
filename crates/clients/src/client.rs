@@ -987,7 +987,7 @@ pub fn close(this: Handle<'_>) -> bool {
     let saved = this.socket();
     if let Some(lookup) = this.get().dns_request.get() {
         // A worker can finish after close. Detach before any client callbacks.
-        _ = awaiting(lookup);
+        _ = Handle::detach_dns(lookup);
         this.set(Flag::WaitDns, false);
     }
     if this.flag(Flag::OpenSsl)
@@ -1248,32 +1248,16 @@ fn dns_lookup(this: Handle<'_>) -> bool {
         log::set_last_error(libc::EBADF);
         return false;
     }
-    if this.get().dns_request.get().is_some() {
-        log::set_last_error(libc::EALREADY);
-        return false;
-    }
     // The request copies the host's bytes, so nothing points into it once it is back.
     let request = this.get().server_host.with_taken(|host| {
         let name = host.as_deref().map_or(&b""[..], CStr::to_bytes);
         crate::resolver::Request::new(this.get().domain, 0, 0, name, b"")
     });
-    let id = LAST_LOOKUP.get() + 1;
-    LAST_LOOKUP.set(id);
-    // The entry lives until completion, dispatch failure or client close.
-    #[cfg_attr(
-        protocol_buffer_lint,
-        expect(
-            clippy::disallowed_methods,
-            reason = "one registry entry per pending local DNS lookup, removed on completion or client teardown"
-        )
-    )]
-    with_awaiting(|awaiting| awaiting.push((id, Handle::raw(this.0))));
-    let lookup = Lookup(id);
-    this.get().dns_request.set(Some(lookup));
+    let lookup = this.attach_dns();
     // The pool's copy holds its own reference to the request.
     let dispatched = (this.get().socket_ops.dispatch_dns)(lookup, &request);
     if !dispatched {
-        _ = awaiting(lookup);
+        _ = Handle::detach_dns(lookup);
     }
     dispatched
 }
@@ -1304,28 +1288,47 @@ thread_local! {
     static LAST_LOOKUP: Cell<usize> = const { Cell::new(0) };
     /// The clients awaiting a lookup on this thread, each with its lookup's id;
     /// closing a client drops its entry.
-    static AWAITING: Cell<Vec<(usize, Handle<'static>)>> = const { Cell::new(Vec::new()) };
+    static AWAITING: Cell<Vec<(Lookup, Handle<'static>)>> = const { Cell::new(Vec::new()) };
 }
 
-/// `f` over the clients awaiting a lookup, taken out and put back.
-fn with_awaiting<R>(f: impl FnOnce(&mut Vec<(usize, Handle<'static>)>) -> R) -> R {
-    AWAITING.with(|slot| slot.with_taken(f))
+impl Handle<'_> {
+    /// Register this open client until completion, dispatch failure or close.
+    fn attach_dns(self) -> Lookup {
+        let lookup = Lookup(LAST_LOOKUP.get() + 1);
+        LAST_LOOKUP.set(lookup.0);
+        #[cfg_attr(
+            protocol_buffer_lint,
+            expect(
+                clippy::disallowed_methods,
+                reason = "one registry entry per pending local DNS lookup, removed on completion or client teardown"
+            )
+        )]
+        AWAITING.with(|slot| {
+            slot.with_taken(|pending| pending.push((lookup, Handle::raw(self.0))));
+        });
+        self.get().dns_request.set(Some(lookup));
+        lookup
+    }
 }
 
-/// Detach the lookup and return its client, if still open.
-fn awaiting(lookup: Lookup) -> Option<Handle<'static>> {
-    with_awaiting(|awaiting| {
-        let at = awaiting.iter().position(|&(id, _)| id == lookup.0)?;
-        let this = awaiting.swap_remove(at).1;
+impl Handle<'static> {
+    /// Remove both sides of the association before the client can call user code.
+    fn detach_dns(lookup: Lookup) -> Option<Self> {
+        let this = AWAITING.with(|slot| {
+            slot.with_taken(|pending| {
+                let at = pending.iter().position(|&(id, _)| id == lookup)?;
+                Some(pending.swap_remove(at).1)
+            })
+        })?;
         this.get().dns_request.set(None);
         Some(this)
-    })
+    }
 }
 
 /// Completes a client's DNS lookup on its reactor thread, while the pool still
 /// owns the request. A client closed meanwhile is not reached.
 fn resolve_completed(lookup: Lookup, request: &ResolverRequest, error: c_int) {
-    let Some(this) = awaiting(lookup) else {
+    let Some(this) = Handle::detach_dns(lookup) else {
         return;
     };
     let address = crate::resolver::address(request);
@@ -1336,6 +1339,11 @@ fn resolve_completed(lookup: Lookup, request: &ResolverRequest, error: c_int) {
 /// Whether it connected, or, async, began to.
 #[must_use]
 pub fn connect(this: Handle<'_>, host: &CStr, port: c_int, timeout: f64, flags: c_int) -> bool {
+    // The pending lookup still needs the first call's timeout and UDP flags.
+    if this.get().dns_request.get().is_some() {
+        log::set_last_error(libc::EALREADY);
+        return false;
+    }
     if !this.flag(Flag::Stream) {
         udp_connect(this, host, port, timeout, flags)
     } else if this.flag(Flag::Async) {

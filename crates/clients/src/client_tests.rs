@@ -500,7 +500,10 @@ fn async_connect_waits_for_dns_then_connects_the_resolved_address() {
     assert_eq!(connect(client, c"dns.test", 1.0, 0), OK);
     assert!(flag(client, Flag::WaitDns));
     assert_eq!(taken(), ["assign dns.test:80 false", "dns dns.test 2"]);
-    resolved(Handle::raw(client), 0, c"192.0.2.1");
+    let lookup = mock(|m| m.lookup).unwrap();
+    let waiting = Handle::detach_dns(lookup).unwrap();
+    assert_eq!(waiting.0, client);
+    resolved(waiting, 0, c"192.0.2.1");
     assert!(!flag(client, Flag::WaitDns));
     assert_eq!(
         taken(),
@@ -514,12 +517,22 @@ fn duplicate_dns_connect_keeps_the_first_request_until_close() {
     for kind in [1, 2] {
         let client = client(kind, true, true);
         assert_eq!(connect(client, c"dns.test", 1.0, 0), OK);
+        let handle = Handle::raw(client);
         let lookup = mock(|m| m.lookup).unwrap();
-        assert_eq!(connect(client, c"dns.test", 1.0, 0), ERR);
+        taken();
+        assert_eq!(connect(client, c"dns.test", 2.0, 1), ERR);
         assert_eq!(log::last_error(), libc::EALREADY);
+        assert_eq!(
+            handle
+                .socket()
+                .read(SocketFields::connect_timeout)
+                .to_bits(),
+            1.0_f64.to_bits()
+        );
+        assert_eq!(handle.get().sock_flags.get(), 0);
+        assert_eq!(taken(), Vec::<String>::new());
         assert_eq!(mock(|m| m.lookup), Some(lookup));
         assert!(flag(client, Flag::WaitDns));
-        let handle = Handle::raw(client);
         _ = close(handle);
         assert!(flag(client, Flag::Closed));
         assert!(!flag(client, Flag::WaitDns));
@@ -544,10 +557,10 @@ fn rejected_dns_dispatch_allows_another_attempt() {
     assert_eq!(connect(client, c"dns.test", 1.0, 0), OK);
     let accepted = mock(|m| m.lookup).unwrap();
     assert_ne!(rejected, accepted);
-    assert!(awaiting(rejected).is_none());
+    assert!(Handle::detach_dns(rejected).is_none());
     assert_eq!(Handle::raw(client).get().dns_request.get(), Some(accepted));
     free(client);
-    assert!(awaiting(accepted).is_none());
+    assert!(Handle::detach_dns(accepted).is_none());
 }
 
 #[test]
@@ -590,7 +603,9 @@ fn failed_resolution_closes_and_reports_once() {
     let client = client(1, true, true);
     connect(client, c"dns.test", 1.0, 0);
     taken();
-    resolved(Handle::raw(client), 1, c"");
+    let lookup = mock(|m| m.lookup).unwrap();
+    let request = crate::resolver::Request::new(2, 0, 0, b"dns.test", b"");
+    resolve_completed(lookup, request.get(), 1);
     assert_eq!(log::last_error(), ERROR_DNSLOOKUP_RESOLVE_FAILED);
     assert!(flag(client, Flag::OnerrorCalled) && flag(client, Flag::Closed));
     assert_eq!(
