@@ -20,11 +20,20 @@ pub extern "C" fn swr_v1_curl_check_handle(cp: Easy<'_>, exclusive: bool, requir
 }
 
 pub(super) fn check_handle(cp: Easy<'_>, exclusive: bool, required: bool) -> bool {
-    let shut_down = swoole_rs_phpswoole::globals().req_status.get()
-        == swoole_rs_phpswoole::ReqStatus::RshutdownEnd;
-    if !exclusive || shut_down || host::current().is_null() {
-        return true;
-    }
+    !exclusive || !in_coroutine() || check_owner(cp, required, true)
+}
+
+// A direct multi call also requires a registered easy handle outside a coroutine.
+pub(super) fn check_multi_easy(cp: Easy<'_>) -> bool {
+    check_owner(cp, true, in_coroutine())
+}
+
+fn in_coroutine() -> bool {
+    swoole_rs_phpswoole::globals().req_status.get() != swoole_rs_phpswoole::ReqStatus::RshutdownEnd
+        && !host::current().is_null()
+}
+
+fn check_owner(cp: Easy<'_>, required: bool, check_binding: bool) -> bool {
     let Some(handle) = crate::owner(cp) else {
         if required {
             swoole_rs_corebase::log::set_last_error(PHP_FATAL_ERROR);
@@ -36,7 +45,7 @@ pub(super) fn check_handle(cp: Easy<'_>, exclusive: bool, required: bool) -> boo
         }
         return true;
     };
-    let Some(multi) = handle.multi() else {
+    let Some(multi) = handle.multi().filter(|_| check_binding) else {
         return true;
     };
     drop(handle);

@@ -74,7 +74,6 @@ unsafe extern "C" {
         handle: PhpMulti<'_>,
         easy: crate::php_handle::PhpHandle<'_>,
     );
-    safe fn swoole_curl_multi_is_in_coroutine(handle: PhpMulti<'_>) -> bool;
     safe fn swoole_curl_multi_release_engine(handle: PhpMulti<'_>);
     safe fn swoole_curl_multi_release_push(handle: PhpMulti<'_>);
     safe fn swoole_curl_multi_set_number(
@@ -207,8 +206,7 @@ fn wrong_operation(message: &std::ffi::CStr) {
 }
 
 fn engine(handle: PhpMulti<'_>) -> Option<&Multi> {
-    let multi =
-        swoole_curl_multi_engine(handle).filter(|_| swoole_curl_multi_is_in_coroutine(handle));
+    let multi = swoole_curl_multi_engine(handle);
     if multi.is_none() {
         wrong_operation(c"The given object is not a valid coroutine CurlMultiHandle object");
     }
@@ -234,7 +232,7 @@ fn remove(call: &Call<'_>) {
 }
 
 fn membership(call: &Call<'_>, add: bool) {
-    use crate::php_handle::{checked, object_argument, swoole_curl_easy};
+    use crate::php_handle::{object_argument, swoole_curl_easy};
     use swoole_rs_curl_sys::CURLM_BAD_EASY_HANDLE;
 
     if call.arity(2, 2).is_err() {
@@ -244,7 +242,7 @@ fn membership(call: &Call<'_>, add: bool) {
     let Some(easy) = object_argument(call, 2) else {
         return;
     };
-    if add && !checked(easy, true) {
+    if !crate::php::check_multi_easy(swoole_curl_easy(easy)) {
         swoole_curl_multi_set_error(handle, CURLM_BAD_EASY_HANDLE);
         call.set_long(i64::from(CURLM_BAD_EASY_HANDLE));
         return;
