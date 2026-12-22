@@ -319,7 +319,7 @@ mod ported;
 pub(crate) mod tests {
     use super::*;
     use crate::buffered::recv_buffered;
-    use core::ffi::c_void;
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use swoole_rs_corebase::lent::lend_spare;
 
@@ -334,52 +334,52 @@ pub(crate) mod tests {
         receives: usize,
     }
 
-    thread_local! {
-        /// The running test's fake, which the test host's members reach.
-        static FAKE: core::cell::Cell<*mut c_void> = const { core::cell::Cell::new(core::ptr::null_mut()) };
-    }
-
-    fn context() -> *mut c_void {
-        FAKE.get()
-    }
-
-    unsafe fn fake<'a>(context: *mut c_void) -> &'a mut Fake {
-        unsafe { &mut *context.cast::<Fake>() }
-    }
-
-    /// A 4-byte big-endian body length after a 2-byte tag.
-    unsafe extern "C" fn package_length(
-        _: *mut c_void,
-        at: *const u8,
-        length: u32,
-        _: *mut u32,
-    ) -> isize {
-        if length < 6 {
-            return 0;
+    impl Fake {
+        fn new(chunks: &[&[u8]], size: usize) -> Self {
+            Self {
+                storage: vec![0; size],
+                buffer: ReadBuffer {
+                    length: 0,
+                    size,
+                    offset: 0,
+                },
+                chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
+                failures: Vec::new(),
+                timed_out: false,
+                gets: 0,
+                receives: 0,
+            }
         }
-        let bytes = unsafe { core::slice::from_raw_parts(at.add(2), 4) };
-        6 + (u32::from_be_bytes(bytes.try_into().unwrap())).c_cast::<isize>()
+
+        fn stats(&self) -> (usize, usize, usize, libc::off_t) {
+            (
+                self.gets,
+                self.receives,
+                self.buffer.length,
+                self.buffer.offset,
+            )
+        }
     }
 
-    unsafe fn fail(context: *mut c_void, kind: super::Failure) {
-        unsafe { fake(context) }.failures.push(kind);
+    thread_local! {
+        static FAKE: RefCell<Fake> = RefCell::new(Fake::new(&[], 0));
     }
 
     fn socket_for(
-        fake: &mut Fake,
+        fake: Fake,
         length_check: bool,
         eof: &[u8],
         max_length: u32,
     ) -> crate::co_socket::TestSocket {
         crate::co_io::test_host::install();
         let mut socket = crate::co_socket::TestSocket::new();
-        FAKE.set(core::ptr::from_mut(fake).cast());
         socket.0.open_length_check.set(length_check);
         socket.0.open_eof_check.set(!eof.is_empty());
         socket
             .0
             .err_code
             .set(if fake.timed_out { libc::ETIMEDOUT } else { 0 });
+        FAKE.set(fake);
         let p = socket.0.protocol.get_mut();
         p.package_eof[..eof.len()].copy_from_slice(eof);
         p.package_eof_len = eof.len().c_cast::<u8>();
@@ -396,25 +396,25 @@ pub(crate) mod tests {
         view: &mut ReadBuffer,
         sync: super::BufferSync,
     ) {
-        let ctx = context();
-        let fake = unsafe { fake(ctx) };
-        match sync {
-            BufferSync::Get => fake.gets += 1,
-            _ => fake.buffer = *view,
-        }
-        match sync {
-            BufferSync::Extend(size) => {
-                fake.storage.resize(size, 0);
-                fake.buffer.size = size;
+        FAKE.with_borrow_mut(|fake| {
+            match sync {
+                BufferSync::Get => fake.gets += 1,
+                _ => fake.buffer = *view,
             }
-            BufferSync::Reduce(size) => {
-                fake.storage.copy_within(size..fake.buffer.length, 0);
-                fake.buffer.length -= size;
-                fake.buffer.offset = 0;
+            match sync {
+                BufferSync::Extend(size) => {
+                    fake.storage.resize(size, 0);
+                    fake.buffer.size = size;
+                }
+                BufferSync::Reduce(size) => {
+                    fake.storage.copy_within(size..fake.buffer.length, 0);
+                    fake.buffer.length -= size;
+                    fake.buffer.offset = 0;
+                }
+                BufferSync::Get | BufferSync::Store => {}
             }
-            BufferSync::Get | BufferSync::Store => {}
-        }
-        *view = fake.buffer;
+            *view = fake.buffer;
+        });
     }
     pub(crate) fn receive(
         _: crate::co_socket::Co,
@@ -422,41 +422,43 @@ pub(crate) mod tests {
         length: usize,
         all: bool,
     ) -> Option<usize> {
-        let fake = unsafe { fake(context()) };
-        let mut written = 0;
-        while !all || written < length {
-            fake.receives += 1;
-            let Some(mut chunk) = fake.chunks.pop_front() else {
-                break;
-            };
-            if chunk.len() > length - written {
-                fake.chunks.push_front(chunk.split_off(length - written));
+        FAKE.with_borrow_mut(|fake| {
+            let mut written = 0;
+            while !all || written < length {
+                fake.receives += 1;
+                let Some(mut chunk) = fake.chunks.pop_front() else {
+                    break;
+                };
+                if chunk.len() > length - written {
+                    fake.chunks.push_front(chunk.split_off(length - written));
+                }
+                fake.storage[at + written..at + written + chunk.len()].copy_from_slice(&chunk);
+                written += chunk.len();
+                if !all || chunk.is_empty() {
+                    break;
+                }
             }
-            fake.storage[at + written..at + written + chunk.len()].copy_from_slice(&chunk);
-            written += chunk.len();
-            if !all || chunk.is_empty() {
-                break;
-            }
-        }
-        fake.buffer.length = fake.buffer.length.max(at + written);
-        (written != 0 || !fake.timed_out).then_some(written)
+            fake.buffer.length = fake.buffer.length.max(at + written);
+            (written != 0 || !fake.timed_out).then_some(written)
+        })
     }
     pub(crate) fn read_bytes(_: crate::co_socket::Co, read: &mut dyn FnMut(&[u8])) {
-        let fake = unsafe { fake(context()) };
-        read(&fake.storage[..fake.buffer.length]);
+        FAKE.with_borrow(|fake| read(&fake.storage[..fake.buffer.length]));
     }
-    pub(crate) fn get_length(
-        _: crate::co_socket::Co,
-        size: u32,
-        header: &mut u32,
-    ) -> super::Length {
-        let ctx = context();
-        let at = unsafe { fake(ctx) }.storage.as_ptr();
-        super::Length::of(usize::try_from(unsafe { package_length(ctx, at, size, header) }).ok())
+
+    /// A 4-byte big-endian body length after a 2-byte tag.
+    pub(crate) fn get_length(_: crate::co_socket::Co, size: u32, _: &mut u32) -> super::Length {
+        if size < 6 {
+            return Length::More;
+        }
+        FAKE.with_borrow(|fake| {
+            let body = u32::from_be_bytes(fake.storage[2..6].try_into().unwrap());
+            Length::of(6_usize.checked_add(body as usize))
+        })
     }
+
     pub(crate) fn failure(_: crate::co_socket::Co, kind: super::Failure) {
-        let ctx = context();
-        unsafe { fail(ctx, kind) };
+        FAKE.with_borrow_mut(|fake| fake.failures.push(kind));
     }
 
     fn run(
@@ -465,22 +467,8 @@ pub(crate) mod tests {
         length_check: bool,
         eof: &[u8],
         max_length: u32,
-    ) -> (Vec<Option<usize>>, Box<Fake>) {
-        let mut fake = Box::new(Fake {
-            storage: vec![0; size],
-            buffer: ReadBuffer {
-                length: 0,
-                size,
-                offset: 0,
-            },
-            chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
-            failures: Vec::new(),
-            timed_out: false,
-            gets: 0,
-            receives: 0,
-        });
-
-        let mut socket = socket_for(&mut fake, length_check, eof, max_length);
+    ) -> (Vec<Option<usize>>, Fake) {
+        let mut socket = socket_for(Fake::new(chunks, size), length_check, eof, max_length);
         let mut results = Vec::new();
         loop {
             let result = recv_packet(socket.co(), 0.0);
@@ -489,7 +477,7 @@ pub(crate) mod tests {
                 break;
             }
         }
-        (results, fake)
+        (results, FAKE.replace(Fake::new(&[], 0)))
     }
 
     #[test]
@@ -533,22 +521,23 @@ pub(crate) mod tests {
 
     #[test]
     fn eof_delimiter_survives_repeated_timeouts() {
-        let mut fake = Box::new(buffered_fake());
+        let mut fake = Fake::new(&[b"hello\r"], 8);
         fake.timed_out = true;
-        fake.chunks = VecDeque::from([b"hello\r".to_vec()]);
-        let mut socket = socket_for(&mut fake, false, b"\r\n", 1024);
+        let mut socket = socket_for(fake, false, b"\r\n", 1024);
         for _ in 0..2 {
             assert_eq!(recv_packet(socket.co(), 0.0), None);
-            assert_eq!(fake.buffer.length, 6);
+            FAKE.with_borrow(|fake| assert_eq!(fake.buffer.length, 6));
         }
-        fake.timed_out = false;
-        fake.chunks.push_back(b"\nnext\r\ntruncated".to_vec());
+        FAKE.with_borrow_mut(|fake| {
+            fake.timed_out = false;
+            fake.chunks.push_back(b"\nnext\r\ntruncated".to_vec());
+        });
         assert_eq!(recv_packet(socket.co(), 0.0), Some(7));
-        assert_eq!(&fake.storage[..7], b"hello\r\n");
+        FAKE.with_borrow(|fake| assert_eq!(&fake.storage[..7], b"hello\r\n"));
         assert_eq!(recv_packet(socket.co(), 0.0), Some(6));
-        assert_eq!(&fake.storage[..6], b"next\r\n");
+        FAKE.with_borrow(|fake| assert_eq!(&fake.storage[..6], b"next\r\n"));
         assert_eq!(recv_packet(socket.co(), 0.0), Some(0));
-        assert_eq!(fake.buffer.length, 0);
+        FAKE.with_borrow(|fake| assert_eq!(fake.buffer.length, 0));
     }
 
     #[test]
@@ -556,23 +545,11 @@ pub(crate) mod tests {
         // Upstream 0f96dc478: -1 after a timeout keeps the partial packet; 0 clears it.
         let wire = [&b"ab"[..], &[0, 0, 0, 8], b"part"].concat();
         for (timed_out, expected, kept) in [(true, None, 10), (false, Some(0), 0)] {
-            let mut fake = Box::new(Fake {
-                storage: vec![0; 64],
-                buffer: ReadBuffer {
-                    length: 0,
-                    size: 64,
-                    offset: 0,
-                },
-                chunks: VecDeque::from([wire.clone()]),
-                failures: Vec::new(),
-                timed_out,
-                gets: 0,
-                receives: 0,
-            });
-
-            let mut socket = socket_for(&mut fake, true, b"", 1024);
+            let mut fake = Fake::new(&[&wire], 64);
+            fake.timed_out = timed_out;
+            let mut socket = socket_for(fake, true, b"", 1024);
             assert_eq!(recv_packet(socket.co(), 0.0), expected);
-            assert_eq!(fake.buffer.length, kept);
+            FAKE.with_borrow(|fake| assert_eq!(fake.buffer.length, kept));
         }
     }
 
@@ -582,28 +559,14 @@ pub(crate) mod tests {
         assert_eq!(results, [Some(3), Some(2), Some(0)]);
         assert_eq!(fake.buffer.length, 0);
     }
-    /// The socket points at the fake, so the caller makes it once the box has stopped
-    /// moving: a move reasserts the box's unique ownership and ends that pointer.
-    fn buffered_fake() -> Fake {
-        Fake {
-            storage: vec![0; 8],
-            buffer: ReadBuffer {
-                length: 0,
-                size: 8,
-                offset: 0,
-            },
-            chunks: VecDeque::from([b"abcdefghij".to_vec()]),
-            failures: vec![],
-            timed_out: false,
-            gets: 0,
-            receives: 0,
-        }
+
+    fn buffered_socket() -> crate::co_socket::TestSocket {
+        socket_for(Fake::new(&[b"abcdefghij"], 8), false, b"", 1024)
     }
 
     #[test]
     fn buffered_record_reads_publish_the_buffer_across_receives() {
-        let mut fake = Box::new(buffered_fake());
-        let mut socket = socket_for(&mut fake, false, b"", 1024);
+        let mut socket = buffered_socket();
         let mut out = [0; 4];
         for (length, expected) in [(3, &b"abc"[..]), (4, &b"defg"[..]), (4, &b"hij"[..])] {
             assert_eq!(
@@ -612,21 +575,12 @@ pub(crate) mod tests {
             );
             assert_eq!(&out[..expected.len()], expected);
         }
-        assert_eq!(
-            (
-                fake.gets,
-                fake.receives,
-                fake.buffer.length,
-                fake.buffer.offset
-            ),
-            (3, 2, 2, 2)
-        );
+        assert_eq!(FAKE.with_borrow(Fake::stats), (3, 2, 2, 2));
     }
 
     #[test]
     fn unavailable_record_reads_do_not_allocate_or_receive() {
-        let mut fake = Box::new(buffered_fake());
-        let mut socket = socket_for(&mut fake, false, b"", 1024);
+        let mut socket = buffered_socket();
         socket.0.set_test_fd(-1);
         let mut out = [0; 1];
         assert_eq!(
@@ -635,35 +589,28 @@ pub(crate) mod tests {
         );
         assert_eq!(recv_packet(socket.co(), 0.0), None);
         assert_eq!(socket.0.err_code.get(), libc::EBADF);
-        assert_eq!((fake.gets, fake.receives), (0, 0));
+        FAKE.with_borrow(|fake| assert_eq!((fake.gets, fake.receives), (0, 0)));
     }
 
     #[test]
     fn packet_timer_failure_precedes_buffer_allocation() {
-        let mut fake = Box::new(buffered_fake());
-        let mut socket = socket_for(&mut fake, false, b"", 1024);
+        let mut socket = buffered_socket();
         crate::co_io::test_host::TIMER_OK.set(false);
         assert_eq!(
             try_recv_packet(socket.co(), 1.0),
             Err(PacketError::TimerUnavailable)
         );
         assert_eq!(recv_packet(socket.co(), 1.0), Some(0));
-        assert_eq!((fake.gets, fake.receives), (0, 0));
+        FAKE.with_borrow(|fake| assert_eq!((fake.gets, fake.receives), (0, 0)));
         crate::co_io::test_host::TIMER_OK.set(true);
         assert_eq!(recv_packet(socket.co(), 1.0), Some(8));
-        assert_eq!(
-            (
-                fake.gets,
-                fake.receives,
-                fake.buffer.length,
-                fake.buffer.offset
-            ),
-            (1, 1, 8, 8)
-        );
+        assert_eq!(FAKE.with_borrow(Fake::stats), (1, 1, 8, 8));
         assert_eq!(recv_packet(socket.co(), 1.0), Some(2));
-        assert_eq!(
-            (&fake.storage[..2], fake.buffer.length, fake.buffer.offset),
-            (&b"ij"[..], 2, 2)
-        );
+        FAKE.with_borrow(|fake| {
+            assert_eq!(
+                (&fake.storage[..2], fake.buffer.length, fake.buffer.offset),
+                (&b"ij"[..], 2, 2)
+            );
+        });
     }
 }

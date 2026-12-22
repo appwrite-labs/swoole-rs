@@ -1203,11 +1203,23 @@ pub(crate) mod tests {
         use std::os::{fd::AsRawFd, unix::net::UnixStream};
         use swoole_rs_corebase::{constants::SocketType, reactor::SocketRecord};
 
-        let (writer, _reader) = UnixStream::pair().unwrap();
+        let (writer, reader) = UnixStream::pair().unwrap();
         writer.set_nonblocking(true).unwrap();
         let mut socket = SocketRecord::with_fd(writer.as_raw_fd(), 0);
         socket.socket_type = SocketType::SW_SOCK_UNIX_STREAM.raw();
-        socket.set_kernel_buffer_size(false, true, 4096).unwrap();
+        if cfg!(miri) {
+            // Miri has no setsockopt. Leave 4096 bytes free in its fixed-size socketpair.
+            use std::io::{Read, Write};
+            loop {
+                if let Err(err) = (&writer).write_all(&[0; 4096]) {
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+            (&reader).read_exact(&mut [0; 4096]).unwrap();
+        } else {
+            socket.set_kernel_buffer_size(false, true, 4096).unwrap();
+        }
         socket.open_output_queue(0);
         let chunk = [0; 2048];
         for _ in 0..16 {
