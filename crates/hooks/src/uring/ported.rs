@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{mem, thread};
 use swoole_rs_corebase::net_types::{AddressStorage, SocketAddress};
+use swoole_rs_corebase::sys as os;
 
 // Keep the original integer assertions at the test boundary.
 fn status(result: std::io::Result<()>) -> c_int {
@@ -44,17 +45,70 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `swoole::test::spawn_exec` of a child that sleeps `seconds`, then exits 0.
-fn spawn_exec(seconds: c_uint) -> libc::pid_t {
-    let pid = unsafe { libc::fork() };
-    assert_ne!(pid, -1, "fork");
-    if pid == 0 {
-        unsafe {
-            libc::sleep(seconds);
-            libc::_exit(0);
+/// A child owned by one wait test. A timeout or a failed assertion must not
+/// leave it for the next wait(-1) or waitpid(0) to collect.
+struct WaitChild(libc::pid_t);
+
+impl WaitChild {
+    /// The child runs only async-signal-safe calls before _exit.
+    fn spawn(child: impl FnOnce() -> c_int) -> Self {
+        let pid = unsafe { libc::fork() };
+        assert_ne!(pid, -1, "fork");
+        if pid == 0 {
+            let status = child();
+            unsafe { libc::_exit(status) };
+        }
+        Self(pid)
+    }
+
+    fn sleeping(seconds: c_uint) -> Self {
+        Self::spawn(|| {
+            os::sleep(seconds);
+            0
+        })
+    }
+
+    fn exited(status: c_int, new_group: bool) -> Self {
+        Self::spawn(|| {
+            if new_group && unsafe { libc::setpgid(0, 0) } < 0 {
+                return 99;
+            }
+            status
+        })
+    }
+
+    /// Confirm group setup and exit without consuming the child's status.
+    fn expect_waitable(&self, status: c_int) {
+        let mut info = uring::ChildInfo::default();
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.0.cast_unsigned(),
+                std::ptr::from_mut(&mut info).cast(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(info.child.status, status);
+    }
+
+    fn reap(&self, options: c_int) -> std::io::Result<Option<libc::pid_t>> {
+        loop {
+            match os::waitpid(self.0, None, options) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
         }
     }
-    pid
+}
+
+impl Drop for WaitChild {
+    fn drop(&mut self) {
+        if matches!(self.reap(libc::WNOHANG), Ok(None)) {
+            let _sent = os::kill(self.0, libc::SIGKILL);
+            let _reaped = self.reap(0);
+        }
+    }
 }
 
 fn socklen<T>() -> libc::socklen_t {
@@ -471,7 +525,8 @@ fn wait(status: &mut c_int, timeout: f64) -> libc::pid_t {
 #[test]
 fn wait_success() {
     let _serial = serial();
-    let pid = spawn_exec(1);
+    let child = WaitChild::sleeping(1);
+    let pid = child.0;
 
     with_engine(|| {
         let mut status = 0;
@@ -483,7 +538,8 @@ fn wait_success() {
 #[test]
 fn wait_timeout() {
     let _serial = serial();
-    let pid = spawn_exec(2000);
+    let child = WaitChild::sleeping(2000);
+    let pid = child.0;
 
     with_engine(|| {
         let mut status = 0x9501;
@@ -493,17 +549,17 @@ fn wait_timeout() {
         assert_eq!(status, 0x9501, "status untouched");
     });
 
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    // GoogleTest's next case waited for its own pid; here `wait_success` may follow.
-    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    os::kill(pid, libc::SIGKILL).unwrap();
+    assert_eq!(child.reap(0).unwrap(), Some(pid));
 }
 
 #[test]
 fn waitpid() {
     let _serial = serial();
-    let pid = spawn_exec(2000);
+    let child = WaitChild::sleeping(2000);
+    let pid = child.0;
 
-    with_engine(|| unsafe {
+    with_engine(|| {
         let mut status = 0;
         assert_eq!(
             uring::waitpid(&HOST, pid, Some(&mut status), libc::WNOHANG, -1.0).unwrap_or(-1),
@@ -517,7 +573,7 @@ fn waitpid() {
         );
         assert_eq!(uring::errno(), libc::ETIMEDOUT, "ETIMEDOUT");
 
-        libc::kill(pid, libc::SIGKILL);
+        os::kill(pid, libc::SIGKILL).unwrap();
         pause(0.3);
         assert_eq!(
             uring::waitpid(&HOST, pid, Some(&mut status), 0, 0.1).unwrap_or(-1),
@@ -532,21 +588,168 @@ fn waitpid() {
 #[test]
 fn waitpid_without_status() {
     let _serial = serial();
-    let pid = spawn_exec(2000);
+    let child = WaitChild::sleeping(2000);
+    let pid = child.0;
 
-    with_engine(|| unsafe {
+    with_engine(|| {
         assert_eq!(
             uring::waitpid(&HOST, pid, None, libc::WNOHANG, -1.0).unwrap_or(-1),
             0,
             "WNOHANG"
         );
 
-        libc::kill(pid, libc::SIGKILL);
+        os::kill(pid, libc::SIGKILL).unwrap();
         assert_eq!(
             uring::waitpid(&HOST, pid, None, 0, 1.0).unwrap_or(-1),
             pid,
             "reaped"
         );
+    });
+}
+
+#[test]
+fn waitpid_accepts_null_status() {
+    let _serial = serial();
+    let child = WaitChild::exited(17, false);
+    with_engine(|| {
+        assert_eq!(
+            uring::waitpid(&HOST, child.0, None, 0, 2.0).unwrap(),
+            child.0
+        );
+    });
+}
+
+fn check_waitpid_process_group(explicit: bool) {
+    let _serial = serial();
+    // An older waitable child in another group makes P_ALL observable.
+    let unrelated = WaitChild::exited(11, true);
+    unrelated.expect_waitable(11);
+    let target = WaitChild::exited(23, explicit);
+    let selector = if explicit {
+        target.expect_waitable(23);
+        -target.0
+    } else {
+        0
+    };
+    with_engine(|| {
+        let mut status = 0;
+        assert_eq!(
+            uring::waitpid(&HOST, selector, Some(&mut status), 0, 2.0).unwrap(),
+            target.0
+        );
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 23);
+        assert_eq!(
+            uring::waitpid(&HOST, unrelated.0, Some(&mut status), 0, 2.0).unwrap(),
+            unrelated.0
+        );
+        assert_eq!(libc::WEXITSTATUS(status), 11);
+    });
+}
+
+#[test]
+fn waitpid_current_process_group() {
+    check_waitpid_process_group(false);
+}
+
+#[test]
+fn waitpid_explicit_process_group() {
+    check_waitpid_process_group(true);
+}
+
+#[test]
+fn waitpid_status_options_still_report_exit() {
+    let _serial = serial();
+    for options in [
+        libc::WUNTRACED,
+        libc::WCONTINUED,
+        libc::WUNTRACED | libc::WCONTINUED,
+    ] {
+        let child = WaitChild::exited(23, false);
+        with_engine(|| {
+            let mut status = 0;
+            assert_eq!(
+                uring::waitpid(&HOST, child.0, Some(&mut status), options, 2.0).unwrap(),
+                child.0
+            );
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 23);
+        });
+    }
+}
+
+#[test]
+fn waitpid_stop_continue_and_exit() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let _serial = serial();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let child = WaitChild::spawn(|| {
+        if os::close(writer.as_raw_fd()).is_err() || os::kill(os::getpid(), libc::SIGSTOP).is_err()
+        {
+            return 99;
+        }
+        // Do not exit until the parent has observed the continued event.
+        loop {
+            match os::read(reader.as_raw_fd(), &mut [0_u8]) {
+                Some(1) => return 23,
+                None if os::errno() == libc::EINTR => {}
+                _ => return 99,
+            }
+        }
+    });
+    with_engine(|| {
+        let mut status = 0;
+        let pid = child.0;
+        assert_eq!(
+            uring::waitpid(&HOST, pid, Some(&mut status), libc::WUNTRACED, 2.0).unwrap(),
+            pid
+        );
+        assert!(libc::WIFSTOPPED(status));
+        assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+        os::kill(pid, libc::SIGCONT).unwrap();
+        assert_eq!(
+            uring::waitpid(&HOST, pid, Some(&mut status), libc::WCONTINUED, 2.0).unwrap(),
+            pid
+        );
+        assert!(libc::WIFCONTINUED(status));
+        writer.write_all(b"x").unwrap();
+        assert_eq!(
+            uring::waitpid(&HOST, pid, Some(&mut status), 0, 2.0).unwrap(),
+            pid
+        );
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 23);
+    });
+}
+
+#[test]
+fn waitpid_rejects_waitid_only_options_and_unrepresentable_group() {
+    let _serial = serial();
+    let child = WaitChild::exited(23, false);
+    with_engine(|| {
+        for options in [libc::WEXITED, libc::WNOWAIT] {
+            let mut status = 0x9501;
+            assert_eq!(
+                uring::waitpid(&HOST, child.0, Some(&mut status), options, 2.0).unwrap_or(-1),
+                -1
+            );
+            assert_eq!(uring::errno(), libc::EINVAL);
+            assert_eq!(status, 0x9501);
+        }
+        assert_eq!(
+            uring::waitpid(&HOST, libc::pid_t::MIN, None, 0, 2.0).unwrap_or(-1),
+            -1
+        );
+        assert_eq!(uring::errno(), libc::ESRCH);
+        let mut status = 0;
+        assert_eq!(
+            uring::waitpid(&HOST, child.0, Some(&mut status), 0, 2.0).unwrap(),
+            child.0
+        );
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 23);
     });
 }
 

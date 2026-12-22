@@ -330,6 +330,12 @@ may run after it.
 | `iouring.wait_success` | `wait_success` |
 | `iouring.wait_timeout` | `wait_timeout` |
 | `iouring.waitpid` | `waitpid` |
+| `iouring.waitpid_accepts_null_status` | `waitpid_accepts_null_status` |
+| `iouring.waitpid_current_process_group` | `waitpid_current_process_group` |
+| `iouring.waitpid_explicit_process_group` | `waitpid_explicit_process_group` |
+| `iouring.waitpid_status_options_still_report_exit` | `waitpid_status_options_still_report_exit` |
+| `iouring.waitpid_stop_continue_and_exit` | `waitpid_stop_continue_and_exit` |
+| `iouring.waitpid_rejects_waitid_only_options_and_unrepresentable_group` | `waitpid_rejects_waitid_only_options_and_unrepresentable_group` |
 | `iouring.poll` | `poll`, except `poll(fds, 2, 1000)` failing with `SW_ERROR_INVALID_PARAMS`: the engine's `poll` takes one pollfd, and the hooked `poll` (like upstream's hook) sends only `nfds == 1` to it |
 | `iouring.accept_timeout` | `accept_timeout` |
 
