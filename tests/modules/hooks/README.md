@@ -342,6 +342,8 @@ otherwise): a callable option of an easy handle, or a multi handle's push functi
 in its slot before the one it replaces goes. The same suite runs
 `lifetimes/curl_callback_upload.php` with the PHP cURL hook to check that a
 redirect replays callback bytes and the caller retains its input stream.
+`lifetimes/curl_ownership.php` checks that a rejected native easy handle retains
+its application data and a coroutine multi still works after its marker changes.
 
 ## Known failures
 

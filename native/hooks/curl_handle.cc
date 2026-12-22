@@ -138,12 +138,6 @@ extern "C" void swoole_curl_multi_attach(php_curlm *mh, swr_v1_curl_multi *engin
     zend_update_property_bool(nullptr, &mh->std, ZEND_STRL("in_coroutine"), true);
 }
 
-extern "C" bool swoole_curl_multi_is_in_coroutine(php_curlm *mh) {
-    zval rv;
-    zval *zv = zend_read_property_ex(nullptr, &mh->std, SW_ZSTR_KNOWN(SW_ZEND_STR_IN_COROUTINE), 1, &rv);
-    return zval_is_true(zv);
-}
-
 extern "C" swr_v1_curl_multi *swoole_curl_multi_engine(php_curlm *mh) {
     // Only our attach routine pairs this list destructor with a Rust engine.
     return mh->easyh.dtor == release_multi_easy ? mh->multi : nullptr;
