@@ -327,6 +327,7 @@ may run after it.
 | `iouring.connect` | `connect` against the loopback redirect server |
 | `iouring.send_recv` | `send_recv` against the loopback redirect server |
 | `iouring.sendfile` | `sendfile` |
+| `iouring.sendfile_reports_partial_progress_on_timeout` | `sendfile_reports_partial_progress_on_timeout` compares the bytes read by the peer and the file position for explicit and implicit offsets. |
 | `iouring.accept` | `accept` |
 | `iouring.sleep` | `sleep` |
 | `iouring.wait_success` | `wait_success` |
