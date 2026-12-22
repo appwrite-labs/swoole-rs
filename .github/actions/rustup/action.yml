@@ -7,5 +7,8 @@ runs:
     - shell: bash
       run: |
         command -v rustup >/dev/null && exit
-        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+        installer=$(mktemp)
+        trap 'rm -f "$installer"' EXIT
+        curl -fsS --retry 3 --retry-all-errors -o "$installer" https://sh.rustup.rs
+        sh "$installer" -y --profile minimal --default-toolchain none
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
