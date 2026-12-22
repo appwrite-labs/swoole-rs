@@ -29,7 +29,11 @@ use swoole_rs_clients::client::{
     self as native, ClientEvent, Flag, Handle, Listener, Notification, Owner,
 };
 use swoole_rs_corebase::buffer::string::OwnedString;
+use swoole_rs_corebase::constants::FdType;
 use swoole_rs_corebase::net_types::SocketAddress;
+use swoole_rs_corebase::reactor::{
+    Event, Events, SocketFields, TimeoutKind, event_api, reactor_upstream::reactor_get_handler,
+};
 use swoole_rs_ffi::event_api::swoole_event_wait;
 use swoole_rs_ffi::swoole_event_init;
 use swoole_rs_hooks::vector::{ReadVec, Vectors};
@@ -563,12 +567,29 @@ fn udp() {
     test_sync_client_dgram("127.0.0.1", get_random_port(), SW_SOCK_UDP);
 }
 
-fn async_udp_spurious_read_does_not_wait() {
-    use swoole_rs_corebase::constants::FdType;
-    use swoole_rs_corebase::reactor::{
-        Event, Events, TimeoutKind, event_api, reactor_upstream::reactor_get_handler,
-    };
+fn client_event(cli: &Client<'_>, kind: FdType) -> Event {
+    let heap = event_api::swoole_event_sockets()
+        .into_iter()
+        .find(|s| s.as_ptr().cast() == cli.socket())
+        .unwrap();
+    Event::of(
+        cli.client().socket().unwrap().fd(),
+        0,
+        kind as c_int,
+        Some(heap),
+    )
+}
 
+fn run_client_handler(mut event: Event, interest: Events) {
+    let reactor = swoole_rs_ffi::thread_reactor();
+    assert!(!reactor.is_null());
+    // SAFETY: each case owns the thread's reactor until after this call.
+    let reactor = unsafe { swoole_rs_corebase::reactor::Running::new(reactor) };
+    let handler = reactor_get_handler(reactor, event.fd_type(), interest).unwrap();
+    assert!(handler(reactor, &mut event));
+}
+
+fn async_udp_spurious_read_does_not_wait() {
     swoole_event_init(SW_EVENTLOOP_WAIT_EXIT).unwrap();
     let received = Cell::new(0);
     let cli = Client::new(SW_SOCK_UDP, true).unwrap();
@@ -582,18 +603,7 @@ fn async_udp_spurious_read_does_not_wait() {
     let socket = cli.client().socket().unwrap();
     socket.edit(|s| s.set_timeout(0.01, TimeoutKind::READ));
     swoole_rs_corebase::log::set_last_error(0);
-    let reactor = swoole_rs_ffi::thread_reactor();
-    assert!(!reactor.is_null());
-    // SAFETY: the test owns the thread's reactor until swoole_event_free below.
-    let reactor = unsafe { swoole_rs_corebase::reactor::Running::new(reactor) };
-    let kind = FdType::SW_FD_DGRAM_CLIENT as c_int;
-    let heap = event_api::swoole_event_sockets()
-        .into_iter()
-        .find(|s| s.as_ptr().cast() == cli.socket())
-        .unwrap();
-    let mut event = Event::of(socket.fd(), 0, kind, Some(heap));
-    let handler = reactor_get_handler(reactor, kind, Events::READ).unwrap();
-    assert!(handler(reactor, &mut event));
+    run_client_handler(client_event(&cli, FdType::SW_FD_DGRAM_CLIENT), Events::READ);
     assert_eq!(errno(), libc::EAGAIN);
     assert_eq!(last_error(), 0);
     assert_eq!(received.get(), 0);
@@ -603,7 +613,6 @@ fn async_udp_spurious_read_does_not_wait() {
 }
 
 fn sync_udp_nonblocking_descriptor_waits_for_timeout() {
-    use swoole_rs_corebase::reactor::{SocketFields, TimeoutKind};
     use swoole_rs_ffi::ErrorCode;
 
     let cli = Client::new(SW_SOCK_UDP, false).unwrap();
@@ -847,6 +856,112 @@ fn async_tcp_ssl_handshake_fail() {
 
     stop(pid);
     assert!(!success.get());
+}
+
+fn assert_proxy_closed(cli: &Client<'_>) {
+    assert!(cli.client().flag(Flag::Closed));
+    assert!(!cli.client().flag(Flag::Active));
+    assert!(
+        cli.client()
+            .socket()
+            .unwrap()
+            .read(SocketFields::has_left_reactor)
+    );
+    assert_eq!(swoole_rs_corebase::timer::thread_timer_count(), 0);
+}
+
+fn test_proxy_initial_send_failure(socks5: bool, timeout: f64, delete_on_error: bool) {
+    use std::os::fd::AsRawFd;
+    use std::rc::Rc;
+    use swoole_rs_corebase::sys;
+
+    swoole_event_init(SW_EVENTLOOP_WAIT_EXIT).unwrap();
+    ignore_sigpipe();
+    let server = std::net::TcpListener::bind((TEST_HOST, 0)).unwrap();
+    let port = c_int::from(server.local_addr().unwrap().port());
+    let owner = Rc::new(Cell::new(None::<Box<Client<'static>>>));
+    let weak = Rc::downgrade(&owner);
+    let errors = Rc::new(Cell::new(0));
+    let count = errors.clone();
+    let cli = Client::new(SW_SOCK_TCP, true).unwrap();
+    // The callback can drop the owner. Hold no borrow of the client across the handler.
+    native::listen(
+        cli.client(),
+        ClientEvent::Connect.bit()
+            | ClientEvent::Error.bit()
+            | ClientEvent::Close.bit()
+            | ClientEvent::Receive.bit(),
+        Listener::new(swoole_rs_corebase::TrustedAllocator::STD, move |event| {
+            assert!(
+                matches!(event, Notification::Error(_)),
+                "only onError may run"
+            );
+            count.set(count.get() + 1);
+            assert!(matches!(
+                last_error(),
+                EPIPE | libc::ECONNRESET | libc::ENOTCONN
+            ));
+            let owner = weak.upgrade().unwrap();
+            let failed = owner.take().unwrap();
+            assert_proxy_closed(&failed);
+            if !delete_on_error {
+                owner.set(Some(failed));
+            }
+        }),
+    );
+    cli.set_proxy(!socks5, TEST_HOST, port, "", "");
+    assert_eq!(cli.connect(TEST_HOST, 80, timeout, 0), SW_OK);
+    assert_eq!(
+        swoole_rs_corebase::timer::thread_timer_count(),
+        usize::from(timeout > 0.0)
+    );
+    let mut ready = [libc::pollfd {
+        fd: server.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    assert_eq!(sys::poll(&mut ready, 1000).unwrap(), 1);
+    let (peer, _) = server.accept().unwrap();
+    let reset = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    sys::setsockopt(peer.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, &reset).unwrap();
+    drop(peer);
+
+    // Consume the peer reset first so the client reaches the proxy's initial write.
+    let event = client_event(&cli, FdType::SW_FD_STREAM_CLIENT);
+    ready[0].fd = event.fd();
+    assert_eq!(sys::poll(&mut ready, 1000).unwrap(), 1);
+    let mut error: c_int = 0;
+    sys::getsockopt(event.fd(), libc::SOL_SOCKET, libc::SO_ERROR, &mut error).unwrap();
+    assert_eq!(error, libc::ECONNRESET);
+    owner.set(Some(cli));
+    run_client_handler(event, Events::WRITE);
+    assert_eq!(errors.get(), 1);
+    let remaining = owner.take();
+    assert_eq!(remaining.is_none(), delete_on_error);
+    if let Some(ref cli) = remaining {
+        assert_proxy_closed(cli);
+    }
+    swoole_event_wait().unwrap();
+    assert_eq!(errors.get(), 1);
+}
+
+fn async_tcp_socks5_proxy_initial_send_fail() {
+    for timeout in [0.0, 0.5] {
+        for delete in [false, true] {
+            test_proxy_initial_send_failure(true, timeout, delete);
+        }
+    }
+}
+
+fn async_tcp_http_proxy_initial_send_fail() {
+    for timeout in [0.0, 0.5] {
+        for delete in [false, true] {
+            test_proxy_initial_send_failure(false, timeout, delete);
+        }
+    }
 }
 
 fn async_tcp_http_proxy_handshake_fail() {
@@ -1661,6 +1776,14 @@ pub(super) const CASES: super::Cases = &[
     ("udp", udp),
     ("udp6", udp6),
     ("udg", udg),
+    (
+        "async_tcp_socks5_proxy_initial_send_fail",
+        async_tcp_socks5_proxy_initial_send_fail,
+    ),
+    (
+        "async_tcp_http_proxy_initial_send_fail",
+        async_tcp_http_proxy_initial_send_fail,
+    ),
     ("async_tcp", async_tcp),
     ("async_dns_close_while_queued", async_dns_close_while_queued),
     (
