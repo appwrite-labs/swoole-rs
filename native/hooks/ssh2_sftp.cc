@@ -158,12 +158,17 @@ static ssize_t php_ssh2_sftp_stream_read(php_stream *stream, char *buf, size_t c
  */
 static int php_ssh2_sftp_stream_close(php_stream *stream, int close_handle) {
     php_ssh2_sftp_handle_data *data = (php_ssh2_sftp_handle_data *) stream->abstract;
+    int rc = 0;
+    unsigned long status = 0;
     bool closed = false;
     if (auto *sftp = static_cast<php_ssh2_sftp_data *>(data->sftp_rsrc->ptr); sftp && sftp->session_rsrc) {
         release_ssh_resource(sftp->session_rsrc, 0, [&] {
-            int status = libssh2_sftp_close_handle(data->handle);
-            closed = status != LIBSSH2_ERROR_EAGAIN;
-            return status;
+            rc = libssh2_sftp_close_handle(data->handle);
+            closed = rc != LIBSSH2_ERROR_EAGAIN;
+            if (rc == LIBSSH2_ERROR_SFTP_PROTOCOL) {
+                status = libssh2_sftp_last_error(sftp->sftp);
+            }
+            return rc;
         });
     }
     if (!closed && swr_ssh2_forward_closed(data->session)) {
@@ -176,7 +181,13 @@ static int php_ssh2_sftp_stream_close(php_stream *stream, int close_handle) {
     zend_list_delete(data->sftp_rsrc);
     efree(data);
 
-    return 0;
+    // The user's warning handler can throw. Release the stream's resources first.
+    if (rc == LIBSSH2_ERROR_SFTP_PROTOCOL) {
+        php_error_docref(nullptr, E_WARNING, "SFTP CLOSE rejected (status %lu)", status);
+    } else if (rc != 0) {
+        php_error_docref(nullptr, E_WARNING, "SFTP CLOSE not confirmed (libssh2 error %d)", rc);
+    }
+    return rc == 0 ? 0 : -1;
 }
 /* }}} */
 
