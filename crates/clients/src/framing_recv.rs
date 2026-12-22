@@ -147,7 +147,8 @@ fn proto_error(socket: Socket<'_>, code: ErrorCode, origin: &CStr, message: &str
         // Over a copy of the socket's own address; `get_peer_name` types it.
         let (addr, len) = socket.address_storage();
         let mut peer = SocketAddress { addr, len, kind: 0 };
-        if socket.get_peer_name(&mut peer) {
+        // Miri's socketpairs have no getpeername. Use the local address fallback.
+        if !cfg!(miri) && socket.get_peer_name(&mut peer) {
             crate::address::host_port(&peer)
         } else {
             let host = socket.with_host(|host| host.to_string_lossy().into_owned());

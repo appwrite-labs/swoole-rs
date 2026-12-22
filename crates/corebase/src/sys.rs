@@ -618,7 +618,12 @@ unsafe extern "C" {
     safe fn recvmsg(fd: c_int, message: &mut RecvMessage<'_>, flags: c_int) -> isize;
 }
 
+// Miri supports writev on socketpairs, but has neither sendmsg nor SIGPIPE.
+#[cfg(miri)]
+pub use writev as socket_writev;
+
 /// `Socket::writev` suppresses SIGPIPE on sockets and also accepts pipes.
+#[cfg(not(miri))]
 #[must_use]
 pub fn socket_writev(fd: c_int, vectors: &[IoSlice<'_>]) -> Option<usize> {
     let sent = SendMessage::new(vectors).send(fd, libc::MSG_NOSIGNAL);
