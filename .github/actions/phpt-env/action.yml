@@ -51,8 +51,7 @@ runs:
         printf '[mysql-test]\nDescription = MySQL test database\nDriver = mysql\nSERVER = mysql\nUSER = root\nPASSWORD = root\nPORT = 3306\nDATABASE = test\n' \
           | sudo tee /etc/odbc.ini
     - uses: ./.github/actions/phpt-pin
-    # The ssh2 tests' account on localhost, password and key
-    # logins, as upstream's tests/init creates it.
+    # The ssh2 tests use normal password/key logins and an SFTP account that refuses CLOSE.
     - shell: bash
       run: |
         user=swoole_ssh2_test_user
@@ -65,6 +64,15 @@ runs:
         sudo chmod 600 /home/$user/.ssh/authorized_keys
         printf '%s\n' TEST_SSH2_HOSTNAME=localhost "TEST_SSH2_USER=$user" TEST_SSH2_PASS=swoole_ssh2_test_pass TEST_SSH2_AUTH=password >> "$GITHUB_ENV"
         echo 'PasswordAuthentication yes' | sudo tee /etc/ssh/sshd_config.d/00-swoole-ssh2-test.conf
+        refused=swoole_ssh2_refused_close_user
+        pass=$(openssl rand -hex 16)
+        echo "::add-mask::$pass"
+        id -u "$refused" >/dev/null 2>&1 || sudo useradd -m "$refused"
+        echo "$refused:$pass" | sudo chpasswd
+        printf '%s\n' "TEST_SSH2_REFUSED_CLOSE_USER=$refused" "TEST_SSH2_REFUSED_CLOSE_PASS=$pass" >> "$GITHUB_ENV"
+        printf '%s\n' "Match User $refused" '    ForceCommand internal-sftp -P close' '    DisableForwarding yes' \
+          | sudo tee -a /etc/ssh/sshd_config
+        sudo sshd -t
         sudo systemctl restart ssh
     - if: inputs.services != 'job' && inputs.services != ''
       shell: bash
