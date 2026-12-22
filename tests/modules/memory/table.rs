@@ -943,12 +943,20 @@ fn table_lock_crash() {
     if child == 0 {
         let mut lock = ptr::null_mut();
         ptr.get(b"java", &mut lock);
+        // Do not leave the parent's PID in shared memory if the child crashes.
+        if unsafe { (*lock).lock_owner.load(Ordering::Relaxed) } != std::process::id() {
+            unsafe { libc::_exit(1) };
+        }
         unsafe { libc::usleep(5) };
         unsafe { libc::_exit(200) }; // Simulate a crash in the child process, no release lock
     }
     assert_eq!(wait(child), 200);
     let mut lock = ptr::null_mut();
     assert!(!ptr.get(b"java", &mut lock).is_null());
+    assert_eq!(
+        unsafe { (*lock).lock_owner.load(Ordering::Relaxed) },
+        std::process::id()
+    );
     unsafe { unlock(lock) };
 }
 
