@@ -427,6 +427,71 @@ fn sendfile() {
 }
 
 #[test]
+fn sendfile_reports_partial_progress_on_timeout() {
+    use std::io::{Seek, Write};
+    use std::net::Shutdown;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::unix::net::UnixStream;
+
+    let _serial = serial();
+    let path = std::env::temp_dir().join(format!("swr-uring-partial-{}", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let payload = vec![b'x'; 96 * 1024];
+    file.write_all(&payload).unwrap();
+
+    with_engine(|| {
+        for implicit in [false, true] {
+            let (writer, reader) = UnixStream::pair().unwrap();
+            writer.set_nonblocking(true).unwrap();
+            reader.set_nonblocking(true).unwrap();
+            swoole_rs_corebase::reactor::set_socket_buffer_size(
+                writer.as_raw_fd(),
+                false,
+                true,
+                4096,
+            )
+            .unwrap();
+            file.rewind().unwrap();
+            let mut offset = 0;
+            let sent = uring::sendfile(
+                &HOST,
+                writer.as_raw_fd(),
+                file.as_raw_fd(),
+                (!implicit).then_some(&mut offset),
+                payload.len(),
+                0.1,
+            )
+            .unwrap();
+            let error = uring::errno();
+            assert!(sent > 0 && sent < payload.len());
+            assert_eq!(error, libc::ETIMEDOUT);
+            let position = usize::try_from(file.stream_position().unwrap()).unwrap();
+            assert_eq!(position, if implicit { sent } else { 0 });
+            assert_eq!(
+                usize::try_from(offset).unwrap(),
+                if implicit { 0 } else { sent }
+            );
+
+            writer.shutdown(Shutdown::Write).unwrap();
+            let mut received = vec![0_u8; payload.len()];
+            let mut used = 0;
+            while used < received.len() {
+                let tail = &mut received[used..];
+                let n = uring::recv(&HOST, reader.as_raw_fd(), tail, 0, 1.0).unwrap();
+                if n == 0 {
+                    break;
+                }
+                used += n;
+            }
+            assert_eq!(used, sent);
+            assert_eq!(received[..used], payload[..sent]);
+            uring::close_fd(&HOST, reader.into_raw_fd()).unwrap();
+        }
+    });
+}
+
+#[test]
 fn accept() {
     let _serial = serial();
     with_engine(|| unsafe {
