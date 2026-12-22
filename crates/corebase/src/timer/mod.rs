@@ -10,7 +10,6 @@ mod owner;
 mod wrapper;
 pub use crate::sys::Deadline;
 pub use owner::Owner;
-pub(crate) use owner::owns_alarm;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -22,6 +21,11 @@ pub use wrapper::{
     swoole_timer_select, thread_timer_count, thread_timer_detached, thread_timer_reinit,
 };
 pub use wrapper::{swoole_timer_exists, swoole_timer_get};
+
+/// A system timer can predate a temporary reactor and outlive it.
+pub(crate) fn owns_alarm() -> bool {
+    wrapper::current().is_some_and(Owner::owns_alarm)
+}
 
 /// Smallest interval accepted by Swoole's millisecond timers.
 pub const MIN_MS: i32 = 1;
