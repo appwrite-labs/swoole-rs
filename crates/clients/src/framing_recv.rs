@@ -13,7 +13,7 @@ use swoole_rs_corebase::net_types::{PacketLength, SocketAddress};
 use swoole_rs_corebase::reactor::{Caught, Socket, SocketFields, swr_v1_socket_reset_on_close};
 use swoole_rs_corebase::{log, swr_v1_core_pagesize};
 use swoole_rs_error::ErrorCode;
-use swoole_rs_framing::recv::{self, Buffer, Effects, Length, Received, Status, recv};
+use swoole_rs_framing::recv::{self, Buffer, Effects, Length, Received, Split, Status, recv};
 use swoole_rs_framing::recv::{FLAG_DYNAMIC, FLAG_PAUSED, FLAG_REMOVED, FLAG_WAIT, Mode, Op};
 use swoole_rs_framing::{DefaultLength, default_length};
 
@@ -215,7 +215,7 @@ impl<S: Source, K: Packages> Effects for With<'_, S, K> {
         self.refresh(flags);
         handled
     }
-    fn split(&mut self, flags: &mut u32) -> Option<usize> {
+    fn split(&mut self, flags: &mut u32) -> Split {
         self.around(flags, split)
     }
     fn ssl_pending(&mut self, flags: &mut u32) -> bool {
@@ -297,7 +297,7 @@ fn failed_recv(r: &Recv<'_, impl Source>, size: usize) -> Received {
 /// `buffer->split` on the EOF, each part to `onPackage` while the socket stays.
 #[cold]
 #[inline(never)]
-fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
+fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Split {
     let With(r, _, packages, buffer) = with;
     // A copy: `onPackage` may run PHP whose `set()` rewrites the protocol.
     let (eof, eof_len) = {
@@ -305,8 +305,10 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
         (p.package_eof, p.package_eof_len)
     };
     // The protocol's settings bound the length by the array.
-    let eof = eof.get(..usize::from(eof_len))?;
-    let mut paused_at = None;
+    let Some(eof) = eof.get(..usize::from(eof_len)) else {
+        return Split::Failed;
+    };
+    let mut stopped_at = Split::Failed;
     let delivered = buffer.split_with(eof, |b, start, length| {
         if length > r.owner.protocol().package_max_length as usize {
             rare(*r, b, Op::LogTooLarge, length);
@@ -327,11 +329,19 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
         }
         if stopped {
             if !r.owner.is_live(r.socket) {
+                // A server can queue its close behind a TLS reply. Stop
+                // dispatching input and leave the write handler to drain it.
+                if !paused_or_removed
+                    && r.socket
+                        .read(|s| s.registered_for(swoole_rs_corebase::reactor::Events::WRITE))
+                {
+                    stopped_at = Split::Draining;
+                }
                 return false;
             }
             if paused_or_removed || packages.paused() {
                 let end = start + length;
-                paused_at = Some(end);
+                stopped_at = Split::Delivered(end);
                 if end < b.len() {
                     r.socket.edit(SocketFields::skip_next_recv);
                 }
@@ -340,7 +350,7 @@ fn split<S: Source, K: Packages>(with: &mut With<'_, S, K>) -> Option<usize> {
         }
         true
     });
-    paused_at.or(delivered)
+    delivered.map_or(stopped_at, Split::Delivered)
 }
 
 /// The effects a frame rarely needs.
@@ -748,6 +758,57 @@ mod tests {
         let mut buffer = [0; 8];
         buffer[..bytes.len()].copy_from_slice(bytes);
         buffer
+    }
+
+    #[test]
+    fn queued_close_stops_dispatch_and_leaves_writes_registered() {
+        use swoole_rs_corebase::reactor::Events;
+
+        #[derive(Clone, Copy)]
+        struct Server<'a>(&'a std::cell::Cell<Protocol>);
+        impl Source for Server<'_> {
+            fn protocol(self) -> Protocol {
+                self.0.get()
+            }
+            fn address(self) -> *const Protocol {
+                self.0.as_ptr()
+            }
+            fn length_owner(self) -> Option<std::rc::Rc<dyn core::any::Any>> {
+                None
+            }
+            fn is_live(self, socket: Socket<'_>) -> bool {
+                socket.read(|s| s.registered_for(Events::READ))
+            }
+        }
+        fn queue_close(p: *const Protocol, s: Socket<'_>, packet: Package<'_>) -> bool {
+            s.edit(|fields| fields.events = Events::WRITE);
+            record(p, s, packet)
+        }
+
+        let (mut socket, _peer, _reader, mut protocol, mut buffer) = stream(b"a\nb\n");
+        protocol.package_eof[0] = b'\n';
+        protocol.package_eof_len = 1;
+        protocol.split_by_eof = true;
+        protocol.on_package = Some(queue_close);
+        let owner = std::cell::Cell::new(protocol);
+        let socket = Socket::new(&mut socket);
+        socket.edit(|s| s.events = Events::READ);
+        assert_eq!(
+            receive(
+                socket,
+                Server(&owner),
+                &mut buffer,
+                Mode::Eof,
+                Callbacks,
+                None
+            ),
+            Status::Ok
+        );
+        PACKAGES.with_borrow(|p| assert_eq!(*p, [b"a\n".to_vec()]));
+        assert_eq!(buffer.len(), 0);
+        assert_eq!(socket.read(|s| s.events), Events::WRITE);
+        assert!(!socket.read(|s| s.skip_recv));
+        buffer.dispose();
     }
 
     #[test]

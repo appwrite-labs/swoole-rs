@@ -23,10 +23,8 @@ pub trait Effects {
     /// `onPackage` of the buffer's `offset` bytes (the awaited package) from byte
     /// `from`: false fails the receive.
     fn dispatch(&mut self, from: usize, flags: &mut u32) -> bool;
-    /// `buffer->split` on the EOF, each part to `onPackage`: the bytes handed on, or
-    /// `None` when a part failed or the connection closed. A live socket
-    /// removed from reads returns the length of the delivered prefix.
-    fn split(&mut self, flags: &mut u32) -> Option<usize>;
+    /// `buffer->split` on the EOF, each part to `onPackage`.
+    fn split(&mut self, flags: &mut u32) -> Split;
     /// TLS holds decrypted bytes the kernel no longer reports.
     fn ssl_pending(&mut self, flags: &mut u32) -> bool;
     /// `swoole_pagesize()`.
@@ -44,6 +42,17 @@ pub trait Effects {
     /// budget, which logs a refusal. A refused growth fails the receive, as a package
     /// past `package_max_length` does.
     fn admits(&mut self, size: usize) -> bool;
+}
+
+/// The result of dispatching EOF-delimited packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// The delivered prefix, including a pause at a packet boundary.
+    Delivered(usize),
+    /// The handler closed the read side with a reply still queued.
+    Draining,
+    /// A packet failed or the transport closed.
+    Failed,
 }
 
 /// A length callback's result, including a transport it closed before returning.
@@ -484,12 +493,16 @@ impl<E: Effects> Recv<'_, E> {
 
     fn split_by_eof(&mut self) -> Status {
         let n = if self.length() < self.eof_len() {
-            Some(0)
+            0
         } else {
-            self.effects.split(&mut self.flags)
-        };
-        let Some(n) = n else {
-            return Status::Close;
+            match self.effects.split(&mut self.flags) {
+                Split::Delivered(n) => n,
+                Split::Draining => {
+                    self.clear();
+                    return Status::Ok;
+                }
+                Split::Failed => return Status::Close,
+            }
         };
         if n > 0 && n < self.length() {
             self.op(Op::Reduce, n);
@@ -692,7 +705,7 @@ mod tests {
                 true
             })
         }
-        fn split(&mut self, flags: &mut u32) -> Option<usize> {
+        fn split(&mut self, flags: &mut u32) -> Split {
             self.sync(flags, |n| {
                 let mut end = 0;
                 while let Some(at) = n.storage[end..n.buffer.length]
@@ -703,7 +716,7 @@ mod tests {
                     n.events.push(format!("package:{packet}"));
                     end += at + 2;
                 }
-                Some(end)
+                Split::Delivered(end)
             })
         }
         fn ssl_pending(&mut self, flags: &mut u32) -> bool {
