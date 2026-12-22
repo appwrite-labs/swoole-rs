@@ -36,9 +36,6 @@ sys.exit(0 if ssl.HAS_TLSv1_3 else 2)"""
 
 # Why a ported core-tests case is excluded.
 PROXY = 'needs a local HTTP or SOCKS5 proxy service'
-# The case's fixed missing name stays in the resolver's negative cache after any lookup of it (the
-# other engine's, an earlier run's), and the cached answer comes back before the cancel or timeout.
-UNCACHED = 'needs a DNS lookup that misses the resolver cache'
 PROXY_CASES = ([f'coroutine_socket.{scheme}_get_with_{proxy}_proxy'
                 for scheme in ('http', 'https') for proxy in ('http', 'socks5')]
                + [f'client.{scheme}_get_{mode}_with_{proxy}_proxy'
@@ -322,7 +319,6 @@ def plan(args, reports):
         script('hooks-system-rust', 'tests/modules/hooks/system.py', '--source', ROOT / 'target/upstream/src',
                '--archive', archive,
                '--build-root', ROOT / 'target/native-originals/hooks-system', '--jobs', args.jobs,
-               '--exclude', 'coroutine_system.getaddrinfo_timeout=' + UNCACHED,
                '--exclude', 'coroutine_hook.sendmsg_and_recvmsg=flaky: its outcome depends on which close completes first '
                             '(~15% of runs fail)',
                *([] if getattr(args, 'core_test_services', False) else

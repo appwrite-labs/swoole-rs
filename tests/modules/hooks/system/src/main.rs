@@ -457,18 +457,33 @@ fn getaddrinfo_fail() {
 }
 
 fn getaddrinfo_timeout() {
+    use std::sync::Mutex;
+    use swoole_rs_corebase as core;
+
+    static BARRIER: Mutex<()> = Mutex::new(());
+
+    extern "C" fn wait_for_release(_: &mut os::AsyncEvent) {
+        drop(BARRIER.lock());
+    }
+
+    let core_workers = core::swr_v1_core_aio_core_worker_num();
+    let max_workers = core::swr_v1_core_aio_worker_num();
+    core::swr_v1_core_set_aio_core_worker_num(1);
+    core::swr_v1_core_set_aio_worker_num(1);
     run(|| {
-        let ip_list = getaddrinfo(
-            c"w12.baidu.com-not-exists",
-            AF_INET,
-            SOCK_STREAM,
-            0,
-            c"http",
-            0.005,
-        );
+        // Queue the lookup behind the only worker. Release it before reactor cleanup joins it.
+        let _release = BARRIER.lock().unwrap();
+        let barrier = os::new_event(std::ptr::null_mut(), Some(wait_for_release), None);
+        assert!(os::dispatch(&barrier).is_some());
+        let (_, workers, _) = core::offload::threads::stats().unwrap();
+        assert_eq!(workers, 1);
+
+        let ip_list = getaddrinfo(c"127.0.0.1", AF_INET, SOCK_STREAM, 0, c"80", 0.005);
         assert_eq!(ip_list.len(), 0);
         assert_eq!(last_error(), SW_ERROR_CO_TIMEDOUT);
     });
+    core::swr_v1_core_set_aio_core_worker_num(core_workers);
+    core::swr_v1_core_set_aio_worker_num(max_workers);
 }
 
 fn wait_signal_() {
@@ -612,6 +627,11 @@ fn wait_event_fail() {
 
         assert_eq!(wait_event(9999, SW_EVENT_WRITE, 1.0), -1);
         assert_eq!(last_error(), EBADF);
+
+        for timeout in [0.0, 1.0] {
+            assert_eq!(wait_event(-1, SW_EVENT_READ, timeout), -1);
+            assert_eq!(last_error(), EBADF);
+        }
     });
 }
 

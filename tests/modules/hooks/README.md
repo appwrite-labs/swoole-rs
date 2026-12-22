@@ -60,9 +60,10 @@ values), linked with the crates and the static `libswoole.a` that
 native/'s Zend-free sources. It runs each case in its own process.
 `getaddrinfo` resolves localhost in place of www.gov.cn, verifies each address
 family and connects to an IPv4 or IPv6 loopback listener on an ephemeral port.
-`getaddrinfo_timeout` stays excluded because the system resolver must leave
-the lookup pending for 5 ms. A hosts entry or a cached negative answer can
-complete before the deadline. Where
+`getaddrinfo_timeout` queues a numeric lookup behind the only worker for
+the 5 ms deadline, as in v6.3.1. The coroutine releases the worker before
+reactor cleanup. `wait_event_fail` also checks descriptor -1 with both
+zero and nonzero timeouts. Where
 upstream's `System` signature carries C++ library types the cases call the hooks
 crate's Rust functions instead (`file_io::read_file`, `wait_signal::system_wait_signal`,
 `poll::socket_poll`), or `resolve::system_getaddrinfo`. Whole-file operations and
