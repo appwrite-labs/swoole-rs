@@ -288,10 +288,25 @@ impl Owner {
         !self.reactor.get().is_null()
     }
 
+    pub(super) fn driven_by(&self, reactor: crate::reactor::Running<'_>) -> bool {
+        self.reactor.get() == reactor.as_ptr()
+    }
+
+    fn close_backend(&self) {
+        if !self.driven() {
+            self.set(-1);
+            return;
+        }
+        // During reactor destruction the thread slot is already empty.
+        if let Some(reactor) = event_api::running().filter(|&r| self.driven_by(r)) {
+            crate::reactor::detach_timer(reactor);
+        }
+        self.reactor.set(std::ptr::null_mut());
+    }
+
     /// `Timer::reinit(manually_trigger)`.
     pub(crate) fn reinit(&self, manually_trigger: bool) {
-        self.set(-1);
-        self.reactor.set(std::ptr::null_mut());
+        self.close_backend();
         self.init(manually_trigger);
         self.set(self.next_msec.get());
     }
@@ -477,7 +492,7 @@ impl Owner {
     /// Released callbacks can retain shared references to the timer during the drain.
     pub(crate) fn destroy(self: Rc<Self>) {
         self.lend(Queue::close);
-        self.set(-1);
+        self.close_backend();
         if self.abandoned.get() || std::process::id().cast_signed() != self.owner_pid {
             let (active, view) = self.lend(|queue| {
                 let stats = queue.stats();
@@ -543,7 +558,122 @@ fn next_generation() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reactor::{self, ExitCondition};
+    use crate::timer::wrapper;
     use std::cell::RefCell;
+
+    fn due_once() -> Rc<Cell<usize>> {
+        let count = Rc::new(Cell::new(0));
+        let fired = Rc::clone(&count);
+        let node = wrapper::schedule_owned(1, false, move || fired.set(fired.get() + 1)).unwrap();
+        wrapper::current().unwrap().update(node.id(), 0);
+        count
+    }
+
+    /// core-tests/src/os/timer.cpp, `timer.reactor_round`.
+    #[test]
+    fn reactor_round() {
+        crate::register_upper_layer();
+        reactor::swoole_event_init(0).unwrap();
+        let count = due_once();
+        wrapper::swoole_timer_select();
+        assert_eq!(count.get(), 0);
+        wrapper::swoole_timer_select();
+        assert_eq!(count.get(), 0);
+        assert_eq!(wrapper::current().unwrap().round(), 0);
+        reactor::execute_end(event_api::running().unwrap(), false);
+        assert_eq!(wrapper::current().unwrap().round(), 1);
+        wrapper::swoole_timer_select();
+        assert_eq!(count.get(), 1);
+        assert!(reactor::swoole_event_free());
+    }
+
+    /// core-tests/src/os/timer.cpp, `timer.reactor_reinit_manual_round`.
+    #[test]
+    fn reactor_reinit_manual_round() {
+        crate::register_upper_layer();
+        reactor::swoole_event_init(0).unwrap();
+        let reactor = event_api::running().unwrap();
+        let count = due_once();
+        reactor::execute_end(reactor, false);
+        assert_eq!(wrapper::current().unwrap().round(), 1);
+        wrapper::thread_timer_reinit(true);
+        assert_eq!(wrapper::current().unwrap().round(), 0);
+        assert!(wrapper::thread_timer_detached());
+        assert!(!reactor.with(|state| state.callbacks.has_exit(ExitCondition::Timer)));
+        reactor::execute_end(reactor, false);
+        assert_eq!(count.get(), 0);
+        assert!(reactor::if_exit(reactor));
+        wrapper::swoole_timer_select();
+        assert_eq!(count.get(), 1);
+        assert_eq!(wrapper::current().unwrap().round(), 0);
+        assert_eq!(reactor.with(|state| state.fields.round), 2);
+        let timer = wrapper::timer();
+        assert!(reactor::swoole_event_free());
+        assert_eq!(wrapper::timer(), timer);
+        wrapper::swoole_timer_free();
+    }
+
+    /// core-tests/src/os/timer.cpp, `timer.free_unregisters_live_reactor_callbacks`.
+    #[test]
+    fn free_unregisters_live_reactor_callbacks() {
+        crate::register_upper_layer();
+        reactor::swoole_event_init(0).unwrap();
+        let reactor = event_api::running().unwrap();
+        assert!(wrapper::schedule_owned(60000, false, || {}).is_some());
+        assert!(!reactor::if_exit(reactor));
+        wrapper::swoole_timer_free();
+        assert!(!reactor.with(|state| state.callbacks.has_exit(ExitCondition::Timer)));
+        reactor::execute_end(reactor, false);
+        assert!(reactor::if_exit(reactor));
+        let count = due_once();
+        reactor::execute_end(reactor, false);
+        reactor::execute_end(reactor, false);
+        assert_eq!(count.get(), 1);
+        assert!(reactor::if_exit(reactor));
+        assert!(reactor::swoole_event_free());
+        assert!(wrapper::timer().is_null());
+    }
+
+    /// core-tests/src/os/timer.cpp, `timer.old_reactor_destruction_preserves_rebound_timer`.
+    #[test]
+    fn old_reactor_destruction_preserves_rebound_timer() {
+        crate::register_upper_layer();
+        // Keep ownership of the first reactor while the thread starts a second.
+        let old = reactor::swr_v1_reactor_new(4096, 0);
+        assert!(old.running().with(|state| state.fields.ready));
+        reactor::set_thread_reactor(old.as_ptr());
+        assert!(wrapper::schedule_owned(60000, false, || {}).is_some());
+        let timer = wrapper::timer();
+        wrapper::thread_timer_reinit(true);
+        reactor::set_thread_reactor(std::ptr::null_mut());
+        reactor::swoole_event_init(0).unwrap();
+        wrapper::thread_timer_reinit(false);
+        let new = event_api::running().unwrap();
+        assert!(wrapper::current().unwrap().driven_by(new));
+        reactor::swr_v1_reactor_delete(old);
+        assert_eq!(wrapper::timer(), timer);
+        assert!(wrapper::current().unwrap().driven_by(new));
+        assert!(!reactor::if_exit(new));
+        assert!(reactor::swoole_event_free());
+        assert!(wrapper::timer().is_null());
+    }
+
+    /// core-tests/src/os/timer.cpp, `timer.old_reactor_destruction_preserves_manual_replacement`.
+    #[test]
+    fn old_reactor_destruction_preserves_manual_replacement() {
+        crate::register_upper_layer();
+        reactor::swoole_event_init(0).unwrap();
+        assert!(wrapper::schedule_owned(60000, false, || {}).is_some());
+        wrapper::swoole_timer_free();
+        let replacement = wrapper::swoole_timer_create(true);
+        assert!(wrapper::schedule_owned(60000, false, || {}).is_some());
+        assert!(reactor::swoole_event_free());
+        assert_eq!(wrapper::timer().cast(), replacement);
+        assert!(wrapper::thread_timer_detached());
+        assert_eq!(wrapper::thread_timer_count(), 1);
+        wrapper::swoole_timer_free();
+    }
 
     /// `delete timer`, as `swoole_timer_free` does of the thread's: these timers are
     /// never published.

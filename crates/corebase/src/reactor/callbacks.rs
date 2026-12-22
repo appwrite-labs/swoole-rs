@@ -119,7 +119,7 @@ impl Callbacks {
     }
 
     #[cfg(test)]
-    fn has_exit(&self, key: ExitCondition) -> bool {
+    pub(crate) fn has_exit(&self, key: ExitCondition) -> bool {
         self.exit.get(key as usize).is_some_and(Option::is_some)
     }
 }
@@ -255,6 +255,15 @@ fn swr_v1_reactor_set_exit(
     condition: Option<ExitFn>,
 ) -> bool {
     owner.callbacks.set_exit(id, condition.map(Exit::Call))
+}
+
+/// Remove a timer's wakeup and both of its loop callbacks together.
+pub(crate) fn detach_timer(reactor: Running<'_>) {
+    reactor.with(|state| {
+        state.fields.timeout_msec = -1;
+        state.callbacks.set_end(Priority::Timer, None);
+        state.callbacks.set_exit(ExitCondition::Timer, None);
+    });
 }
 
 /// `sw_reactor()->set_end_callback(id, callback)`.

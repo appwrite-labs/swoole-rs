@@ -68,10 +68,10 @@ fn idle(_event_num: &mut usize) -> bool {
     current().is_none_or(|timer| timer.count() == 0)
 }
 
-/// The reactor's destroy callback: frees this thread's timer, closing a
-/// selection a bailout of `reactor` left.
+/// The thread timer may have switched to manual selection since this callback
+/// was queued. Only its current reactor can free it.
 fn destroyed(reactor: crate::reactor::Running<'_>) {
-    let Some(timer) = current() else {
+    let Some(timer) = current().filter(|timer| timer.driven_by(reactor)) else {
         return;
     };
     if reactor.with(|state| state.fields.bailout) {
