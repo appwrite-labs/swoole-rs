@@ -138,6 +138,11 @@ mod descriptor {
 
     /// Frees the wrapper but not the descriptor, which the signalfd backend closes.
     pub(super) fn free() {
+        // Socket release can be deferred. Retire the registration while the
+        // wrapper still has its fd, observing the same fork rule as teardown.
+        if let Some(reactor) = crate::reactor::event_api::running() {
+            destroyed(reactor);
+        }
         let Some(socket) = SOCKET.take() else {
             return;
         };
@@ -160,7 +165,11 @@ mod descriptor {
     pub(super) fn del(reactor: crate::reactor::Running<'_>) {
         with(|socket| {
             let socket = socket.socket();
-            if !socket.read(crate::reactor::SocketFields::has_left_reactor) {
+            if socket.read(|record| record.has_interest() && !record.has_left_reactor())
+                && reactor
+                    .registry(|registry| registry.get(socket.fd()))
+                    .is_some_and(|entry| entry.as_ptr() == socket.as_ptr())
+            {
                 _ = crate::reactor::reactor_upstream::reactor_del(reactor, socket);
             }
         });
@@ -184,12 +193,9 @@ mod descriptor {
         crate::process::signal_loop::destroyed(&OPS, reactor);
     }
 
-    /// The signalfd's exit condition, which the reactor calls with its event count: it
-    /// discounts the wrapper while there is one. A freed wrapper leaves the registry
-    /// (`OwnedSocket::into_box`), where upstream's stayed counted, so it no longer
-    /// needs discounting.
+    /// Only a registered signalfd contributes to the reactor's count.
     fn exit_condition(event_num: &mut usize) -> bool {
-        with(|_| ()).is_none() || crate::process::signal_loop::exit_condition(event_num)
+        !reading() || crate::process::signal_loop::exit_condition(event_num)
     }
 
     /// The read handler, the exit condition and the destroy callback.

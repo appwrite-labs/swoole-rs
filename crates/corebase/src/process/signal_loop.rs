@@ -222,8 +222,8 @@ pub fn destroyed(ops: &Ops, reactor: crate::reactor::Running<'_>) {
         (descriptor.del)(reactor);
     }
 }
-/// The signal loop's exit condition: one event fewer, with upstream's unsigned wrap.
+/// A registered signalfd does not keep an otherwise idle loop alive.
 pub fn exit_condition(event_num: &mut usize) -> bool {
-    *event_num = event_num.wrapping_sub(1);
+    *event_num = event_num.saturating_sub(1);
     true
 }

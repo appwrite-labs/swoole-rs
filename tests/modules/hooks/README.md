@@ -513,14 +513,17 @@ mask and the flag are per thread.
 
 | Upstream TEST | Rust case |
 | --- | --- |
-| `os_signal.signalfd` | `os_signal.signalfd` |
+| `os_signal.validate_php_signal_numbers` | `os_signal.validate_php_signal_numbers` |
+| `os_signal.signalfd` | `os_signal.signalfd` checks the signal mask and the reactor event count before and after clearing the signal. |
 | `os_signal.block` | `os_signal.block` |
 | `os_signal.unblock` | `os_signal.unblock` |
 | `os_signal.restore_previous_mask` | `signal_mask::tests::restore_previous_mask` (crates/corebase) |
 | `os_signal.signal_to_str` | `os_signal.signal_to_str` |
 | `os_signal.set` | `os_signal.set` |
 | `os_signal.dispatch` | `os_signal.dispatch` |
+| `os_signal.dispatch_signal_raised_in_callback` | `os_signal.dispatch_signal_raised_in_callback` |
 | `os_signal.nested` | `os_signal.nested` |
+| `os_signal.unregistered_signal_warning` | `os_signal.unregistered_signal_warning` |
 | `os_signal.error` | `os_signal.error` |
 
 The ported case runner records the executable SHA-256 in each report's `binary`
