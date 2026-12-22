@@ -809,6 +809,17 @@ swoole_rs_zend::exports! {
     extern "C" fn pdo_pgsql_handle_closer(dbh: &Dbh) {
         close_handle(dbh);
     }
+
+    // The connection survives in PDO's pool. Its PHP callback belongs to the
+    // current borrowers, including any other object still sharing this handle.
+    #[unsafe(no_mangle)]
+    extern "C" fn pdo_pgsql_request_shutdown(dbh: &Dbh) {
+        if dbh.last_persistent_borrower()
+            && let Some(handle) = handle(dbh)
+        {
+            swoole_rs_zend::bailout::defer(replace_notice(handle, None));
+        }
+    }
 }
 
 /// Send a complete COPY row or file chunk.
