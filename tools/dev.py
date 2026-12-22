@@ -47,27 +47,6 @@ PROXY_CASES = ([f'coroutine_socket.{scheme}_get_with_{proxy}_proxy'
 NODE_WS = 'needs Node.js with ws and pino'
 
 
-def tls_alerts_plaintext():
-    """Whether this OpenSSL answers a first record that isn't TLS with an alert before the close (Ubuntu's 3.4.1 and
-    3.5.5 send record_overflow; 3.0.13, 3.3.7 and 3.5.9 send nothing). Python's ssl is the system OpenSSL the build links."""
-    import socket
-    import ssl
-    server, client = socket.socketpair()
-    with server, client:
-        client.sendall(b'hello world\n')
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).wrap_socket(server, server_side=True, do_handshake_on_connect=False)
-        try:
-            tls.do_handshake()
-        except ssl.SSLError:
-            # Expected: the plaintext isn't a ClientHello. The probe is what the server sends.
-            pass
-        client.setblocking(False)
-        try:
-            return bool(client.recv(16))
-        except BlockingIOError:
-            return False
-
-
 def require_frozen_source(expected):
     """Boundary guard; individual build/source/artifact attestations remain required."""
     def head():
@@ -383,9 +362,6 @@ def plan(args, reports):
                # unreachable for any scheduler, about 0.085% of draws each (#3281, #5278): a fresh draw.
                *[arg for name in ('server.schedule_9', 'server.schedule_10')
                  for arg in ('--redraw', name + '=its random starting loads can make the balance check unreachable (#3281)')],
-               # The case's second client sends the plain packet to the TLS port and expects EOF.
-               *(['--exclude', "server.ssl=expects EOF after a plain packet to the TLS port; this OpenSSL sends an alert first"]
-                 if tls_alerts_plaintext() else []),
                *report('http-server-rust'))
     if 'utilities' in modules and integrate:
         script('utilities-php-logger', 'tests/modules/utilities/php_logger.py', *php, *engines,

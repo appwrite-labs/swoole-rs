@@ -323,6 +323,8 @@ starts no server and is a crates/ports unit test (tests/modules/ports/README.md)
   so unlike the cases above a process-mode worker's failure fails the case.
 - An `ASSERT` in the client thread fails the case and signals the master down, where
   upstream's returned from the thread and left the server running.
+- `ssl` checks the certificate against `127.0.0.1` and `localhost`. The plaintext
+  client expects EOF or a TCP reset, optionally preceded by one fatal TLS alert.
 - `ssl_write`'s 4 MiB of random bytes (`append_random_bytes`) are read from `/dev/urandom`.
 - `ssl_client_cert`'s `test::dump_cert_info` prints the certificate's subject and issuer
   entries and the subject's one-line form; its validity and public-key lines, which the
