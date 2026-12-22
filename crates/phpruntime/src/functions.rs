@@ -299,8 +299,14 @@ fn disable(name: &CStr, handler: zif_handler) {
     let Some(hooked) = table.hooked.as_mut() else {
         return;
     };
+    // enable() restores both fields between coroutine runs. Disabled calls
+    // return NULL even when the original function declares a return type.
+    let install = |entry: &mut zend_internal_function| {
+        entry.handler = handler;
+        entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
+    };
     if let Some(record) = hooked.get(name.to_bytes()) {
-        record.function.with(|function| function.handler = handler);
+        record.function.with(install);
         return;
     }
     let Some(function) = Entry::find(name.to_bytes()) else {
@@ -315,8 +321,7 @@ fn disable(name: &CStr, handler: zif_handler) {
             arg_info_copy: None,
             library: None,
         };
-        entry.handler = handler;
-        entry.fn_flags = ZEND_ACC_FAKE_CLOSURE;
+        install(entry);
         record
     });
     hooked.insert(name.to_bytes().into(), record);
