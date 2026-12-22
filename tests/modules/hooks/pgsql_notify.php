@@ -36,4 +36,20 @@ if (PHP_VERSION_ID >= 80400) {
     if (count($messages) !== 1 || !str_contains($messages[0], 'first notice')) {
         throw new RuntimeException('notice callback registration or removal failed');
     }
+
+    // The pool keeps the connection, but only the live borrowers share the callback.
+    $open = static fn () => new Pdo\Pgsql($dsn, 'root', 'root', [PDO::ATTR_PERSISTENT => true]);
+    $first = $open();
+    $second = $open();
+    $callback = static function ($message) use (&$messages) {
+        $messages[] = $message;
+    };
+    $weak = WeakReference::create($callback);
+    $first->setNoticeCallback($callback);
+    unset($callback, $first);
+    $second->exec("DO \$\$ BEGIN RAISE NOTICE 'shared notice'; END \$\$");
+    unset($second);
+    if (count($messages) !== 2 || !str_contains($messages[1], 'shared notice') || $weak->get() !== null) {
+        throw new RuntimeException('persistent notice callback lifetime');
+    }
 }

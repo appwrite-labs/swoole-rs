@@ -141,7 +141,7 @@ const struct pdo_dbh_methods swoole_pdo_pgsql_methods = {
 	pdo_pgsql_get_attribute,
 	pdo_pgsql_check_liveness,	/* check_liveness */
 	pdo_pgsql_get_driver_methods,  /* get_driver_methods */
-	NULL,
+	pdo_pgsql_request_shutdown,    /* persistent_shutdown */
 	pdo_pgsql_handle_in_transaction,
 	NULL, /* get_gc */
 #if PHP_VERSION_ID >= 80400

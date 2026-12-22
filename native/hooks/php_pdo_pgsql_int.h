@@ -47,6 +47,7 @@ bool pdo_pgsql_handle_in_transaction(pdo_dbh_t *dbh);
 extern const struct pdo_dbh_methods swoole_pdo_pgsql_methods;
 
 void pdo_pgsql_handle_closer(pdo_dbh_t *dbh);
+void pdo_pgsql_request_shutdown(pdo_dbh_t *dbh);
 
 #define pdo_pgsql_error_stmt_msg(stmt, e, sqlstate, msg) pdo_pgsql_raise(stmt->dbh, stmt, e, sqlstate, msg)
 

@@ -141,6 +141,13 @@ impl Dbh {
         !self.0.get().methods.is_null()
     }
 
+    /// PDO calls `persistent_shutdown` before dropping the current object's reference.
+    /// The pool itself holds one more reference.
+    #[must_use]
+    pub fn last_persistent_borrower(&self) -> bool {
+        self.0.get().refcount <= 2
+    }
+
     /// PDO's configured fetch mode for methods called with `PDO::FETCH_DEFAULT`.
     #[must_use]
     pub fn default_fetch_type(&self) -> crate::sys::pdo_fetch_type {
