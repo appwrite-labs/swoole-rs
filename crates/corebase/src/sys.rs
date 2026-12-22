@@ -123,6 +123,13 @@ mod c {
         ) -> c_int;
         pub(crate) safe fn pipe(fds: &mut [c_int; 2]) -> c_int;
         pub(crate) safe fn fork() -> pid_t;
+        // The hooks take no arguments and live for the lifetime of the module.
+        // Like fork itself, the child hook must use only async-signal-safe operations.
+        pub(crate) safe fn pthread_atfork(
+            prepare: Option<extern "C" fn()>,
+            parent: Option<extern "C" fn()>,
+            child: Option<extern "C" fn()>,
+        ) -> c_int;
         pub(crate) safe fn dup(fd: c_int) -> c_int;
         pub(crate) safe fn dup2(from: c_int, to: c_int) -> c_int;
         pub(crate) safe fn close(fd: c_int) -> c_int;
@@ -289,7 +296,7 @@ pub use c::malloc_trim;
 pub use c::{calloc, malloc};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use c::{epoll_create, epoll_create1, epoll_ctl, signalfd};
-pub(crate) use c::{fork, getrlimit, sigsuspend, srandom, uname};
+pub(crate) use c::{fork, getrlimit, pthread_atfork, sigsuspend, srandom, uname};
 pub use c::{
     pthread_sigmask, sigaddset, sigdelset, sigemptyset, sigfillset, sigismember, sigprocmask,
 };

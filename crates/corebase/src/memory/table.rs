@@ -60,6 +60,27 @@ const MAX_ROWS: u32 = 0x8000_0000;
 const SPINLOCK_LOOP_N: u32 = crate::constants::SW_SPINLOCK_LOOP_N;
 const SW_ERROR_MALLOC_FAIL: c_int = swoole_rs_error::ErrorCode::SW_ERROR_MALLOC_FAIL as c_int;
 
+// Row locks publish the process ID, including after pcntl_fork or a raw fork.
+// Leave zero (use getpid) until the child hook is installed, or if it fails.
+static LOCK_PID: AtomicU32 = AtomicU32::new(0);
+
+fn init_lock_pid() {
+    use std::sync::atomic::AtomicBool;
+
+    extern "C" fn refresh() {
+        LOCK_PID.store(std::process::id(), Ordering::Relaxed);
+    }
+
+    // A child forked during registration must never wait for the registering thread.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !cfg!(miri)
+        && !STARTED.swap(true, Ordering::Relaxed)
+        && crate::sys::pthread_atfork(None, None, Some(refresh)) == 0
+    {
+        refresh();
+    }
+}
+
 /// The host's hash of a validated key, with its byte length.
 pub type Hash = fn(key: &[u8], length: usize) -> u64;
 /// Logs one whole warning line, as `swoole_warning` does.
@@ -186,7 +207,16 @@ impl Live {
 
     fn lock(self, warning: Warning) {
         let lock_owner = self.lock_owner();
-        let pid = std::process::id();
+        let pid = match LOCK_PID.load(Ordering::Relaxed) {
+            0 => std::process::id(),
+            pid => pid,
+        };
+        if lock_owner
+            .compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
         let acquire = || {
             lock_owner.load(Ordering::Relaxed) == 0
                 && lock_owner
@@ -451,6 +481,7 @@ impl Table {
         if self.created || memory.is_null() || !memory.addr().is_multiple_of(8) || !fits {
             return false;
         }
+        init_lock_pid();
         // SAFETY: the mapping's payload, `plan.physical` bytes (checked above), which
         // the table alone reaches from here on, until `destroy` hands it back (after
         // which no row operation passes `ready`).
