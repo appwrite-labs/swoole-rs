@@ -22,7 +22,7 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | base64 | 84 | 35.7% | 0 |
 | ports | 1,756 | 38.3% | 0 |
 | error | 120 | 38.3% | 0 |
-| server | 12,971 | 41.8% | 0 |
+| server | 12,971 | 41.7% | 0 |
 | error-ffi | 114 | 42.1% | 6 |
 | phpprocess | 2,083 | 42.2% | 26 |
 | phpruntime | 3,050 | 47.8% | 9 |
@@ -32,11 +32,11 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | phpcoroutines | 2,964 | 51.5% | 20 |
 | inflate | 160 | 52.5% | 0 |
 | corebase | 23,931 | 53.2% | 3 |
+| framing | 411 | 53.3% | 0 |
 | sqlite | 472 | 53.4% | 0 |
 | phphttp | 7,335 | 53.6% | 12 |
-| framing | 411 | 54.3% | 0 |
-| oci | 1,462 | 54.7% | 0 |
 | hooks | 4,688 | 54.7% | 11 |
+| oci | 1,462 | 54.7% | 0 |
 | phpevents | 740 | 56.2% | 4 |
 | zlib | 114 | 57.9% | 0 |
 | phpswoole | 1,821 | 60.0% | 11 |
