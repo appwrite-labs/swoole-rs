@@ -15,14 +15,14 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | odbc | 1,039 | 3.2% | 0 |
 | curl | 2,478 | 4.7% | 28 |
 | phpredis | 190 | 9.5% | 3 |
-| http | 4,394 | 22.1% | 0 |
+| http | 4,394 | 22.0% | 0 |
 | clients | 3,026 | 30.3% | 1 |
 | bus | 591 | 33.5% | 0 |
 | pgsql | 2,256 | 35.3% | 9 |
 | base64 | 84 | 35.7% | 0 |
 | ports | 1,756 | 38.3% | 0 |
 | error | 120 | 38.3% | 0 |
-| server | 12,971 | 41.8% | 0 |
+| server | 12,971 | 41.7% | 0 |
 | error-ffi | 114 | 42.1% | 6 |
 | phpprocess | 2,083 | 42.2% | 26 |
 | phpruntime | 3,050 | 47.8% | 9 |
@@ -49,7 +49,7 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | phpcollections | 710 | 74.9% | 5 |
 | phptimer | 165 | 75.8% | 1 |
 | http2 | 792 | 77.4% | 0 |
-| brotli | 95 | 86.3% | 0 |
+| brotli | 95 | 85.3% | 0 |
 | ext | 3 | 100.0% | 0 |
 | ffi | 20 | 100.0% | 0 |
 | **crates/** | 105,677 | 45.1% | 342 |
