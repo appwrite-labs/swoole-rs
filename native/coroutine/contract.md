@@ -76,7 +76,8 @@ live stack. Allocation or guard installation failure returns `None`.
 markers before the context is made: at `size - offset + 31` for each doubling
 `offset` from 64 KiB while `offset <= size`; only upstream's trace log read
 them (`get_stack_usage`), which stack.rs's tests keep. Each thread retains up
-to eight idle mappings of at most 2 MiB each for exact-size reuse. Other
+to 64 idle mappings of at most 2 MiB each for exact-size reuse. This covers
+32 handlers and one child coroutine each returning in the same tick. Other
 mappings are released when the stack is dropped. The retained mappings are
 released at thread exit. Markers are reset on every marked allocation.
 

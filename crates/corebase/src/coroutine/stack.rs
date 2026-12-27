@@ -13,8 +13,9 @@ pub const STACK_PROTECT: u32 = 1;
 /// Write the usage markers.
 pub const STACK_MARK: u32 = 2;
 
-// Bound both the number of idle mappings and their total usable space per worker.
-const RETAIN: usize = 8;
+// A burst of 32 requests can return both a handler and a child stack per request
+// in a single timer tick. Keep that many on demand, with a per-mapping size cap.
+const RETAIN: usize = 64;
 const MAX_REUSABLE: u32 = 2 * 1024 * 1024;
 thread_local! {
     static IDLE: Cell<Vec<Mapping>> = const { Cell::new(Vec::new()) };
