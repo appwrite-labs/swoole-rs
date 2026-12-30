@@ -11,48 +11,48 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | phpthread | 1,725 | 0.0% | 53 |
 | protocols | 339 | 0.0% | 0 |
 | ssh2 | 1,805 | 0.2% | 40 |
-| curl | 2,478 | 0.9% | 29 |
-| pgsql | 2,256 | 1.0% | 9 |
 | firebird | 1,620 | 1.2% | 0 |
-| http2 | 792 | 2.3% | 0 |
 | odbc | 1,039 | 3.2% | 0 |
-| oci | 1,462 | 3.4% | 0 |
-| error-ffi | 114 | 8.8% | 6 |
+| curl | 2,478 | 4.7% | 28 |
 | phpredis | 190 | 9.5% | 3 |
-| phphttp2 | 1,783 | 11.4% | 9 |
-| clients | 3,026 | 13.5% | 1 |
-| http | 4,394 | 20.8% | 0 |
-| phpruntime | 3,050 | 22.3% | 18 |
+| http | 4,394 | 22.0% | 0 |
+| clients | 3,026 | 30.3% | 1 |
 | bus | 591 | 33.5% | 0 |
-| phphttp | 7,335 | 34.8% | 14 |
+| pgsql | 2,256 | 35.3% | 9 |
 | base64 | 84 | 35.7% | 0 |
-| error | 120 | 36.7% | 0 |
-| phpclients | 8,092 | 37.3% | 69 |
-| ports | 1,756 | 37.6% | 0 |
-| server | 12,971 | 41.6% | 0 |
-| phpprocess | 2,083 | 41.8% | 26 |
-| hooks | 4,688 | 42.2% | 11 |
-| sqlite | 472 | 47.0% | 0 |
-| phpcoroutines | 2,964 | 47.4% | 26 |
-| inflate | 160 | 48.1% | 0 |
+| ports | 1,756 | 38.3% | 0 |
+| error | 120 | 38.3% | 0 |
+| server | 12,971 | 41.7% | 0 |
+| error-ffi | 114 | 42.1% | 6 |
+| phpprocess | 2,083 | 42.2% | 26 |
+| phpruntime | 3,050 | 47.8% | 9 |
 | phplocks | 456 | 48.7% | 20 |
+| phpclients | 8,092 | 49.3% | 41 |
 | phpserver | 4,851 | 49.4% | 29 |
-| corebase | 23,931 | 49.8% | 3 |
-| framing | 411 | 53.8% | 0 |
+| phpcoroutines | 2,964 | 51.5% | 20 |
+| inflate | 160 | 52.5% | 0 |
+| corebase | 23,931 | 53.2% | 3 |
+| sqlite | 472 | 53.4% | 0 |
+| phphttp | 7,335 | 53.6% | 12 |
+| framing | 411 | 54.3% | 0 |
+| hooks | 4,688 | 54.7% | 11 |
+| oci | 1,462 | 54.7% | 0 |
 | phpevents | 740 | 56.2% | 4 |
 | zlib | 114 | 57.9% | 0 |
-| phpswoole | 1,821 | 58.5% | 14 |
+| phpswoole | 1,821 | 60.0% | 11 |
+| phphttp2 | 1,783 | 61.5% | 3 |
 | locale | 117 | 61.5% | 0 |
-| zend | 4,019 | 63.2% | 16 |
 | phpstubs | 18 | 66.7% | 0 |
-| httpbindings | 283 | 67.8% | 0 |
+| zend | 4,019 | 67.0% | 7 |
 | websocket | 410 | 69.5% | 0 |
+| httpbindings | 283 | 73.5% | 0 |
 | phpcollections | 710 | 74.9% | 5 |
 | phptimer | 165 | 75.8% | 1 |
-| brotli | 95 | 85.3% | 0 |
+| http2 | 792 | 77.4% | 0 |
+| brotli | 95 | 86.3% | 0 |
 | ext | 3 | 100.0% | 0 |
 | ffi | 20 | 100.0% | 0 |
-| **crates/** | 105,677 | 36.9% | 406 |
+| **crates/** | 105,677 | 45.1% | 342 |
 
 # Entry points no run reached
 
@@ -71,7 +71,6 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 ## curl
 
 - `swr_v1_curl_create_handle`
-- `swr_v1_curl_destroy_handle`
 - `swr_v1_curl_get_handle`
 - `swr_v1_curl_handle_leave_multi`
 - `swr_v1_curl_multi_free`
@@ -138,22 +137,15 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 ## phpclients
 
 - `zif_swoole_client_select`
-- `zif_swoole_coroutine_socketpair`
-- `zim_swoole_client_async_close`
-- `zim_swoole_client_async_connect`
 - `zim_swoole_client_async_enableSSL`
-- `zim_swoole_client_async_isConnected`
 - `zim_swoole_client_async_sleep`
 - `zim_swoole_client_async_wakeup`
 - `zim_swoole_client_close`
 - `zim_swoole_client_connect`
-- `zim_swoole_client_coro_close`
 - `zim_swoole_client_coro_enableSSL`
-- `zim_swoole_client_coro_exportSocket`
 - `zim_swoole_client_coro_getpeername`
 - `zim_swoole_client_coro_getsockname`
 - `zim_swoole_client_coro_isConnected`
-- `zim_swoole_client_coro_recv`
 - `zim_swoole_client_coro_recvfrom`
 - `zim_swoole_client_coro_sendfile`
 - `zim_swoole_client_coro_sendto`
@@ -163,44 +155,23 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 - `zim_swoole_client_getpeername`
 - `zim_swoole_client_getsockname`
 - `zim_swoole_client_recv`
-- `zim_swoole_client_send`
 - `zim_swoole_client_sendfile`
 - `zim_swoole_client_sendto`
 - `zim_swoole_client_set`
 - `zim_swoole_client_shutdown`
 - `zim_swoole_http_client_coro_disconnect`
-- `zim_swoole_http_client_coro_getBody`
-- `zim_swoole_http_client_coro_getCookies`
-- `zim_swoole_http_client_coro_getHeaderOut`
-- `zim_swoole_http_client_coro_getHeaders`
 - `zim_swoole_http_client_coro_getPeerCert`
-- `zim_swoole_http_client_coro_getStatusCode`
-- `zim_swoole_http_client_coro_getsockname`
 - `zim_swoole_http_client_coro_ping`
 - `zim_swoole_http_client_coro_recv`
 - `zim_swoole_http_client_coro_setBasicAuth`
-- `zim_swoole_socket_coro_cancel`
-- `zim_swoole_socket_coro_checkLiveness`
-- `zim_swoole_socket_coro_connect`
 - `zim_swoole_socket_coro_export`
 - `zim_swoole_socket_coro_getBoundCid`
-- `zim_swoole_socket_coro_getOption`
-- `zim_swoole_socket_coro_getpeername`
 - `zim_swoole_socket_coro_import`
-- `zim_swoole_socket_coro_isClosed`
-- `zim_swoole_socket_coro_peek`
 - `zim_swoole_socket_coro_readVector`
 - `zim_swoole_socket_coro_readVectorAll`
-- `zim_swoole_socket_coro_recvAll`
 - `zim_swoole_socket_coro_recvLine`
-- `zim_swoole_socket_coro_recvPacket`
 - `zim_swoole_socket_coro_recvWithBuffer`
-- `zim_swoole_socket_coro_recvfrom`
-- `zim_swoole_socket_coro_send`
 - `zim_swoole_socket_coro_sendFile`
-- `zim_swoole_socket_coro_sendto`
-- `zim_swoole_socket_coro_setOption`
-- `zim_swoole_socket_coro_shutdown`
 - `zim_swoole_socket_coro_sslHandshake`
 - `zim_swoole_socket_coro_writeVector`
 - `zim_swoole_socket_coro_writeVectorAll`
@@ -222,25 +193,19 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 - `zif_swoole_exit`
 - `zif_swoole_test_kernel_coroutine`
 - `zim_swoole_canceled_exception_getReason`
-- `zim_swoole_coroutine_cancel`
 - `zim_swoole_coroutine_disableScheduler`
 - `zim_swoole_coroutine_enableScheduler`
-- `zim_swoole_coroutine_exists`
 - `zim_swoole_coroutine_getBackTrace`
 - `zim_swoole_coroutine_getElapsed`
 - `zim_swoole_coroutine_getExecuteTime`
-- `zim_swoole_coroutine_getPcid`
 - `zim_swoole_coroutine_isCanceled`
-- `zim_swoole_coroutine_list`
 - `zim_swoole_coroutine_printBackTrace`
-- `zim_swoole_coroutine_resume`
 - `zim_swoole_coroutine_scheduler_parallel`
 - `zim_swoole_coroutine_setTimeLimit`
 - `zim_swoole_coroutine_system_getaddrinfo`
 - `zim_swoole_coroutine_system_statvfs`
 - `zim_swoole_coroutine_system_waitEvent`
 - `zim_swoole_coroutine_system_waitSignal`
-- `zim_swoole_coroutine_yield`
 - `zim_swoole_exit_exception_getFlags`
 - `zim_swoole_exit_exception_getStatus`
 
@@ -253,7 +218,6 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 
 ## phphttp
 
-- `zim_swoole_http_response_close`
 - `zim_swoole_http_response_create`
 - `zim_swoole_http_response_goaway`
 - `zim_swoole_http_response_ping`
@@ -263,21 +227,14 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 - `zim_swoole_http_response_sendStaticFile`
 - `zim_swoole_http_response_sendfile`
 - `zim_swoole_http_server_coro_flushHttp2Queue`
-- `zim_swoole_http_server_coro_shutdown`
 - `zim_swoole_websocket_server_disconnect`
 - `zim_swoole_websocket_server_isEstablished`
 - `zim_swoole_websocket_server_ping`
 
 ## phphttp2
 
-- `zim_swoole_http2_client_coro_close`
-- `zim_swoole_http2_client_coro_connect`
 - `zim_swoole_http2_client_coro_goaway`
-- `zim_swoole_http2_client_coro_ping`
 - `zim_swoole_http2_client_coro_read`
-- `zim_swoole_http2_client_coro_recv`
-- `zim_swoole_http2_client_coro_send`
-- `zim_swoole_http2_client_coro_set`
 - `zim_swoole_http2_client_coro_write`
 
 ## phplocks
@@ -341,13 +298,7 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 ## phpruntime
 
 - `swr_v1_phpruntime_socket_cast`
-- `swr_v1_phpruntime_socket_flush`
-- `swr_v1_phpruntime_socket_stat`
 - `swr_v1_phpruntime_stdio_option`
-- `zif_swoole_proc_close`
-- `zif_swoole_proc_get_status`
-- `zif_swoole_proc_open`
-- `zif_swoole_proc_terminate`
 - `zif_swoole_putenv`
 - `zif_swoole_sleep`
 - `zif_swoole_stream_select`
@@ -355,9 +306,6 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 - `zif_swoole_time_nanosleep`
 - `zif_swoole_time_sleep_until`
 - `zif_swoole_unsafe_function`
-- `zif_swoole_user_func_handler`
-- `zif_swoole_usleep`
-- `zim_swoole_runtime_setHookFlags`
 
 ## phpserver
 
@@ -394,15 +342,12 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 ## phpswoole
 
 - `zif_swoole_async_dns_lookup_coro`
-- `zif_swoole_clear_error`
 - `zif_swoole_errno`
-- `zif_swoole_error_log`
 - `zif_swoole_error_log_ex`
 - `zif_swoole_get_local_ip`
 - `zif_swoole_get_local_mac`
 - `zif_swoole_ignore_error`
 - `zif_swoole_set_process_name`
-- `zif_swoole_strerror`
 - `zif_swoole_substr_json_decode`
 - `zif_swoole_substr_unserialize`
 - `zif_swoole_version`
@@ -517,15 +462,6 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 - `swr_v1_phphelpers_class_alias`
 - `swr_v1_phpruntime_plain_fdopen_mode`
 - `swr_v1_phpruntime_plain_metadata`
-- `swr_v1_phpruntime_plain_mkdir`
-- `swr_v1_phpruntime_plain_rename`
-- `swr_v1_phpruntime_plain_rmdir`
-- `swr_v1_phpruntime_plain_url_stat`
-- `swr_v1_phpruntime_socket_close`
-- `swr_v1_phpruntime_socket_option`
-- `swr_v1_phpruntime_socket_read`
-- `swr_v1_phpruntime_socket_write`
-- `swr_v1_phpruntime_socket_xport`
 - `swr_v1_phpruntime_stdio_read`
 - `swr_v1_phpruntime_stdio_write`
 - `swr_v1_phpruntime_stream_from_socket`
