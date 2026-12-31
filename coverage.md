@@ -1,6 +1,6 @@
 # Coverage of crates/
 
-Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus apps and swoole/library's suite, measured on `7cb1549` (`tools/coverage.py`, nightly `.github/workflows/coverage.yml`). A process that exits by a signal or `_exit` records nothing.
+Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus apps and swoole/library's suite, measured on `df3c19d` (`tools/coverage.py`, nightly `.github/workflows/coverage.yml`). A process that exits by a signal or `_exit` records nothing.
 
 | crate | lines | covered | entry points not reached |
 | --- | ---: | ---: | ---: |
@@ -22,7 +22,7 @@ Lines of `crates/` the Cargo swoole.so ran under the PHPT corpus, the corpus app
 | base64 | 84 | 35.7% | 0 |
 | ports | 1,756 | 38.3% | 0 |
 | error | 120 | 38.3% | 0 |
-| server | 12,971 | 41.7% | 0 |
+| server | 12,971 | 41.8% | 0 |
 | error-ffi | 114 | 42.1% | 6 |
 | phpprocess | 2,083 | 42.2% | 26 |
 | phpruntime | 3,050 | 47.8% | 9 |
