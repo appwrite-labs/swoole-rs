@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 # Exposes the linked OpenSSL headers to build.rs through DEP_OPENSSL_INCLUDE.
-openssl-sys = "=0.9.118"
+openssl-sys = "=0.9.119"
 libfuzzer-sys = "0.4"
 swoole-rs-base64 = { path = "../crates/base64" }
 swoole-rs-clients = { path = "../crates/clients" }
@@ -20,13 +20,13 @@ swoole-rs-framing = { path = "../crates/framing" }
 swoole-rs-http = { path = "../crates/http" }
 swoole-rs-http2 = { path = "../crates/http2" }
 swoole-rs-inflate = { path = "../crates/inflate" }
-libc = "=0.2.191"
+libc = "=0.2.192"
 swoole-rs-oracle = { path = "../crates/oracle" }
 swoole-rs-protocols = { path = "../crates/protocols" }
 swoole-rs-websocket = { path = "../crates/websocket" }
 
 [build-dependencies]
-cc = "=1.14.0"
+cc = "=1.16.0"
 
 [[bin]]
 name = "base64_decode"

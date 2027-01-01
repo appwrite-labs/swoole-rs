@@ -11,7 +11,7 @@ description = "Swoole's coroutine ssh2 hook for its bundled ext/ssh2 (--with-swo
 php = ["dep:swoole-rs-zend", "swoole-rs-zend/php"]
 
 [dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 swoole-rs-corebase = { path = "../corebase" }
 swoole-rs-ssh2-sys = { path = "../ssh2-sys" }
 swoole-rs-zend = { path = "../zend", optional = true }

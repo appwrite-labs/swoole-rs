@@ -12,7 +12,7 @@ php = ["dep:libc", "dep:swoole-rs-zend", "swoole-rs-zend/php", "swoole-rs-firebi
 
 [dependencies]
 # The `tm` the date and time values decode into.
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 swoole-rs-corebase = { path = "../corebase" }
 swoole-rs-hooks = { path = "../hooks" }
 swoole-rs-zend = { path = "../zend", optional = true }

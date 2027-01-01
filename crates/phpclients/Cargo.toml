@@ -12,7 +12,7 @@ php = ["dep:libc", "dep:swoole-rs-error", "dep:swoole-rs-clients", "dep:swoole-r
 
 [dependencies]
 swoole-rs-deflate = { path = "../deflate", optional = true }
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 swoole-rs-error = { path = "../error", optional = true }
 swoole-rs-clients = { path = "../clients", optional = true }
 swoole-rs-hooks = { path = "../hooks", optional = true }

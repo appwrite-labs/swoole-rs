@@ -34,7 +34,7 @@ php = [
 ]
 
 [dependencies]
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 swoole-rs-inflate = { path = "../inflate", optional = true }
 swoole-rs-http = { path = "../http", optional = true }
 swoole-rs-http2 = { path = "../http2", optional = true }

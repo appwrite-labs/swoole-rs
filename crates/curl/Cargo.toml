@@ -13,7 +13,7 @@ php = ["dep:swoole-rs-zend", "swoole-rs-zend/php", "dep:swoole-rs-phpswoole", "s
 
 [dependencies]
 swoole-rs-error = { path = "../error" }
-libc = "=0.2.191"
+libc = "=0.2.192"
 swoole-rs-corebase = { path = "../corebase" }
 swoole-rs-curl-sys = { path = "../curl-sys" }
 swoole-rs-phpswoole = { path = "../phpswoole", optional = true }

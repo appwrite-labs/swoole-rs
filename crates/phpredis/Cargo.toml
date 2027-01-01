@@ -20,7 +20,7 @@ swoole-rs-phpcoroutines = { path = "../phpcoroutines", optional = true }
 swoole-rs-phpswoole = { path = "../phpswoole", optional = true }
 swoole-rs-corebase = { path = "../corebase", optional = true }
 swoole-rs-server = { path = "../server", optional = true }
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 
 [lints]
 workspace = true

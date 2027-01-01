@@ -16,7 +16,7 @@ php = ["dep:swoole-rs-error", "dep:swoole-rs-zend", "swoole-rs-zend/php", "dep:l
 
 [dependencies]
 swoole-rs-error = { path = "../error", optional = true }
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 swoole-rs-zend = { path = "../zend", optional = true }
 swoole-rs-phpstubs = { path = "../phpstubs", optional = true }
 swoole-rs-corebase = { path = "../corebase", optional = true }
