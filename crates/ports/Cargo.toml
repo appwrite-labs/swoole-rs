@@ -10,7 +10,7 @@ name = "swoole_rs_ports"
 crate-type = ["rlib"]
 
 [dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 swoole-rs-server = { path = "../server" }
 swoole-rs-http = { path = "../http" }
 swoole-rs-corebase = { path = "../corebase" }

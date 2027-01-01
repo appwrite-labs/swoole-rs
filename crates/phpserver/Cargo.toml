@@ -23,7 +23,7 @@ swoole-rs-hooks = { path = "../hooks", optional = true }
 swoole-rs-phpcoroutines = { path = "../phpcoroutines", optional = true }
 swoole-rs-phpthread = { path = "../phpthread", optional = true }
 swoole-rs-phpruntime = { path = "../phpruntime", optional = true }
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 swoole-rs-corebase = { path = "../corebase", optional = true }
 swoole-rs-phpswoole = { path = "../phpswoole", optional = true }
 swoole-rs-zend = { path = "../zend", optional = true }

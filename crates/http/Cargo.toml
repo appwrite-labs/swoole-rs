@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 [dependencies]
 swoole-rs-corebase = { path = "../corebase" }
 swoole-rs-error = { path = "../error" }
-libc = "=0.2.191"
+libc = "=0.2.192"
 memchr = "2.8.3"
 swoole-rs-base64 = { path = "../base64" }
 swoole-rs-locale = { path = "../locale" }

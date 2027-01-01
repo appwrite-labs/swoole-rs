@@ -7,7 +7,7 @@ license.workspace = true
 description = "Declarations of the libssh2 calls Swoole's coroutine ssh2 hook makes"
 
 [dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [lints]
 workspace = true

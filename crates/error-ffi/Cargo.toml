@@ -15,4 +15,4 @@ workspace = true
 [dependencies]
 swoole-rs-error = { path = "../error" }
 
-libc = "=0.2.191"
+libc = "=0.2.192"

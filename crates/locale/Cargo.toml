@@ -13,5 +13,5 @@ crate-type = ["rlib"]
 workspace = true
 
 [dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 swoole-rs-corebase = { path = "../corebase" }

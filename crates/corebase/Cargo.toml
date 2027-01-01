@@ -22,14 +22,14 @@ swoole-rs-base64 = { path = "../base64" }
 swoole-rs-error = { path = "../error" }
 swoole-rs-error-ffi = { path = "../error-ffi" }
 itoa = "1.0.18"
-libc = "=0.2.191"
+libc = "=0.2.192"
 swoole-rs-framing = { path = "../framing" }
 
 [target.'cfg(unix)'.dependencies]
-openssl-sys = "=0.9.118"
+openssl-sys = "=0.9.119"
 
 [build-dependencies]
-cc = "=1.14.0"
+cc = "=1.16.0"
 
 [lib]
 name = "swoole_rs_corebase"

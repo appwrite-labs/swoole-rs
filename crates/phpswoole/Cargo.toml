@@ -33,7 +33,7 @@ swoole-rs-http2 = { path = "../http2", optional = true }
 swoole-rs-hooks = { path = "../hooks", optional = true }
 swoole-rs-clients = { path = "../clients", optional = true }
 swoole-rs-brotli = { path = "../brotli", optional = true }
-libc = { version = "=0.2.191", optional = true }
+libc = { version = "=0.2.192", optional = true }
 swoole-rs-pgsql = { path = "../pgsql", optional = true }
 swoole-rs-odbc = { path = "../odbc", optional = true }
 swoole-rs-firebird = { path = "../firebird", optional = true }

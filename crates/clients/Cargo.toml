@@ -21,7 +21,7 @@ swoole-rs-base64 = { path = "../base64" }
 swoole-rs-websocket = { path = "../websocket" }
 swoole-rs-http = { path = "../http" }
 swoole-rs-protocols = { path = "../protocols" }
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [dev-dependencies]
 swoole-rs-corebase = { path = "../corebase", features = ["log-capture"] }
